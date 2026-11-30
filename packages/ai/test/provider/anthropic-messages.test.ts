@@ -6,7 +6,7 @@ import {
   AIError,
   CacheHint,
   LanguageModel,
-  LLMRequest,
+  type LLMRequest,
   Media,
   Message,
   ToolCallPart,
@@ -53,7 +53,8 @@ const request = ai.request({
   // This fixture predates the `cache: "auto"` default; pin the policy off so
   // existing wire-shape assertions only see the manual hint on the system part.
   cache: "none",
-  generation: { maxTokens: 20, temperature: 0 },
+  maxTokens: 20,
+  temperature: 0,
 })
 
 type AnthropicToolResult = Extract<
@@ -79,7 +80,7 @@ const wire = (
         Effect.gen(function* () {
           const body = yield* Schema.decodeUnknownEffect(
             Schema.fromJsonString(AnthropicMessages.AnthropicMessagesBody),
-          )(sent.text)
+          )(sent.text).pipe(Effect.orDie)
           inspect(body, sent.request.headers)
           return sent.respond(
             sseEvents(
@@ -98,7 +99,13 @@ const markers = (body: AnthropicMessages.AnthropicMessagesBody) =>
     ...(body.tools ?? []).map((tool) => tool.cache_control),
     ...(body.system ?? []).map((part) => part.cache_control),
     ...body.messages.flatMap((message) =>
-      message.content.map((part) => ("cache_control" in part ? part.cache_control : undefined)),
+      message.content.map((part) =>
+        part.type === "tool_addition"
+          ? part.tool.definition.cache_control
+          : "cache_control" in part
+            ? part.cache_control
+            : undefined,
+      ),
     ),
   ].filter((control) => control !== undefined)
 
@@ -120,8 +127,8 @@ describe("Anthropic Messages route", () => {
 
   it.effect("omits empty system text while preserving whitespace", () =>
     Effect.gen(function* () {
-      const empty = yield* compileRequest(LLMRequest.update(request, { system: [{ type: "text", text: "" }] }))
-      const whitespace = yield* compileRequest(LLMRequest.update(request, { system: [{ type: "text", text: " " }] }))
+      const empty = yield* compileRequest({ ...request, system: [{ type: "text", text: "" }] })
+      const whitespace = yield* compileRequest({ ...request, system: [{ type: "text", text: " " }] })
 
       expect(empty.body.system).toBeUndefined()
       expect(whitespace.body.system).toEqual([{ type: "text", text: " " }])
@@ -162,14 +169,13 @@ describe("Anthropic Messages route", () => {
 
   it.effect("lowers adaptive thinking settings with effort", () =>
     Effect.gen(function* () {
-      const prepared = yield* compileRequest(
-        LLMRequest.update(request, {
-          providerOptions: {
-            thinking: { type: "adaptive", display: "summarized" },
-            effort: "low",
-          },
-        }),
-      )
+      const prepared = yield* compileRequest({
+        ...request,
+        providerOptions: {
+          thinking: { type: "adaptive", display: "summarized" },
+          effort: "low",
+        },
+      })
 
       expect(prepared.body).toMatchObject({
         thinking: { type: "adaptive", display: "summarized" },
@@ -180,23 +186,17 @@ describe("Anthropic Messages route", () => {
 
   it.effect("normalizes enabled and disabled thinking settings", () =>
     Effect.gen(function* () {
-      const enabled = yield* compileRequest(
-        LLMRequest.update(request, {
-          generation: { maxTokens: 4_096 },
-          providerOptions: { thinking: { type: "enabled", budgetTokens: 1_024 } },
-        }),
-      )
-      const legacy = yield* compileRequest(
-        LLMRequest.update(request, {
-          generation: { maxTokens: 4_096 },
-          providerOptions: { thinking: { type: "enabled", budget_tokens: 2_048 } },
-        }),
-      )
-      const disabled = yield* compileRequest(
-        LLMRequest.update(request, {
-          providerOptions: { thinking: { type: "disabled" } },
-        }),
-      )
+      const enabled = yield* compileRequest({
+        ...request,
+        maxTokens: 4_096,
+        providerOptions: { thinking: { type: "enabled", budgetTokens: 1_024 } },
+      })
+      const legacy = yield* compileRequest({
+        ...request,
+        maxTokens: 4_096,
+        providerOptions: { thinking: { type: "enabled", budget_tokens: 2_048 } },
+      })
+      const disabled = yield* compileRequest({ ...request, providerOptions: { thinking: { type: "disabled" } } })
 
       expect(enabled.body.thinking).toEqual({ type: "enabled", budget_tokens: 1_024 })
       expect(legacy.body.thinking).toEqual({ type: "enabled", budget_tokens: 2_048 })
@@ -207,12 +207,11 @@ describe("Anthropic Messages route", () => {
   it.effect("fits the thinking budget to half the output limit", () =>
     Effect.gen(function* () {
       const thinking = (maxTokens: number) =>
-        compileRequest(
-          LLMRequest.update(request, {
-            generation: { maxTokens },
-            providerOptions: { thinking: { type: "enabled", budgetTokens: 31_999 } },
-          }),
-        ).pipe(Effect.map((prepared) => prepared.body.thinking))
+        compileRequest({
+          ...request,
+          maxTokens,
+          providerOptions: { thinking: { type: "enabled", budgetTokens: 31_999 } },
+        }).pipe(Effect.map((prepared) => prepared.body.thinking))
 
       expect(yield* thinking(64_000)).toEqual({ type: "enabled", budget_tokens: 31_999 })
       expect(yield* thinking(20_000)).toEqual({ type: "enabled", budget_tokens: 10_000 })
@@ -222,11 +221,9 @@ describe("Anthropic Messages route", () => {
 
   it.effect("rejects enabled thinking without a budget", () =>
     Effect.gen(function* () {
-      const error = yield* compileRequest(
-        LLMRequest.update(request, {
-          providerOptions: { thinking: { type: "enabled" } },
-        }),
-      ).pipe(Effect.flip)
+      const error = yield* compileRequest({ ...request, providerOptions: { thinking: { type: "enabled" } } }).pipe(
+        Effect.flip,
+      )
 
       expect(error.reason._tag).toBe("InvalidRequest")
       expect(error.message).toContain("budgetTokens")
@@ -235,29 +232,27 @@ describe("Anthropic Messages route", () => {
 
   it.effect("lowers passthrough provider options and accepts either key spelling", () =>
     Effect.gen(function* () {
-      const snake = yield* compileRequest(
-        LLMRequest.update(request, {
-          providerOptions: {
-            service_tier: "auto",
-            metadata: { user_id: "user_1" },
-            container: { id: "container_1" },
-            inference_geo: "us",
-            cache_control: { type: "ephemeral", ttl: "1h" },
-            output_config: { format: { type: "json_schema", schema: { type: "object" } } },
-          },
-        }),
-      )
-      const camel = yield* compileRequest(
-        LLMRequest.update(request, {
-          providerOptions: {
-            serviceTier: "standard_only",
-            container: "container_2",
-            inferenceGeo: "eu",
-            cacheControl: { type: "ephemeral" },
-            outputConfig: { effort: "low" },
-          },
-        }),
-      )
+      const snake = yield* compileRequest({
+        ...request,
+        providerOptions: {
+          service_tier: "auto",
+          metadata: { user_id: "user_1" },
+          container: { id: "container_1" },
+          inference_geo: "us",
+          cache_control: { type: "ephemeral", ttl: "1h" },
+          output_config: { format: { type: "json_schema", schema: { type: "object" } } },
+        },
+      })
+      const camel = yield* compileRequest({
+        ...request,
+        providerOptions: {
+          serviceTier: "standard_only",
+          container: "container_2",
+          inferenceGeo: "eu",
+          cacheControl: { type: "ephemeral" },
+          outputConfig: { effort: "low" },
+        },
+      })
 
       expect(snake.body).toMatchObject({
         service_tier: "auto",
@@ -281,7 +276,7 @@ describe("Anthropic Messages route", () => {
 
   it.effect("sends fast mode speed with its beta header", () =>
     Effect.gen(function* () {
-      const fast = LLMRequest.update(request, { providerOptions: { speed: "fast" } })
+      const fast = { ...request, providerOptions: { speed: "fast" } }
       const compiled = yield* compileRequest(fast)
       const prepared = yield* AnthropicMessages.route.prepareTransport(compiled.body, fast)
 
@@ -292,14 +287,13 @@ describe("Anthropic Messages route", () => {
 
   it.effect("forwards unknown values for pass-through string enums", () =>
     Effect.gen(function* () {
-      const prepared = yield* compileRequest(
-        LLMRequest.update(request, {
-          providerOptions: {
-            service_tier: "future-tier",
-            thinking: { type: "adaptive", display: "future-display" },
-          },
-        }),
-      )
+      const prepared = yield* compileRequest({
+        ...request,
+        providerOptions: {
+          service_tier: "future-tier",
+          thinking: { type: "adaptive", display: "future-display" },
+        },
+      })
 
       expect(prepared.body).toMatchObject({
         service_tier: "future-tier",
@@ -310,7 +304,7 @@ describe("Anthropic Messages route", () => {
 
   it.effect("ignores unknown provider options and rejects malformed known ones", () =>
     Effect.gen(function* () {
-      const prepared = yield* compileRequest(LLMRequest.update(request, { providerOptions: { unknownOption: true } }))
+      const prepared = yield* compileRequest({ ...request, providerOptions: { unknownOption: true } })
       const malformed = [
         { service_tier: 1 },
         { metadata: { user_id: 42 } },
@@ -319,7 +313,7 @@ describe("Anthropic Messages route", () => {
         { thinking: { type: "automatic" } },
       ]
       const errors = yield* Effect.forEach(malformed, (providerOptions) =>
-        compileRequest(LLMRequest.update(request, { providerOptions })).pipe(Effect.flip),
+        compileRequest({ ...request, providerOptions }).pipe(Effect.flip),
       )
 
       expect(prepared.body).not.toHaveProperty("unknownOption")
@@ -431,25 +425,13 @@ describe("Anthropic Messages route", () => {
         ),
       )
 
-      expect(prepared.map((item) => item.body.messages.some((message) => message.role === "system"))).toEqual(
-        ids.map(() => false),
-      )
-    }),
-  )
-
-  it.effect("rejects non-text chronological system update content before send", () =>
-    Effect.gen(function* () {
-      const error = yield* compileRequest(
-        ai.request({
-          model: opus48,
-          messages: [
-            Message.user("Before."),
-            Message.make({ role: "system", content: { type: "media", media: Media.base64("AAECAw==", "image/png") } }),
-          ],
-        }),
-      ).pipe(Effect.flip)
-
-      expect(error.message).toContain("Anthropic Messages system messages only support text content for now")
+      expect(
+        prepared.map((item) =>
+          Schema.decodeUnknownSync(AnthropicMessages.AnthropicMessagesBody)(item.body).messages.some(
+            (message) => message.role === "system",
+          ),
+        ),
+      ).toEqual(ids.map(() => false))
     }),
   )
 
@@ -907,7 +889,66 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
-  const video = { type: "video", source: { type: "base64", media_type: "video/mp4", data: "AAECAw==" } }
+  it.effect("lowers per-part Anthropic media options from provider metadata", () =>
+    Effect.gen(function* () {
+      const prepared = yield* compileRequest(
+        ai.request({
+          model,
+          prompt: [
+            Message.media(Media.base64("AQID", "image/png"), {
+              providerMetadata: {
+                anthropic: { file_id: "file_img", transformations: { oversized_image: "downsize" } },
+              },
+            }),
+            Message.media(Media.url("https://example.com/report.pdf", { mediaType: "application/pdf" }), {
+              filename: "report.pdf",
+              providerMetadata: { anthropic: { context: "Q3", citations: { enabled: true } } },
+            }),
+            Message.media(Media.base64("aGk=", "text/plain"), {
+              filename: "notes.txt",
+              providerMetadata: { anthropic: { title: "Notes" } },
+            }),
+          ],
+          cache: "none",
+        }),
+      )
+
+      expect(prepared.body.messages[0]?.content).toEqual([
+        {
+          type: "image",
+          source: { type: "file", file_id: "file_img" },
+          transformations: { oversized_image: "downsize" },
+        },
+        {
+          type: "document",
+          source: { type: "url", url: "https://example.com/report.pdf" },
+          title: "report.pdf",
+          context: "Q3",
+          citations: { enabled: true },
+        },
+        { type: "document", source: { type: "text", media_type: "text/plain", data: "hi" }, title: "Notes" },
+      ])
+    }),
+  )
+
+  it.effect("rejects invalid per-part Anthropic media options", () =>
+    Effect.gen(function* () {
+      const error = yield* compileRequest(
+        ai.request({
+          model,
+          prompt: [
+            Message.media(Media.base64("AQID", "image/png"), {
+              providerMetadata: { anthropic: { transformations: { oversized_image: "shrink" } } },
+            }),
+          ],
+        }),
+      ).pipe(Effect.flip)
+
+      expect(error.message).toContain("oversized_image")
+    }),
+  )
+
+  const video = { type: "video", source: { type: "base64", media_type: "video/mp4", data: "AAECAw==" } } as const
   const videoFile = { type: "file" as const, uri: "data:video/mp4;base64,AAECAw==", mime: "video/mp4" }
   const customModel = AnthropicMessages.route.with({ provider: "custom" }).model({ id: "video-model" })
 
@@ -932,25 +973,24 @@ describe("Anthropic Messages route", () => {
         },
       ])
 
-      const nested = yield* compileRequest(
-        LLMRequest.update(user, {
-          messages: [
-            Message.assistant([ToolCallPart.make({ id: "clip", name: "read", input: {} })]),
-            Message.tool({
-              id: "clip",
-              name: "read",
-              resultType: "content",
-              result: [videoFile, { type: "file", uri: "storage://clip", mime: "video/mp4" }],
-            }),
-          ],
-        }),
-      )
+      const nested = yield* compileRequest({
+        ...user,
+        messages: [
+          Message.assistant([ToolCallPart.make({ id: "clip", name: "read", input: {} })]),
+          Message.tool({
+            id: "clip",
+            name: "read",
+            resultType: "content",
+            result: [videoFile, { type: "file", uri: "storage://clip", mime: "video/mp4" }],
+          }),
+        ],
+      })
       expect(expectToolResult(nested.body).content).toEqual([
         video,
         { type: "video", source: { type: "url", url: "storage://clip" } },
       ])
 
-      const foreign = yield* compileRequest(LLMRequest.update(user, { model })).pipe(Effect.flip)
+      const foreign = yield* compileRequest({ ...user, model }).pipe(Effect.flip)
       expect(foreign.message).toContain("got custom:file_clip")
 
       const native = yield* compileRequest(
@@ -1000,7 +1040,7 @@ describe("Anthropic Messages route", () => {
         { role: "assistant", content: [{ type: "text", text: "Observed." }] },
       ])
 
-      const generic = yield* compileRequest(LLMRequest.update(meta, { model: customModel }))
+      const generic = yield* compileRequest({ ...meta, model: customModel })
       expect(generic.body.messages[1]?.content).toEqual([
         { type: "tool_result", tool_use_id: "first", content: [video] },
         { type: "tool_result", tool_use_id: "second", content: [video] },
@@ -1095,7 +1135,9 @@ describe("Anthropic Messages route", () => {
         .model({ id: "kimi-k2.6" })
       const codingPrepared = yield* compileUnsignedReasoning(coding.model({ id: "k3" }))
       const moonshotPrepared = yield* compileUnsignedReasoning(moonshot)
-      const qwenPrepared = yield* compileUnsignedReasoning(coding.with({ provider: "opencode" }).model({ id: "qwen3.8-flash" }))
+      const qwenPrepared = yield* compileUnsignedReasoning(
+        coding.with({ provider: "opencode" }).model({ id: "qwen3.8-flash" }),
+      )
       const minimaxPrepared = yield* compileUnsignedReasoning(
         coding.with({ provider: "opencode-go" }).model({ id: "minimax-m3" }),
       )
@@ -1361,6 +1403,29 @@ describe("Anthropic Messages route", () => {
       )
 
       expect(response.usage).toMatchObject({ inputTokens: 5, outputTokens: 2, cost: 0 })
+    }),
+  )
+
+  it.effect("converts the GitHub Copilot billing on the message delta to USD", () =>
+    Effect.gen(function* () {
+      const response = yield* LLMClient.generate(request).pipe(
+        Effect.provide(
+          fixedResponse(
+            sseEvents(
+              { type: "message_start", message: { usage: { input_tokens: 5 } } },
+              {
+                type: "message_delta",
+                delta: { stop_reason: "end_turn" },
+                usage: { output_tokens: 2 },
+                copilot_usage: { total_nano_aiu: 4_473_525_000 },
+              },
+              { type: "message_stop" },
+            ),
+          ),
+        ),
+      )
+
+      expect(response.usage).toMatchObject({ inputTokens: 5, outputTokens: 2, cost: 0.04473525 })
     }),
   )
 
@@ -1773,11 +1838,10 @@ describe("Anthropic Messages route", () => {
       // Anthropic types `redacted_thinking.data` as an opaque string. Its
       // contents are provider-owned and must be replayed without inspection.
       const redactedData = "cmVkYWN0ZWQtdGhpbmtpbmc="
-      const response = yield* LLMClient.generate(
-        LLMRequest.update(request, {
-          tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
-        }),
-      ).pipe(
+      const response = yield* LLMClient.generate({
+        ...request,
+        tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
+      }).pipe(
         Effect.provide(
           fixedResponse(
             sseEvents(
@@ -1928,11 +1992,10 @@ describe("Anthropic Messages route", () => {
         { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
         { type: "message_stop" },
       )
-      const response = yield* LLMClient.generate(
-        LLMRequest.update(request, {
-          tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
-        }),
-      ).pipe(Effect.provide(fixedResponse(body)))
+      const response = yield* LLMClient.generate({
+        ...request,
+        tools: [ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })],
+      }).pipe(Effect.provide(fixedResponse(body)))
       const usage = new Usage({
         inputTokens: 5,
         outputTokens: 1,
@@ -2251,13 +2314,12 @@ describe("Anthropic Messages route", () => {
         { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } },
         { type: "message_stop" },
       )
-      const response = yield* LLMClient.generate(
-        LLMRequest.update(request, {
-          tools: [
-            ToolDefinition.make({ name: "web_search", description: "Web search", inputSchema: { type: "object" } }),
-          ],
-        }),
-      ).pipe(Effect.provide(fixedResponse(body)))
+      const response = yield* LLMClient.generate({
+        ...request,
+        tools: [
+          ToolDefinition.make({ name: "web_search", description: "Web search", inputSchema: { type: "object" } }),
+        ],
+      }).pipe(Effect.provide(fixedResponse(body)))
 
       const toolCall = response.events.find((event) => event.type === "tool-call")
       expect(toolCall).toEqual({
@@ -2315,13 +2377,12 @@ describe("Anthropic Messages route", () => {
         { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
         { type: "message_stop" },
       )
-      const response = yield* LLMClient.generate(
-        LLMRequest.update(request, {
-          tools: [
-            ToolDefinition.make({ name: "web_search", description: "Web search", inputSchema: { type: "object" } }),
-          ],
-        }),
-      ).pipe(Effect.provide(fixedResponse(body)))
+      const response = yield* LLMClient.generate({
+        ...request,
+        tools: [
+          ToolDefinition.make({ name: "web_search", description: "Web search", inputSchema: { type: "object" } }),
+        ],
+      }).pipe(Effect.provide(fixedResponse(body)))
 
       const toolResult = response.events.find((event) => event.type === "tool-result")
       expect(toolResult).toMatchObject({
@@ -2513,7 +2574,7 @@ describe("Anthropic Messages route", () => {
         yield* wire(
           ai.request({
             model,
-            http: { headers: { "anthropic-beta": "custom-beta,extended-cache-ttl-2025-04-11" } },
+            headers: { "anthropic-beta": "custom-beta,extended-cache-ttl-2025-04-11" },
             providerOptions,
             tools: [{ name: "lookup", description: "lookup", inputSchema: { type: "object", properties: {} } }],
             system: [
@@ -2572,9 +2633,56 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
+  it.effect("overrides a native tool addition's hint TTL and counts its breakpoint against the four-slot cap", () =>
+    Effect.gen(function* () {
+      const native = LanguageModel.update(opus48, {
+        id: "claude-opus-5",
+        capabilities: { systemUpdates: true, tools: { updates: ["add"] } },
+      })
+      const added = ToolDefinition.make({
+        name: "added",
+        description: "Added mid-conversation",
+        inputSchema: { type: "object" },
+        cache: new CacheHint({ type: "ephemeral", ttl: "5m" }),
+      })
+      const hour = { type: "ephemeral", ttl: "1h" } as const
+      for (const [systemCount, cacheControl] of [
+        [2, undefined],
+        [2, hour],
+        [3, hour],
+      ] as const) {
+        yield* wire(
+          ai.request({
+            model: native,
+            cache: "none",
+            providerOptions: cacheControl ? { cacheControl } : undefined,
+            system: Array.from({ length: systemCount }, (_, index) => ({
+              type: "text" as const,
+              text: `Initial instruction ${index}`,
+              cache: new CacheHint({ type: "ephemeral" }),
+            })),
+            messages: [Message.user("Before."), Message.tools({ add: [added] }), Message.user("After.")],
+          }),
+          (body) => {
+            const additions = body.messages.flatMap((message) =>
+              message.content.filter((part) => part.type === "tool_addition"),
+            )
+            const systemMarker = cacheControl ?? { type: "ephemeral" }
+            const additionMarker = cacheControl ?? { type: "ephemeral", ttl: "5m" }
+            expect(additions).toHaveLength(1)
+            expect(additions[0]?.tool.definition).toMatchObject({ name: "added", cache_control: additionMarker })
+            expect((body.tools ?? []).some((tool) => tool.name === "added")).toBe(false)
+            expect(markers(body)).toEqual([...Array.from({ length: systemCount }, () => systemMarker), additionMarker])
+            expect(body.cache_control).toEqual(systemCount === 2 ? cacheControl : undefined)
+          },
+        )
+      }
+    }),
+  )
+
   it.effect("keeps generated 5m markers and omits the extended beta for unset or 5m configuration", () =>
     Effect.gen(function* () {
-      for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }]) {
+      for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }] as const) {
         yield* wire(
           ai.request({
             model,
@@ -2598,7 +2706,7 @@ describe("Anthropic Messages route", () => {
 
   it.effect("keeps manual TTLs without configuration and lets explicit 5m override a 1h hint", () =>
     Effect.gen(function* () {
-      for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }]) {
+      for (const cacheControl of [undefined, { type: "ephemeral" }, { type: "ephemeral", ttl: "5m" }] as const) {
         yield* wire(
           ai.request({
             model,

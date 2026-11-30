@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import type { CreateElicitationResponse } from "@agentclientprotocol/sdk"
+import type { CreateElicitationResponse, ElicitationSchema } from "@agentclientprotocol/sdk"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { ACPElicitation } from "../../src/acp/elicitation"
 import {
@@ -67,11 +67,55 @@ describe("acp elicitation mapping", () => {
       [{ key: "q0", title: "GitHub token", type: "string" }],
       [{ key: "q0", title: "Password", type: "string", hidden: true, default: "" }],
       [{ key: "q0", title: "Setup", description: "Paste your API key", type: "string" }],
-      [{ key: "q0", title: "Setup", type: "string", options: [{ value: "a", label: "Use my access token" }] }],
+      [{ key: "q0", title: "Token count", type: "integer" }],
     ]
     expect(credentials.map((fields) => ACPElicitation.requestedSchema(form(fields), capable))).toEqual(
       credentials.map(() => undefined),
     )
+  })
+
+  test("asks a choice worded like a credential without its typed answer (#61283)", () => {
+    const choice = (custom: boolean): ACPElicitation.AskedForm["fields"] => [
+      {
+        key: "q0",
+        title: "Token",
+        description: "Which API token should I use?",
+        type: "string",
+        options: [
+          { value: "alpha", label: "Alpha" },
+          { value: "beta", label: "Beta" },
+        ],
+        custom,
+      },
+      { key: "q1", title: "Rotate secrets?", type: "boolean" },
+    ]
+    const expected: ElicitationSchema = {
+      type: "object",
+      properties: {
+        q0: {
+          type: "string",
+          title: "Token",
+          description: "Which API token should I use?",
+          oneOf: [
+            { const: "alpha", title: "Alpha", description: undefined },
+            { const: "beta", title: "Beta", description: undefined },
+          ],
+          default: undefined,
+        },
+        q1: { type: "boolean", title: "Rotate secrets?", description: undefined, default: undefined },
+      },
+      required: [],
+    }
+    expect(ACPElicitation.requestedSchema(form(choice(true)), capable)).toEqual(expected)
+    expect(ACPElicitation.requestedSchema(form(choice(false)), capable)).toEqual(expected)
+    expect(
+      ACPElicitation.requestedSchema(
+        form([
+          { key: "q0", title: "Runtime", type: "string", options: [{ value: "bun", label: "Bun" }], custom: true },
+        ]),
+        capable,
+      )?.properties,
+    ).toHaveProperty("q0_custom")
   })
 })
 
@@ -117,6 +161,14 @@ describe("acp elicitation of a User Task's form", () => {
     })
   })
 
+  test("withholds a User Task with a credential-worded subject even when its fields are neutral", () => {
+    const neutral = userTaskForm(EXPLANATION)
+    expect(ACPElicitation.requestedSchema(neutral, capable)?.properties?.["q0"]).toMatchObject({
+      description: `${EXPLANATION}\n\nWhich runtime?`,
+    })
+    expect(ACPElicitation.requestedSchema({ ...neutral, title: "Need your API token" }, capable)).toBeUndefined()
+  })
+
   test("over the wire: answered through elicitation, or cancelled with the unshown message", async () => {
     await using acp = await startSession({
       capabilities: { elicitation: true },
@@ -160,6 +212,44 @@ describe("acp elicitation of a User Task's form", () => {
 })
 
 describe("acp elicitation over the wire", () => {
+  test("passes an ordinary fixed choice through elicitation", async () => {
+    const fixed = form([
+      {
+        key: "runtime",
+        type: "string",
+        title: "Runtime",
+        description: "Which runtime should the build use?",
+        options: [
+          { value: "bun", label: "Bun" },
+          { value: "node", label: "Node" },
+        ],
+        custom: false,
+      },
+    ])
+    await using acp = await startSession({
+      capabilities: { elicitation: true },
+      onPrompt: ({ sessionID, id }) => [
+        delivered(sessionID, id),
+        ephemeralEvent("form.created", { form: { ...fixed, sessionID } }),
+      ],
+      elicitation: () => accept({ runtime: "bun" }),
+      onFormReply: ({ sessionID, formID }) => [
+        ephemeralEvent("form.replied", { sessionID, id: formID, answer: {} }),
+        succeeded(sessionID),
+      ],
+    })
+    expect((await acp.prompt(acp.sessionId, "choose a runtime")).stopReason).toBe("end_turn")
+    expect(acp.elicitations).toMatchObject([
+      { mode: "form", requestedSchema: { properties: { runtime: { oneOf: [{ const: "bun" }, { const: "node" }] } } } },
+    ])
+    const asked = acp.elicitations[0]
+    expect(asked?.mode === "form" ? asked.requestedSchema : undefined).not.toHaveProperty("properties.runtime_custom")
+    expect(acp.server.repliedForms).toEqual([
+      { sessionID: acp.sessionId, formID: fixed.id, answer: { runtime: "bun" } },
+    ])
+    expect(acp.server.cancelledForms).toEqual([])
+  })
+
   test("answers a question form through elicitation and continues the turn", async () => {
     await using acp = await startSession({
       capabilities: { elicitation: true },

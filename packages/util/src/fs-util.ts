@@ -1,6 +1,6 @@
-import path, { dirname, isAbsolute, join, relative, sep } from "path"
+import path, { dirname, join, type PlatformPath } from "path"
 import { realpathSync } from "fs"
-import { readdir, unlink } from "fs/promises"
+import { unlink } from "fs/promises"
 import { lookup } from "mime-types"
 import { Context, Effect, FileSystem, Layer, Schema } from "effect"
 import type { PlatformError } from "effect/PlatformError"
@@ -22,11 +22,6 @@ export namespace FSUtil {
 
   export type Error = PlatformError | FileSystemError
 
-  export interface DirEntry {
-    readonly name: string
-    readonly type: "file" | "directory" | "symlink" | "other"
-  }
-
   export interface UpOptions {
     readonly targets: string[]
     readonly start: string
@@ -45,9 +40,8 @@ export namespace FSUtil {
     readonly writeJson: (path: string, data: unknown, mode?: number) => Effect.Effect<void, Error>
     readonly ensureDir: (path: string) => Effect.Effect<void, Error>
     readonly writeWithDirs: (path: string, content: string | Uint8Array, mode?: number) => Effect.Effect<void, Error>
-    readonly readDirectoryEntries: (path: string) => Effect.Effect<DirEntry[], Error>
     /**
-     * Remove exactly one non-directory entry: a file, or a link itself rather than its target. A directory is
+     * ACF: remove exactly one non-directory entry: a file, or a link itself rather than its target. A directory is
      * never removed, and an already-missing path succeeds.
      */
     readonly unlink: (path: string) => Effect.Effect<void, FileSystemError>
@@ -62,7 +56,7 @@ export namespace FSUtil {
   export class Service extends Context.Service<Service, Interface>()("@opencode/FSUtil") {}
 
   // Exported so simulation can wrap this layer and override the methods that
-  // bypass the injected FileSystem (readDirectoryEntries, scan, globUp).
+  // bypass the injected FileSystem (scan, globUp).
   export const layer = Layer.effect(
     Service,
     Effect.gen(function* () {
@@ -73,11 +67,12 @@ export namespace FSUtil {
       })
 
       const readFileStringSafe = Effect.fn("FileSystem.readFileStringSafe")(function* (path: string) {
-        return yield* fs
-          .readFileString(path)
-          .pipe(
-            Effect.catchIf((error) => error.reason._tag === "NotFound" || isAccessDenied(error), () => Effect.undefined),
-          )
+        return yield* fs.readFileString(path).pipe(
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound" || isAccessDenied(error),
+            () => Effect.undefined,
+          ),
+        )
       })
 
       const isDir = Effect.fn("FileSystem.isDir")(function* (path: string) {
@@ -88,21 +83,6 @@ export namespace FSUtil {
       const isFile = Effect.fn("FileSystem.isFile")(function* (path: string) {
         const info = yield* fs.stat(path).pipe(Effect.catch(() => Effect.void))
         return info?.type === "File"
-      })
-
-      const readDirectoryEntries = Effect.fn("FileSystem.readDirectoryEntries")(function* (dirPath: string) {
-        return yield* Effect.tryPromise({
-          try: async () => {
-            const entries = await readdir(dirPath, { withFileTypes: true })
-            return entries.map(
-              (e): DirEntry => ({
-                name: e.name,
-                type: e.isDirectory() ? "directory" : e.isSymbolicLink() ? "symlink" : e.isFile() ? "file" : "other",
-              }),
-            )
-          },
-          catch: (cause) => new FileSystemError({ method: "readDirectoryEntries", cause }),
-        })
       })
 
       // Not the injected FileSystem's `remove`: unlink(2) cannot delete a directory or follow a link.
@@ -117,7 +97,7 @@ export namespace FSUtil {
         })
       })
 
-      const resolve = Effect.fn("FileSystem.resolve")(function* (input: string) {
+      const resolve = Effect.fnUntraced(function* (input: string) {
         const resolved = path.resolve(windowsPath(input))
         // Sandboxes deny reads outside granted paths; canonicalize what we can see.
         return yield* fs.realPath(resolved).pipe(
@@ -235,7 +215,6 @@ export namespace FSUtil {
         readFileStringSafe,
         isDir,
         isFile,
-        readDirectoryEntries,
         unlink: unlinkFile,
         resolve,
         readJson,
@@ -258,10 +237,7 @@ export namespace FSUtil {
     if (error.reason._tag === "PermissionDenied") return true
     const cause = error.reason.cause
     return (
-      error.reason._tag === "Unknown" &&
-      cause instanceof globalThis.Error &&
-      "code" in cause &&
-      cause.code === "EPERM"
+      error.reason._tag === "Unknown" && cause instanceof globalThis.Error && "code" in cause && cause.code === "EPERM"
     )
   }
 
@@ -307,8 +283,8 @@ export namespace FSUtil {
     return contains(a, b) || contains(b, a)
   }
 
-  export function contains(parent: string, child: string) {
-    const result = relative(parent, child)
-    return result === "" || (!isAbsolute(result) && result !== ".." && !result.startsWith(`..${sep}`))
+  export function contains(parent: string, child: string, platform: PlatformPath = path) {
+    const result = platform.relative(parent, child)
+    return result === "" || (!platform.isAbsolute(result) && result !== ".." && !result.startsWith(`..${platform.sep}`))
   }
 }

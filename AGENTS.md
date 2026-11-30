@@ -1,10 +1,33 @@
 > **This repository is acf-opencode, the Agentic Collaboration Framework (ACF) fork of OpenCode.** Its main branch is
-> `acf-main-v2`: where the rules below name `dev` or `origin/dev`, base work on and diff against `acf-main-v2`
-> instead. Run manual and story tests in a separate setup such as the README's *First run: keep it separate* (stories
-> still take `OPENCODE_STORY=<story-id>`), not with `dev:live`: that script attaches to whichever service
-> `opencode service status` reports and works on its live sessions. This fork's issue, pull-request, branch-name and
-> commit rules are in `.github/CONTRIBUTING.md`; they replace the *Branch Names* and *Commits and PR Titles* sections
-> below, including the `### Visual` requirement. Every other rule below applies here too.
+> `acf-main-v2`: where this file or a package's `AGENTS.md` names `dev` or `origin/dev`, base work on and diff against
+> `acf-main-v2` instead. Run manual and story tests in a separate setup such as the README's *First run: keep it
+> separate* (stories still take `OPENCODE_STORY=<story-id>`), not with `dev:live`: that script attaches to whichever
+> service `opencode service status` reports and works on its live sessions. This fork's issue, pull-request, branch-name
+> and commit rules are in `.github/CONTRIBUTING.md`; they replace the *Branch Names* and *Commits and PR Titles*
+> sections below.
+>
+> Do not write to, publish to, or use the credentials or resources of an outside system without explicit authority for
+> that action from whoever directs your work. Reading public sources, such as fetching upstream's tags, is not such a
+> use. Steps that upstream's team takes for its own project are not part of fork work unless whoever directs your work
+> asks for them, among them updating upstream's Abattoir model-tools page with a pull request into `anomalyco/abattoir`
+> (`packages/core/src/tool/AGENTS.md`). Other examples are opening issues or pull requests in other repositories,
+> publishing packages, deploying, and using upstream's services or databases or a provider's API key.
+>
+> Every other rule below, and in packages' `AGENTS.md` files, applies here too, except where it conflicts with a
+> behavior that `ACF-CHANGES.md` describes. There ACF's behavior governs: it is deliberate, so keep it. Three sections
+> below describe upstream behavior that ACF changes:
+>
+> - *Plugin Loading*: selected server handlers wait for a location's plugins to activate (`awaitPlugins` in
+>   `packages/server/src/location.ts`). The agent and skill lists, a single agent and the text, image and decision
+>   `generate.*` requests, among others, wait up to 5 seconds and then answer 503; `integration.list`, `rpc.call` and
+>   `vcs.init` wait without a time limit (*Server requests wait for a location's plugins*).
+> - *Session Core*: after a restart, claimed subagents that no recorded running subagent job owns are released, not
+>   resumed, once their cleanup succeeds (*Async subagent protocol*). The rule there that interrupting an idle or
+>   locally unowned Session is a no-op describes the low-level `SessionExecution`. The stable HTTP interrupt route stops
+>   the selected session's whole branch, live descendant subagents included, even when that session itself is idle; the
+>   TUI uses it unless it picks its session-only action (*Interrupt in two steps*).
+> - *Feature Flags*: registered flags start off in source runs, which use the `local` channel, while the `dev` channel
+>   keeps upstream's default; turn one on with `OPENCODE_FLAGS=<key>` or `experimental.<key>: true`.
 
 - After changing the public Protocol or Server `HttpApi`, run `bun run generate` from `packages/client`. Do not edit generated client files directly.
 - Keep runtime dependencies directed from Schema to Core and Protocol, then from Core and Protocol to Server. Client runtime code may depend on Schema and Protocol but never Core or Server; `sdk` composes Client, Core, and Server.
@@ -51,8 +74,6 @@ Use conventional commit-style messages and PR titles: `type(scope): summary`.
 Valid types are `feat`, `fix`, `docs`, `chore`, `refactor`, and `test`. Scopes are optional; use the affected package or area when helpful, e.g. `core`, `opencode`, `tui`, `app`, `desktop`, `sdk`, or `plugin`.
 
 Examples: `fix(tui): simplify thinking toggle styling`, `docs: update contributing guide`, `chore(sdk): regenerate types`.
-
-For user-facing `feat`, `fix` and `perf` PRs, add a small looping animated SVG of the change under `### Visual` in the PR body (a `svg` code block, 240×72, for example a dock growing out of the composer or spinners turning in step). Draw with `currentColor` and opacity so it works in light and dark, make the unanimated state a good still (it is shown under reduced motion), animate with CSS or SMIL only, and keep it under 8 KB with no scripts or external references. The desktop beta's "What's new" dialog shows it.
 
 ## Style Guide
 
@@ -188,6 +209,14 @@ const table = sqliteTable("session", {
 - A breaking move of shipped SDK or plugin API (including moving it under `experimental`) keeps the old path and type names as deprecated aliases of the new ones until the next minor, each marked `@deprecated` with the replacement and "Removed in the next minor". Generated SDK moves get them from the codegen (`compile(..., { aliases: true })` in `packages/client/script/generate.ts`), not by hand.
 - Experimental plugin hooks are named `experimental.*` (`experimental.ws.handshake`).
 
+### Feature Flags
+
+- When you open a PR, decide whether the change needs a flag: new user-visible behavior, risky core changes, and anything not ready to release get one; fixes, refactors, docs and tests do not.
+- Gate risky behavior, or behavior that lands over several PRs, with a key and a description in `packages/schema/src/config/flag.ts`, and read it with `Flag.enabled("<key>")` from `@opencode/core/flag`.
+- Flags default to on in local and dev builds and off in releases, except `optInOnly` flags (such as `todo`), which require an explicit `OPENCODE_FLAGS=<key>` or `experimental.<key>: true` in every build.
+- Say in the PR body which flag guards the change. The reserved switches `OPENCODE_FLAGS=all` and `experimental.all_flags: true` skip opt-in-only flags; use `all,-<key>` or `experimental.<key>: false` to opt out within the respective source.
+- Ship a feature by deleting its flag and the checks that read it.
+
 ## Testing
 
 - Avoid mocks as much as possible, you shouldn't be using globalThis.\* at all unless it's the only option.
@@ -202,6 +231,13 @@ const table = sqliteTable("session", {
 - Local `typecheck` scripts use `bun check`. CI and package publishing run `typecheck:tsc`, which uses the official TypeScript compiler (`@typescript/native`). When the two disagree, `tsc` is the source of truth; reproduce with `bun run typecheck:tsc` from the package directory.
 - `bun check` aims to match TypeScript 7.1, not the `7.0.2` that `process.versions.typescript` reports (oven-sh/bun#46536). When `bun check` and `tsc` from the pinned `@typescript/native` report different errors, file a minimal, dependency-free repro at https://github.com/oven-sh/bun/issues, with the output of both. `bun check` writes no declaration files, so declaration-emit errors such as TS5088 or TS2883 are expected to appear only in `tsc`; do not report those.
 
+## Plugin Loading
+
+- Plugins load asynchronously. Server handlers never wait for them (`Plugin.awaitActivation`), never retry until something appears, and never turn slow plugins into a timeout or 503. This applies to reads and to actions such as `generate.*`, `rpc.call`, `vcs.init` and `websearch.query`.
+- The server answers with what is loaded now: lists may be empty or partial on a cold Location, and an action whose model, provider or RPC hasn't loaded yet fails with not-found. That is expected, not a bug to fix on the server.
+- Clients are responsible for making sure what they need is loaded before they call. Long-lived clients refresh on the matching `*.updated` event (`model.updated`, `agent.updated`, `skill.updated`, `integration.updated`, `plugin.updated`, ...). One-shot clients (CLI commands, ACP, SDK callers) wait on their side, for example by polling `plugin.list` or the entry they need. See `packages/cli/src/services/plugin-startup.ts`.
+- Running the hooks that are registered and waiting for their result is fine (for example `hooks.trigger("session", "http.request", ...)`). What is not allowed is waiting for plugins to load first: if the plugin that adds a hook hasn't loaded yet, the call runs without that hook.
+
 ## Session Core
 
 - Keep durable events minimal: record irreducible new facts and do not repeat state derivable by folding the ordered aggregate history. Enrich projections and read models with previous or derived state when consumers need self-contained views.
@@ -210,7 +246,7 @@ const table = sqliteTable("session", {
 - Keep `SessionExecution` process-global and Session-ID based. Its local implementation owns the process-local Session coordinator and discovers placement through `SessionStore` plus `LocationServiceMap.get(session.location)` only when a drain starts; no layer should take a Session ID. Interruption targets the active process-local ownership chain for that Session; interruption of a known but idle or locally unowned Session is a no-op, while the public API rejects an unknown Session.
 - Keep `SessionRunner`, model resolution, tool registry, permissions, and filesystem Location-scoped. Omitted `Location.workspaceID` means implicit-local placement; explicit workspace identity remains reserved for future placement semantics.
 - Each step is one explicit `llm.stream` call that continues from reloaded history. Do not add an in-memory tool loop.
-- Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently. A write-ahead execution claim marks a process-local busy period for restart recovery: terminal completion, failure, or user interruption releases it, while shutdown interruption and process death preserve it. Startup recovery resumes claimed top-level Sessions with durable per-execution attempt accounting. The claim is a recovery marker, not clustered ownership, fencing, or an exactly-once guarantee.
+- Keep local Session drains process-local until clustering is implemented. `SessionRunCoordinator` joins explicit same-Session resumes, coalesces prompt wakeups, and allows different Sessions to run concurrently. A write-ahead execution claim marks a process-local busy period for restart recovery: terminal completion, failure, or user interruption releases it, while shutdown interruption and process death preserve it. Startup recovery resumes claimed Sessions with durable per-execution attempt accounting. Running subagent Jobs own recovery of the children they represent. The claim is a recovery marker, not clustered ownership, fencing, or an exactly-once guarantee.
 - Keep delivery vocabulary explicit. Prompts steer by default. At safe step boundaries, steered compaction takes priority up to the first steered move control; other steers retain enqueue order. At an idle boundary, steers take priority; otherwise exactly one queued item delivers before the runner reevaluates continuation. Inbox items may be cancelled or changed between queue and steer before delivery. Promoting new user input resets the selected agent's step allowance; a batch of steers resets it once.
 - One step is one logical LLM call; its durable record covers only the model-visible span. Do not write "provider turn", and do not use bare "turn" for a single call: "turn" is reserved for the future assistant-turn unit containing all steps from prompt promotion until the session would go idle.
 - Keep event replay ownership separate from clustered Session execution ownership.

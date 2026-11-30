@@ -64,7 +64,7 @@ const waiting = (sessionID: Session.ID) =>
       items.flatMap((item) => (item.type === "synthetic" || item.type === "user" ? [item.payload.text] : [])),
     ),
   )
-const tools = (from: Party) => from.registry.snapshot([]).pipe(Effect.map((s) => s.definitions.map((d) => d.name)))
+const tools = (from: Party) => from.registry.snapshot().pipe(Effect.map((s) => s.definitions.map((d) => d.name)))
 const task = (from: Party, to: Party, prompt = "do it") =>
   call(from, "interlink", { kind: "task", sessionID: to.session.id, prompt }).pipe(
     Effect.map((result) => metadata(result).id),

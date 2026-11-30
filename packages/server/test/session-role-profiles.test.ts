@@ -14,7 +14,7 @@ import { Model } from "@opencode/schema/model"
 import { Location } from "@opencode/schema/location"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Global } from "@opencode/util/global"
-import { Cause, Clock, Context, Effect, Exit, Fiber, Layer, RcMap } from "effect"
+import { Cause, Clock, Context, Effect, Exit, Fiber, Layer } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -86,7 +86,7 @@ for (const roles of [false, true])
   it.live(`cold first HTTP lookup returns the configured real agent (roles=${roles})`, () =>
     Effect.gen(function* () {
       const value = yield* fixture(declared(roles))
-      expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+      expect(yield* value.locations.has(value.location)).toBe(false)
       const first = yield* value.get("held")
       const body = (yield* Effect.promise(() => first.json())) as { data: { roleProfiles?: boolean } }
       expect({ status: first.status, body }).toMatchObject({
@@ -109,7 +109,7 @@ for (const id of ["principal-gemini", "associate-gemini"])
           "associate-gemini": { unavailable: reason },
         },
       })
-      expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+      expect(yield* value.locations.has(value.location)).toBe(false)
       const first = yield* value.get(id)
       expect(first.status).toBe(404)
       expect(yield* Effect.promise(() => first.json())).toEqual({
@@ -279,7 +279,7 @@ it.live("HTTP missing-agent lookup does not turn an unrelated defect into a 404"
   }),
 )
 
-it.live("only a warm ON declared alias for the already stored role is a no-op; broken saved IDs can escape", () =>
+it.live("only a warm ON alias to the stored role bypasses native selection; broken saved IDs can escape", () =>
   Effect.gen(function* () {
     const value = yield* fixture({
       experimental: { acf_role_profiles: true },
@@ -296,19 +296,25 @@ it.live("only a warm ON declared alias for the already stored role is a no-op; b
     // Cold stays raw and does not load even when the supplied ID is declared in the on-disk config.
     expect((yield* value.post("agent", { agent: "old" })).status).toBe(204)
     expect((yield* value.sessions.get(value.info.id)).agent).toBe(Agent.ID.make("old"))
-    expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+    expect(yield* value.locations.has(value.location)).toBe(false)
     yield* value.sessions.switchAgent({ sessionID: value.info.id, agent: Agent.ID.make("held") })
     yield* value.warm
+    const select = spyOn(value.sessions, "switchAgent")
+    yield* Effect.addFinalizer(() => Effect.sync(() => select.mockRestore()))
     const before = (yield* rows()).length
     expect((yield* value.post("agent", { agent: "old" })).status).toBe(204)
     expect((yield* value.sessions.get(value.info.id)).agent).toBe(Agent.ID.make("held"))
     expect((yield* rows()).length).toBe(before)
-    // Native same-ID writes remain native, even ON.
+    expect(select).not.toHaveBeenCalled()
+    // ACF: pass the exact ID to Core even ON. Upstream #65122 skips recording a native same-ID write.
     expect((yield* value.post("agent", { agent: "held" })).status).toBe(204)
-    expect((yield* rows()).length).toBe(before + 1)
+    expect(select.mock.calls).toEqual([[{ sessionID: value.info.id, agent: Agent.ID.make("held") }]])
+    expect((yield* rows()).length).toBe(before)
     yield* value.sessions.switchAgent({ sessionID: value.info.id, agent: Agent.ID.make("broken") })
+    const broken = (yield* rows()).length
     expect((yield* value.post("agent", { agent: "held" })).status).toBe(204)
     expect((yield* value.sessions.get(value.info.id)).agent).toBe(Agent.ID.make("held"))
+    expect((yield* rows()).length).toBe(broken + 1)
   }),
 )
 
@@ -422,10 +428,10 @@ it.live("an interrupt-only borrowed-context failure remains cancellation and can
 it.live("cold incompatible selectors stay native without boot; the next model operation validates", () =>
   Effect.gen(function* () {
     const value = yield* fixture({ agents: { held: { system: broken } } })
-    expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+    expect(yield* value.locations.has(value.location)).toBe(false)
     expect((yield* value.post("agent", { agent: "replacement" })).status).toBe(204)
     expect((yield* value.post("model", { model: Model.Ref.parse("test/n") })).status).toBe(204)
-    expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+    expect(yield* value.locations.has(value.location)).toBe(false)
     const operation = yield* value.sessions
       .generate({ sessionID: value.info.id, prompt: "no request should run" })
       .pipe(Effect.exit)

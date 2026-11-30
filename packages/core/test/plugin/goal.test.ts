@@ -47,6 +47,7 @@ const it = testEffect(
       LayerNodePlatform.llmClient.replace(llmLayer),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
           resolve: () =>
             Effect.sync(() => ({
               ...SessionRunnerModel.resolved(
@@ -337,8 +338,13 @@ describe("goal plugin", () => {
         yield* sessions.wait(session.id)
         const next = (yield* llm.requests()).slice(before).find((request) => !summarize(request) && !isReview(request))
         expect(JSON.stringify(next?.messages)).toContain("A goal is active for this session. Keep working toward it.")
-        // The reminder goes before the user's prompt and is not saved to the Session.
-        expect(JSON.stringify(next?.messages.at(-1))).toContain("Carry on")
+        // ACF: upstream v2.4.3's placement (#65788), right after the compaction summary. With nothing between the
+        // summary and the prompt this matches B's placement too; "keeps the reminder in place ..." tells them apart.
+        // It is not saved to the Session.
+        const messages = next?.messages ?? []
+        expect(messages.findIndex((message) => JSON.stringify(message).includes("Keep working toward it."))).toBe(1)
+        expect(JSON.stringify(messages[0])).toContain("Make CI green")
+        expect(JSON.stringify(messages.at(-1))).toContain("Carry on")
         expect(
           (yield* sessions.messages({ sessionID: session.id, order: "asc" })).some(
             (message) => message.type === "synthetic" && message.text.includes("Keep working toward it."),
@@ -536,6 +542,58 @@ describe("goal plugin", () => {
       expect(
         (yield* sessions.messages({ sessionID: session.id, order: "asc" })).filter((row) => row.type === "compaction"),
       ).toEqual([])
+    }),
+  )
+
+  it.live("keeps the reminder in place after a compaction so each step extends the request before it", () =>
+    Effect.gen(function* () {
+      // ACF: the request-only reminder this placement is for is an opt-in here (CP-ocp-108); by default it is a
+      // stored notice (next test). Under B's placement, before the final prompt, each step's reminder moved and the
+      // prefix check below failed.
+      yield* optIn
+      const session = yield* project()
+      const sessions = yield* Session.Service
+      const llm = yield* TestLLM.Test
+      const summarize = (request: LLMRequest) => JSON.stringify(request.messages.at(-1)).includes("summar")
+      const calls = { remaining: 0 }
+      yield* serve((request) => {
+        if (summarize(request)) return TestLLM.text("## Objective\n- Make CI green", "summary")
+        if (isReview(request)) return TestLLM.text('{"verdict":"paused","reason":"Stop here."}', "review")
+        if (calls.remaining === 0) return TestLLM.text("On it.", "work")
+        calls.remaining--
+        return TestLLM.toolCall(`call-${calls.remaining}`, "missing_tool", {})
+      })
+      yield* sessions.prompt({ sessionID: session.id, text: "Look at the failing CI job" })
+      yield* sessions.wait(session.id)
+      yield* setGoal(session.id, {
+        id: "goal-compacted",
+        objective: "Make CI green",
+        status: "active",
+        rounds: 2,
+        maxRounds: 50,
+        boot: "an-earlier-process",
+        updatedAt: 0,
+      })
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      const before = (yield* llm.requests()).length
+      calls.remaining = 3
+      yield* sessions.prompt({ sessionID: session.id, text: "Carry on" })
+      yield* sessions.wait(session.id)
+      const steps = (yield* llm.requests())
+        .slice(before)
+        .filter((request) => !summarize(request) && !isReview(request))
+        .map((request) => request.messages.map((message) => JSON.stringify([message.role, message.content])))
+
+      expect(steps).toHaveLength(4)
+      // The provider caches each request up to its last message, which the next step can only reuse as its prefix.
+      steps
+        .slice(1)
+        .forEach((messages, index) => expect(messages.slice(0, steps[index]!.length)).toEqual(steps[index]!))
+      steps.forEach((messages) =>
+        expect(messages.filter((message) => message.includes("Keep working toward it."))).toHaveLength(1),
+      )
     }),
   )
 

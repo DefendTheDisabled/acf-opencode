@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { AIError, ProviderErrorEvent } from "@opencode/ai/effect"
+import { AIError } from "@opencode/ai/effect"
 import { classifyProviderFailure } from "../../../../ai/src/provider-error"
 import { ContextOverflow } from "@opencode/core/acf/context/overflow"
 
@@ -39,8 +39,6 @@ test("XR-2 the attested Anthropic maximum wins over catalog and unknown windows"
   const error = failure(message)
   for (const window of [1000000, 0, Number.NaN, Number.POSITIVE_INFINITY])
     expect(ContextOverflow.counts(error, window)).toEqual({ input: 202279, limit: 200000, unit: "tokens" })
-  const event = ProviderErrorEvent.make({ message, classification: "context-overflow" })
-  expect(ContextOverflow.counts(event, 1000000)).toEqual({ input: 202279, limit: 200000, unit: "tokens" })
   expect(ContextOverflow.counts(failure("prompt is too long: 202279 tokens > 0 maximum"), 1000000)).toBeUndefined()
 })
 
@@ -61,7 +59,10 @@ test("a limit-only fixture, malformed comma groups and a non-overflow failure gi
   expect(ContextOverflow.counts(new Error(fixtures[0][0]), 200000)).toBeUndefined()
 })
 
-test("the provider-event path uses the same classifier and facts parser", () => {
-  const event = ProviderErrorEvent.make({ message: fixtures[0][0], classification: "context-overflow" })
-  expect(ContextOverflow.counts(event, 1)).toEqual({ input: 600010, limit: 131071, unit: "tokens" })
+// ACF: v2.4.3. Upstream #60812 removed the provider-error stream event; a provider error is an AIError failure, so
+// a record shaped like the old event is no longer an overflow carrier.
+test("only an AIError carries an overflow; the retired provider-event shape gives no counts", () => {
+  const retired = { type: "provider-error", message: fixtures[0][0], classification: "context-overflow" }
+  expect(ContextOverflow.counts(retired, 1)).toBeUndefined()
+  expect(ContextOverflow.counts(failure(fixtures[0][0]), 1)).toEqual({ input: 600010, limit: 131071, unit: "tokens" })
 })

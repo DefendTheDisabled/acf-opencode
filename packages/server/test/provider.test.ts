@@ -8,7 +8,7 @@ import { it } from "../../core/test/lib/effect"
 import { createRoutes } from "../src/routes"
 
 it.live(
-  "agent and provider lists wait for plugins while single provider reads stay nonblocking",
+  "catalog reads wait for plugins still activating, then answer complete",
   () =>
     Effect.gen(function* () {
       const tmp = yield* tmpdirScoped("opencode-provider-endpoints-")
@@ -63,39 +63,35 @@ it.live(
             }),
           )
         })
-      // Config providers and agents activate after SDK plugins, so the lists wait rather than answer with a partial
-      // catalog that a client would cache as loaded.
-      const providers = yield* request("GET", "/api/provider").pipe(Effect.forkScoped)
-      const agents = yield* request("GET", "/api/agent").pipe(Effect.forkScoped)
+      // ACF (e2, changes index V2-72/V2-89): upstream's reads return the current snapshot without waiting (#62796,
+      // #63814). ACF keeps its server-side waits: these catalog reads wait for the Location's plugins (bounded at 5 s
+      // by awaitPlugins, then a 503; integration.list unbounded, as before v2.4.3), so a cold first answer is
+      // complete. provider.get had no wait and still answers at once.
+      const completed: string[] = []
+      const read = (route: string) =>
+        request("GET", route).pipe(
+          Effect.tap(() => Effect.sync(() => completed.push(route))),
+          Effect.forkChild({ startImmediately: true }),
+        )
+      const first = yield* read("/api/provider")
       yield* Deferred.await(started)
-      const integrations = yield* request("GET", "/api/integration").pipe(Effect.forkScoped)
+      const routes = ["/api/provider", "/api/agent", "/api/model", "/api/skill", "/api/integration"]
+      const reads = yield* Effect.forEach(routes, read)
       const get = yield* request("GET", "/api/provider/custom").pipe(Effect.timeout("2 seconds"))
       expect(get.status).toBe(404)
       expect(yield* Effect.promise(() => get.json())).toMatchObject({
         _tag: "ProviderNotFoundError",
         providerID: "custom",
       })
-      expect(providers.pollUnsafe()).toBeUndefined()
-      expect(agents.pollUnsafe()).toBeUndefined()
+      yield* Effect.sleep("300 millis")
+      expect(completed).toEqual([])
       yield* Deferred.succeed(release, undefined)
-      const list = yield* Fiber.join(providers)
+      for (const fiber of reads) expect((yield* Fiber.join(fiber)).status).toBe(200)
+      const list = yield* Fiber.join(first)
       expect(list.status).toBe(200)
       expect(yield* Effect.promise(() => list.json())).toMatchObject({
         location: { directory: tmp.path },
         data: expect.arrayContaining([expect.objectContaining({ id: "custom" })]),
-      })
-      const agentList = yield* Fiber.join(agents)
-      expect(agentList.status).toBe(200)
-      expect(yield* Effect.promise(() => agentList.json())).toMatchObject({
-        data: expect.arrayContaining([
-          expect.objectContaining({ id: "build" }),
-          expect.objectContaining({ id: "reviewer" }),
-        ]),
-      })
-      const discovered = yield* Fiber.join(integrations)
-      expect(discovered.status).toBe(200)
-      expect(yield* Effect.promise(() => discovered.json())).toMatchObject({
-        data: expect.arrayContaining([expect.objectContaining({ id: "opencode" })]),
       })
     }),
   15_000,

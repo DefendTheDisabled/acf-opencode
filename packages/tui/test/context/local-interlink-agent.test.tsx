@@ -42,12 +42,29 @@ test("with Interlink on, a top-level session keeps its unlisted saved agent", as
   expect(await current({ entries: on, sessionID: "ses_general" })).toBe("general")
 })
 
-test("controls: Interlink off or unset, a child session, a hidden agent and a listed agent resolve as upstream", async () => {
+test("controls: Interlink off or unset, a child session and a listed agent resolve as upstream", async () => {
   expect(await current({ entries: off, sessionID: "ses_general" })).toBe("build")
   expect(await current({ entries: [], sessionID: "ses_general" })).toBe("build")
   expect(await current({ entries: on, sessionID: "ses_child" })).toBe("build")
-  expect(await current({ entries: on, sessionID: "ses_secret" })).toBe("build")
   expect(await current({ entries: on, sessionID: "ses_plan" })).toBe("plan")
+})
+
+// ACF: upstream #66795 keeps a saved hidden primary active (e.g. after a command selects it).
+// This is native selection, not the Interlink exception for an unlisted subagent, and cannot add a picker row.
+test("a saved hidden primary stays active with Interlink on or off but never enters the picker", async () => {
+  for (const entries of [on, off]) {
+    await using setup = await renderLocal({
+      agents,
+      sessions,
+      fetch: (url) => {
+        if (url.pathname === "/api/config") return json(entries)
+      },
+    })
+    await setup.data.session.sync("ses_secret")
+    setup.route.navigate({ type: "session", sessionID: "ses_secret" })
+    expect(setup.local.agent.current()?.id).toBe("secret")
+    expect(setup.local.agent.list().map((item) => item.id)).toEqual(["build", "plan"])
+  }
 })
 
 test("a launch argument keeps native precedence, listed or not (audit n-5)", async () => {

@@ -1,9 +1,6 @@
 /* oxlint-disable */
-import * as Context from "effect/Context"
-import * as Effect from "effect/Effect"
-import * as Exit from "effect/Exit"
-import * as Scope from "effect/Scope"
-import type { SqlClient } from "effect/sql/SqlClient"
+import { Context, Effect } from "effect"
+import { BeginTransaction, type SqlClient } from "effect/sql/SqlClient"
 import type { SqlError } from "effect/sql/SqlError"
 import type { EffectCacheShape } from "drizzle-orm/cache/core/cache-effect"
 import type { WithCacheConfig } from "drizzle-orm/cache/core/types"
@@ -32,8 +29,8 @@ export interface EffectSQLiteQueryEffectHKT extends QueryEffectHKTBase {
 /**
  * A SqlClient whose runtime rejects SQL transaction statements (BEGIN/COMMIT/SAVEPOINT) and
  * manages transactions natively instead — Cloudflare Durable Object SQLite. Producers set
- * `transactionStatements: false` (see `database/sqlite.workerd.ts`) and the session delegates
- * to the client's `withTransaction` rather than issuing transaction statements.
+ * `transactionStatements: false` (see `database/sqlite.workerd.ts`) so callers skip SQLite
+ * pragmas and `BeginTransaction` overrides.
  */
 export interface NativeTransactionSqlClient extends SqlClient {
   readonly transactionStatements: false
@@ -139,98 +136,47 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
     return Effect.serviceOption(this.client.transactionService).pipe(Effect.map((option) => option._tag === "Some"))
   }
 
-  private executeTransactionStatement(connection: Effect.Success<SqlClient["reserve"]>, query: string) {
-    return connection.executeUnprepared(query, [], undefined).pipe(Effect.asVoid)
-  }
-
-  private withTransaction<A, E, R>(effect: Effect.Effect<A, E, R>, config: SQLiteTransactionConfig | undefined) {
-    if (managesTransactionsNatively(this.client)) return this.client.withTransaction(effect)
-    return Effect.uninterruptibleMask((restore) =>
-      Effect.withFiber<A, E | SqlError, R>((fiber) => {
-        const services = fiber.context
-        const connectionOption = Context.getOption(services, this.client.transactionService)
-        const run = (connection: Effect.Success<SqlClient["reserve"]>, id: number) =>
-          Effect.provideContext(
-            restore(effect),
-            Context.add(services, this.client.transactionService, [connection, id]),
-          ).pipe(
-            Effect.exit,
-            Effect.flatMap((exit) => {
-              const finalize = Exit.isSuccess(exit)
-                ? id === 0
-                  ? this.executeTransactionStatement(connection, "commit").pipe(
-                      // SQLite keeps the transaction open after deferred constraint commit failures.
-                      Effect.catch((error) =>
-                        this.executeTransactionStatement(connection, "rollback").pipe(
-                          Effect.catch(() => Effect.void),
-                          Effect.andThen(Effect.fail(error)),
-                        ),
-                      ),
-                    )
-                  : this.executeTransactionStatement(connection, `release savepoint effect_sql_${id}`)
-                : id === 0
-                  ? this.executeTransactionStatement(connection, "rollback")
-                  : this.executeTransactionStatement(connection, `rollback to savepoint effect_sql_${id}`).pipe(
-                      Effect.andThen(
-                        this.executeTransactionStatement(connection, `release savepoint effect_sql_${id}`),
-                      ),
-                    )
-
-              return finalize.pipe(Effect.flatMap(() => exit))
-            }),
-          )
-
-        if (connectionOption._tag === "Some") {
-          const connection = connectionOption.value[0]
-          const id = connectionOption.value[1] + 1
-          return this.executeTransactionStatement(connection, `savepoint effect_sql_${id}`).pipe(
-            Effect.flatMap(() => run(connection, id)),
-          )
-        }
-
-        // ACF: CP-ocp-120 - reserving the connection and BEGIN are one attempt. While another
-        // connection holds the database lock, a failed attempt closes its own scope, returning the
-        // connection so Core's other statements proceed, and the attempt runs again after an
-        // asynchronous pause. Only the pauses can be interrupted. An interruption while reserving
-        // could land after the connection's permit is taken but before its release is registered,
-        // stranding the only connection; one between BEGIN and the transaction's own finalizer would
-        // leave a transaction open on it.
-        const begin = `begin ${config?.behavior ?? "deferred"}`
-        return Scope.make().pipe(
-          Effect.flatMap((outer) => {
-            const attempt = Scope.fork(outer).pipe(
-              Effect.flatMap((scope) =>
-                Scope.provide(this.client.reserve, scope).pipe(
-                  Effect.tap((connection) => this.executeTransactionStatement(connection, begin)),
-                  Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
-                ),
-              ),
-            )
-            return LockWait.retry(attempt, { sql: begin, client: this.client }, restore).pipe(
-              Effect.flatMap((connection) => run(connection, 0)),
-              Effect.onExit((exit) => Scope.close(outer, exit)),
-            )
-          }),
-        )
-      }),
-    )
-  }
-
+  // The client's own withTransaction serializes sibling savepoints on the transaction's connection, waits for that
+  // connection interruptibly, and skips a rollback once SQLite has already rolled the transaction back itself. Its
+  // default BEGIN is the client's: BEGIN IMMEDIATE, so a writer never fails with SQLITE_BUSY_SNAPSHOT on upgrade.
+  // ACF: CP-ocp-120 - while another connection holds the database lock, a top-level BEGIN fails with SQLITE_BUSY
+  // after the short busy wait; the transaction then starts again after an asynchronous pause
+  // (LockWait.transaction). The failed start has given the connection back, so Core's other statements go on
+  // meanwhile. Once the body has begun nothing is started again. A nested transaction's SAVEPOINT runs on the
+  // connection the outer one holds, so it takes upstream's path unchanged and is never retried.
   override transaction<A, E, R>(
     transaction: (tx: EffectSQLiteTransaction<TRelations>) => Effect.Effect<A, E, R>,
     config?: SQLiteTransactionConfig,
   ): Effect.Effect<A, E | SqlError, R> {
-    const { dialect, relations } = this
-
-    return this.withTransaction(
-      Effect.gen({ self: this }, function* () {
-        const tx = new EffectSQLiteTransaction<TRelations>(dialect, this, relations)
-
-        return yield* transaction(tx)
-      }),
-      config,
+    const body = Effect.suspend(() => transaction(new EffectSQLiteTransaction(this.dialect, this, this.relations)))
+    if (managesTransactionsNatively(this.client)) return this.client.withTransaction(body)
+    const behavior = config?.behavior === undefined ? undefined : `BEGIN ${config.behavior.toUpperCase()}`
+    const start = <X, Y, Z>(effect: Effect.Effect<X, Y, Z>) =>
+      behavior === undefined
+        ? this.client.withTransaction(effect)
+        : this.client
+            .withTransaction(Effect.provideService(effect, BeginTransaction, undefined))
+            .pipe(Effect.provideService(BeginTransaction, behavior))
+    return Effect.withFiber((fiber) =>
+      Context.getOption(fiber.context, this.client.transactionService)._tag === "Some"
+        ? start(body)
+        : LockWait.transaction(start, body, {
+            // The control statement the client runs: this call's behavior, a caller's BeginTransaction, or the
+            // client's own default. The default is read from the client only if a wait is reported, where a
+            // fault in reading it is dropped; it can never fail the transaction.
+            sql: behavior ?? fiber.getRef(BeginTransaction) ?? (() => defaultBegin(this.client)),
+            client: this.client,
+          }),
     )
   }
+}
+
+// ACF: CP-ocp-120 - the BEGIN that Core's official Bun and Node clients issue when no BeginTransaction is provided
+// (their `beginTransaction` option), named in the lock-wait warning. Another client's default is not known here.
+function defaultBegin(client: SqlClient) {
+  if (client.driver !== "sqlite-bun" && client.driver !== "sqlite-node") return "BEGIN (client default)"
+  const config = (client as SqlClient & { readonly config?: { readonly readonly?: unknown } }).config
+  return config?.readonly === true ? "BEGIN" : "BEGIN IMMEDIATE"
 }
 
 export class EffectSQLiteTransaction<TRelations extends AnyRelations> extends SQLiteEffectTransaction<
@@ -239,10 +185,4 @@ export class EffectSQLiteTransaction<TRelations extends AnyRelations> extends SQ
   TRelations
 > {
   static override readonly [entityKind]: string = "EffectSQLiteTransaction"
-
-  override transaction: <A, E, R>(
-    transaction: (
-      tx: SQLiteEffectTransaction<EffectSQLiteQueryEffectHKT, EffectSQLiteRunResult, TRelations>,
-    ) => Effect.Effect<A, E, R>,
-  ) => Effect.Effect<A, SqlError | E, R> = (tx) => this.session.transaction(tx)
 }

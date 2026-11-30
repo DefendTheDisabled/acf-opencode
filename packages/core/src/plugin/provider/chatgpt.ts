@@ -2,35 +2,41 @@ import type { IntegrationOAuthMethodRegistration } from "@opencode/plugin/effect
 import type { Context } from "@opencode/plugin/effect/plugin"
 import { define } from "@opencode/plugin/effect/plugin"
 // import { Deferred, Duration, Effect, Option, Schema, Semaphore, Stream } from "effect"
-import { Deferred, Effect, Option, Schema, Semaphore, Stream } from "effect"
+import { Deferred, Effect, Equal, Exit, Option, Schema, Semaphore } from "effect"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import type { Server, ServerResponse } from "node:http"
 import { App } from "../../app.js"
 import { Credential } from "../../credential.js"
-import { Bus } from "../../bus.js"
 import { Integration } from "../../integration.js"
 // import { IntegrationConnection } from "../../integration/connection.js"
 import { Model } from "../../model.js"
 import { OauthCallbackPage } from "../../oauth/page.js"
+import { OauthRedirect } from "../../oauth/redirect.js"
 import { Provider } from "../../provider.js"
 import { SessionAffinity } from "../../session/affinity.js"
 import type { PluginInternal } from "../internal.js"
 import { configuredSettings } from "./configured.js"
+import { storedCredential } from "./credential-settings.js"
+import { OpenAISubscriptionModels } from "./openai-subscription-models.js"
+import { ProviderRefresh } from "./refresh.js"
 
 // First-time sign-in registers a user-owned client; OpenAI returns its issued client ID on the callback.
 const registrationClientID = "dynamic_agent_client"
 const agentName = "OpenCode"
 const issuer = "https://auth.openai.com"
 const tokenURL = `${issuer}/api/accounts/oauth/token`
+const revokeURL = `${issuer}/api/accounts/oauth/revoke`
 const resource = "https://api.openai.com/v1"
 const tokenSharingScope = "chatgpt.tokens.use.direct"
 const providerID = Provider.ID.openai
 const integrationID = Integration.ID.make("openai")
 const methodID = Integration.MethodID.make("chatgpt-token-sharing")
 const modelCacheKey = (clientID: string) => `models:${clientID}`
+// Clients whose refresh token OpenAI rejected. Signing in while the active connection is one of these reconnects it.
+const expiredKey = "chatgpt-expired-clients"
+// The whole list when the catalog has no Sign in with ChatGPT list; ACF: otherwise it fills only the IDs that list
+// lacks. gpt-5.5 is rejected there.
 const fallbackModels = new Set([
-  "gpt-5.5",
-  "gpt-5.5-fast",
   "gpt-5.6-luna",
   "gpt-5.6-luna-fast",
   "gpt-5.6-sol",
@@ -54,6 +60,7 @@ const fallbackModels = new Set([
 ])
 const nonRetryableSharingCodes = [
   "subscription_sharing_usage_limit_exceeded",
+  "subscription_sharing_workplace_individual_usage_limit_exceeded",
   "subscription_sharing_user_not_eligible",
   "subscription_sharing_unsupported_capability",
   "subscription_sharing_route_not_supported",
@@ -87,15 +94,27 @@ type RemoteModel = typeof RemoteModel.Type
 const RemoteModels = Schema.Struct({ models: Schema.Array(RemoteModel) })
 const decodeCachedModels = Schema.decodeUnknownOption(Schema.Array(RemoteModel))
 
+const decodeInvalidGrant = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ error: Schema.Literal("invalid_grant") })),
+)
+const decodeExpired = Schema.decodeUnknownOption(Schema.Array(Schema.String))
+const expiredClients = (storage: Context["storage"]) =>
+  storage
+    .get(expiredKey)
+    .pipe(Effect.map((value) => Option.getOrElse(decodeExpired(value), (): readonly string[] => [])))
+const Metadata = Schema.Struct({
+  clientID: Schema.String,
+  scopes: Schema.optional(Schema.Array(Schema.String)),
+  email: Schema.optional(Schema.String),
+})
 const decodeMetadata = Schema.decodeUnknownOption(
   Schema.Struct({
-    clientID: Schema.String,
-    scopes: Schema.optional(Schema.Array(Schema.String)),
+    ...Metadata.fields,
     models: Schema.optional(Schema.Array(RemoteModel)),
   }),
 )
 
-const signIn = (app: App.Info, savedClientID: () => string | undefined, storage: Context["storage"]) =>
+const signIn = (app: App.Info, active: () => Credential.OAuth | undefined, storage: Context["storage"]) =>
   ({
     integrationID,
     method: {
@@ -111,8 +130,14 @@ const signIn = (app: App.Info, savedClientID: () => string | undefined, storage:
         const pkce = yield* Effect.promise(generatePKCE)
         const state = randomValue()
         const nonce = randomValue()
-        const savedID = savedClientID()
-        const received = yield* Deferred.make<{ code: string; clientID?: string; response: ServerResponse }, Error>()
+        // Each issued client only accepts its own ChatGPT account. Signing in while connected adds another account,
+        // which needs a new client, unless the active connection has expired and this reconnects it.
+        const metadata = Option.getOrUndefined(decodeMetadata(active()?.metadata))
+        const expired = yield* expiredClients(storage)
+        const reconnect = metadata && expired.includes(metadata.clientID) ? metadata : undefined
+        const savedID = reconnect?.clientID
+        // `response` is the browser's pending callback request; a pasted redirect has none.
+        const received = yield* Deferred.make<{ code: string; clientID?: string; response?: ServerResponse }, Error>()
         // Lazy so runtimes without a loopback listener (workerd) never evaluate node:http.
         const { createServer } = yield* Effect.promise(() => import("node:http"))
         const server = createServer((request, response) => {
@@ -124,7 +149,7 @@ const signIn = (app: App.Info, savedClientID: () => string | undefined, storage:
           const error = url.searchParams.get("error_description") ?? url.searchParams.get("error")
           const authorizationCode = url.searchParams.get("code")
           if (error) {
-            Effect.runFork(Deferred.fail(received, new Error(error)))
+            Deferred.doneUnsafe(received, Exit.fail(new Error(error)))
             response
               .writeHead(400, { "Content-Type": "text/html" })
               .end(OauthCallbackPage.error(error, { provider: "ChatGPT" }))
@@ -132,15 +157,16 @@ const signIn = (app: App.Info, savedClientID: () => string | undefined, storage:
           }
           if (!authorizationCode || url.searchParams.get("state") !== state) {
             const message = authorizationCode ? "Invalid OAuth state" : "Missing authorization code"
-            Effect.runFork(Deferred.fail(received, new Error(message)))
+            Deferred.doneUnsafe(received, Exit.fail(new Error(message)))
             response
               .writeHead(400, { "Content-Type": "text/html" })
               .end(OauthCallbackPage.error(message, { provider: "ChatGPT" }))
             return
           }
           if (
-            !Effect.runSync(
-              Deferred.succeed(received, {
+            !Deferred.doneUnsafe(
+              received,
+              Exit.succeed({
                 code: authorizationCode,
                 clientID: url.searchParams.get("client_id") ?? undefined,
                 response,
@@ -154,14 +180,14 @@ const signIn = (app: App.Info, savedClientID: () => string | undefined, storage:
         const redirect = `http://127.0.0.1:${port}/auth/callback`
         return {
           mode: "auto" as const,
-          url: authorizeURL(redirect, pkce, state, nonce, savedID, hostID),
+          url: authorizeURL(redirect, pkce, state, nonce, savedID, hostID, reconnect),
           instructions: "Complete authorization in your browser. This window will close automatically.",
           callback: Effect.gen(function* () {
             const result = yield* Deferred.await(received)
             const respond = (error?: string) =>
               Effect.sync(() =>
                 result.response
-                  .writeHead(error ? 400 : 200, { "Content-Type": "text/html" })
+                  ?.writeHead(error ? 400 : 200, { "Content-Type": "text/html" })
                   .end(
                     error
                       ? OauthCallbackPage.error(error, { provider: "ChatGPT" })
@@ -185,17 +211,40 @@ const signIn = (app: App.Info, savedClientID: () => string | undefined, storage:
                   ),
                 )
               if (!tokens.id_token) return yield* Effect.fail(new Error("ChatGPT sign-in did not return an ID token."))
+              // ACF: the ID token is verified, but its email is not kept (see `credential`).
               yield* verifyIDToken(tokens.id_token, clientID, nonce)
-              return credential(tokens, clientID)
+              const stale = yield* expiredClients(storage)
+              if (stale.includes(clientID))
+                yield* storage.set(
+                  expiredKey,
+                  stale.filter((id) => id !== clientID),
+                )
+              return credential(tokens, { clientID })
             }).pipe(
               Effect.tap(() => respond()),
               Effect.tapError((error) => respond(error instanceof Error ? error.message : "ChatGPT sign-in failed")),
-              Effect.onInterrupt(() => Effect.sync(() => result.response.destroy())),
+              Effect.onInterrupt(() => Effect.sync(() => result.response?.destroy())),
             )
+          }),
+          submit: OauthRedirect.submit({
+            state,
+            callback: received,
+            received: (code, params) => ({ code, clientID: params.get("client_id") ?? undefined }),
           }),
         }
       }),
-    refresh: (value) => refresh(value, app),
+    refresh: (value) =>
+      refresh(value, app).pipe(
+        Effect.tapError((error) =>
+          Effect.gen(function* () {
+            const clientID = Option.getOrUndefined(decodeMetadata(value.metadata))?.clientID
+            if (!(error instanceof SignInExpired) || !clientID) return
+            const expired = yield* expiredClients(storage)
+            if (!expired.includes(clientID)) yield* storage.set(expiredKey, [...expired, clientID])
+          }),
+        ),
+      ),
+    revoke: (value) => revoke(value, app),
   }) satisfies IntegrationOAuthMethodRegistration
 
 function listen(server: Server) {
@@ -214,7 +263,6 @@ function listen(server: Server) {
 export const ChatGPTPlugin = define({
   id: "opencode.provider.chatgpt",
   effect: Effect.fn(function* (ctx) {
-    const bus = yield* Bus.Service
     const credentials = yield* Credential.Service
     const loading = Semaphore.makeUnsafe(1)
     let chatgpt: Credential.OAuth | undefined
@@ -223,23 +271,20 @@ export const ChatGPTPlugin = define({
 
     const load = Effect.fn("ChatGPTPlugin.load")(function* () {
       // const previous = IntegrationConnection.key(source)
-      const connection = yield* ctx.integration.connection.active(integrationID)
-      const credential = connection
-        ? yield* ctx.integration.connection.resolve(connection).pipe(Effect.orElseSucceed(() => undefined))
-        : undefined
+      const { connection, credential } = yield* storedCredential(ctx, integrationID)
       chatgpt = credential?.type === "oauth" && credential.methodID === methodID ? credential : undefined
+      const previous = source
       source = chatgpt ? connection : undefined
       // if (previous !== IntegrationConnection.key(source)) {
       //   const metadata = Option.getOrUndefined(decodeMetadata(chatgpt?.metadata))
       //   const stored = metadata ? yield* ctx.storage.get(modelCacheKey(metadata.clientID)) : undefined
       //   available = Option.getOrUndefined(decodeCachedModels(stored))
       // }
+      return !Equal.equals(previous, source)
     })
 
     yield* ctx.integration.transform((editor) => {
-      editor.method.update(
-        signIn(ctx.app, () => Option.getOrUndefined(decodeMetadata(chatgpt?.metadata))?.clientID, ctx.storage),
-      )
+      editor.method.update(signIn(ctx.app, () => chatgpt, ctx.storage))
     })
     yield* Effect.forEach(
       yield* credentials.list(Integration.ID.make("openai")),
@@ -253,15 +298,22 @@ export const ChatGPTPlugin = define({
           const saved = yield* ctx.storage.get(modelCacheKey(metadata.clientID))
           if (!Option.isSome(decodeCachedModels(saved)) && metadata.models)
             yield* ctx.storage.set(modelCacheKey(metadata.clientID), metadata.models)
-          const { models: _, ...rest } = value.metadata ?? {}
+          // ACF: the conversion writes only the metadata this method keeps (see `credential`), not the raw legacy
+          // metadata, so an account email or any other field the old row carried is not written back.
           yield* credentials.update(entry.id, {
-            value: Credential.OAuth.make({ ...value, methodID, metadata: rest }),
+            value: Credential.OAuth.make({
+              ...value,
+              methodID,
+              metadata: { clientID: metadata.clientID, ...(metadata.scopes ? { scopes: metadata.scopes } : {}) },
+            }),
           })
         })
       },
       { discard: true },
     )
     yield* load()
+    // Temporary: the Sign in with ChatGPT list from models.dev, see openai-subscription-models.ts.
+    const plan = yield* OpenAISubscriptionModels.track("openai-chatgpt", ctx.provider.reload())
     yield* ctx.session.hook(
       "retry",
       (event) =>
@@ -308,7 +360,11 @@ export const ChatGPTPlugin = define({
         // models: available
         //   ? deriveModels(available, Array.from(item.models.values()))
         //   : Array.from(item.models.values()).filter((model) => fallbackModels.has(model.id)),
-        models: Array.from(item.models.values()).filter((model) => fallbackModels.has(model.id)),
+        // ACF: models.dev's list comes first for the IDs it has; the built-in list fills only what it lacks, so a
+        // configured model the catalog's list drops (or doesn't have yet) is not silently hidden.
+        models: Array.from(item.models.values()).filter(
+          (model) => plan.current?.has(model.id) || fallbackModels.has(model.id),
+        ),
         sourceConnection: source,
       })
     })
@@ -361,12 +417,10 @@ export const ChatGPTPlugin = define({
     //     }),
     //   )
     // })
-    const reload = () => loading.withPermit(load().pipe(Effect.andThen(ctx.provider.reload())))
     // .pipe(Effect.andThen(refreshModels().pipe(Effect.forkScoped, Effect.asVoid)))
-    yield* bus.subscribe(Credential.Event.Switched).pipe(
-      Stream.filter((event) => event.data.integrationID === integrationID),
-      Stream.runForEach(reload),
-      Effect.forkScoped({ startImmediately: true }),
+    yield* ProviderRefresh.onSwitch(
+      integrationID,
+      loading.withPermit(ProviderRefresh.reloadIfChanged(load(), ctx.provider.reload())),
     )
     // yield* refreshModels().pipe(Effect.forkScoped)
     // yield* Effect.sleep(Duration.minutes(15)).pipe(Effect.andThen(refreshModels), Effect.forever, Effect.forkScoped)
@@ -392,22 +446,53 @@ function exchange(code: string, clientID: string, redirect: string, pkce: Pkce, 
   })
 }
 
-function refresh(value: Credential.OAuth, app: App.Info) {
+export function refresh(value: Credential.OAuth, app: App.Info, url = tokenURL) {
   return Effect.gen(function* () {
     const metadata = Option.getOrUndefined(decodeMetadata(value.metadata))
     if (!metadata)
       return yield* Effect.fail(new Error("This ChatGPT connection has no registered client ID. Connect again."))
-    const tokens = yield* request<TokenResponse>(tokenURL, {
-      method: "POST",
-      headers: headers(app),
-      body: new URLSearchParams({
-        grant_type: "refresh_token",
-        client_id: metadata.clientID,
-        refresh_token: value.refresh,
-        resource,
-      }).toString(),
-    })
-    return credential(tokens, metadata.clientID, metadata.scopes)
+    const tokens = yield* request<TokenResponse>(
+      url,
+      {
+        method: "POST",
+        headers: headers(app),
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: metadata.clientID,
+          refresh_token: value.refresh,
+          resource,
+        }).toString(),
+      },
+      "This ChatGPT sign-in has expired or was revoked. Connect again.",
+    )
+    return credential(tokens, metadata)
+  })
+}
+
+// Revokes the refresh token so OpenAI ends the session; already-invalid tokens also answer 200.
+export function revoke(value: Credential.OAuth, app: App.Info, url = revokeURL) {
+  return Effect.gen(function* () {
+    const metadata = Option.getOrUndefined(decodeMetadata(value.metadata))
+    if (!metadata) return yield* Effect.fail(new Error("This ChatGPT connection has no registered client ID."))
+    yield* Effect.tryPromise({
+      try: async (signal) => {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: headers(app),
+          body: new URLSearchParams({
+            token: value.refresh,
+            token_type_hint: "refresh_token",
+            client_id: metadata.clientID,
+          }).toString(),
+          signal,
+        })
+        if (!response.ok) throw new Error(`Revocation failed: ${response.status}`)
+      },
+      catch: (cause) => cause,
+    }).pipe(
+      // Logout waits on this, so give up quickly; an unrevoked token just expires unused.
+      Effect.timeout("5 seconds"),
+    )
   })
 }
 
@@ -480,30 +565,47 @@ export function verifyIDToken(
       })
       if (typeof payload.sub !== "string" || !payload.sub.trim()) throw new Error("ID token subject is missing")
       if (payload.nonce !== nonce) throw new Error("ID token nonce does not match this sign-in attempt")
+      return typeof payload.email === "string" ? payload.email : undefined
     },
     catch: (cause) => new Error("ChatGPT sign-in returned an invalid ID token.", { cause }),
   })
 }
 
-function request<A>(url: string, init: RequestInit) {
+class SignInExpired extends Error {}
+
+// `rejected` replaces the error when OpenAI answers invalid_grant, which means different things per grant type.
+function request<A>(url: string, init: RequestInit, rejected?: string) {
   return Effect.tryPromise({
     try: async (signal) => {
       const response = await fetch(url, { ...init, signal })
-      if (!response.ok) throw new Error(`Request failed: ${response.status}`)
-      return response.json() as Promise<A>
+      if (response.ok) return response.json() as Promise<A>
+      if (rejected && Option.isSome(decodeInvalidGrant(await response.text()))) throw new SignInExpired(rejected)
+      throw new Error(`Request failed: ${response.status}`)
     },
     catch: (cause) => cause,
   })
 }
 
-function credential(tokens: TokenResponse, clientID: string, scopes?: ReadonlyArray<string>) {
+// ACF: the stored credential never carries the account's email. Upstream keeps it in `metadata.email` so a reconnect
+// can preselect the account (`login_hint`); ACF keeps provider-account identity out of Core's database, and the
+// reconnect needs no email to stay on the same account: the issued client accepts only the account it was issued
+// for, so the reconnect sends that client ID and the browser only loses its preselection. Every write here (sign-in,
+// refresh, and the conversion of legacy `chatgpt-browser` rows, which rewrites them anyway) keeps only clientID and
+// scopes. A row of this method that already has an email (another build) still decodes: while it is the active
+// connection, each reconnect of its expired client still preselects that account, and a successful refresh rewrites
+// the row without the email. A sign-in or reconnect saves a new credential and leaves the earlier row as it is until
+// it is removed; nothing else here rewrites or purges stored rows.
+function credential(tokens: TokenResponse, metadata: typeof Metadata.Type) {
   return Credential.OAuth.make({
     type: "oauth",
     methodID,
     refresh: tokens.refresh_token,
     access: tokens.access_token,
     expires: Date.now() + (tokens.expires_in ?? 3600) * 1000,
-    metadata: { clientID, scopes: tokens.scope?.split(" ").filter(Boolean) ?? scopes ?? [] },
+    metadata: {
+      clientID: metadata.clientID,
+      scopes: tokens.scope?.split(" ").filter(Boolean) ?? metadata.scopes ?? [],
+    },
   })
 }
 
@@ -529,11 +631,14 @@ function authorizeURL(
   nonce: string,
   savedID: string | undefined,
   hostID: string,
+  account?: { email?: string },
 ) {
   return `${issuer}/api/accounts/authorize?${new URLSearchParams({
     client_id: savedID ?? registrationClientID,
     ...(savedID ? {} : { agent_name_hint: agentName }),
     ext_agent_host_id: hostID,
+    // Preselect the account being reconnected.
+    ...(account?.email ? { login_hint: account.email } : {}),
     // Enable only for user-requested consent retries after OpenAI confirms deployment;
     // ordinary sign-ins must not force reconsent.
     // force_reconsent: "true",

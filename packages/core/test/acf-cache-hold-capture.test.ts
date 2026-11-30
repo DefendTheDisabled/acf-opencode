@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
-import { HttpOptions, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
-import { LLMClient } from "@opencode/ai/route"
+import { LanguageModel, Message, SystemPart, ToolDefinition, type LLMRequest } from "@opencode/ai/effect"
+import { LLMClient, mergeTransport } from "@opencode/ai/route"
 import { CacheHold } from "@opencode/core/acf/cache-hold/service"
 import { CacheHoldCaches } from "@opencode/core/acf/cache-hold/caches"
 import { CacheHoldPool } from "@opencode/core/acf/cache-hold/pool"
@@ -50,14 +50,15 @@ const held = (service: CacheHold.Interface, input: CacheHold.Observation = obser
     return yield* attempt.accept(true, measured)
   })
 
-const withHeaders = (headers: Record<string, string>) =>
-  new LLMRequest({
-    model: model("api").model,
-    system: [],
-    messages: [],
-    tools: [],
-    http: new HttpOptions({ headers }),
-  })
+// v2.4.3 (#60970): a request is a plain object, and its headers are top-level transport fields, no longer in `http`.
+const plain = (fields: Pick<LLMRequest, "headers" | "http" | "fetch"> = {}): LLMRequest => ({
+  model: model("api").model,
+  system: [],
+  messages: [],
+  tools: [],
+  ...fields,
+})
+const withHeaders = (headers: Record<string, string>) => plain({ headers })
 
 describe("cache-hold observation boundaries (CP-ocp-116)", () => {
   for (const automatic of [false, true])
@@ -149,13 +150,7 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
     Effect.gen(function* () {
       const service = yield* holds()
       for (const query of ["key", "API_KEY", "apikey", "token", "access_token", "sig"]) {
-        const request = new LLMRequest({
-          model: model("api").model,
-          system: [],
-          messages: [],
-          tools: [],
-          http: new HttpOptions({ query: { [query]: "invented" } }),
-        })
+        const request = plain({ http: { query: { [query]: "invented" } } })
         expect(yield* held(service, observation({ request }))).toBe(false)
         expect(yield* held(service, observation({ url: `https://anthropic.test/v1/messages?${query}=invented` }))).toBe(
           false,
@@ -168,6 +163,65 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
       expect(yield* held(service, observation({ request: withHeaders({ "x-authorization-mode": "plain" }) }))).toBe(
         true,
       )
+    }),
+  )
+
+  // v2.4.3 transport fields: a request's own `fetch` would carry the hold past its fenced client, and the hold's
+  // client does not present a client certificate (nor should a capture keep one); an ordinary top-level header is
+  // still a candidate.
+  it.effect("a request with its own fetch or a client certificate is not kept; a plain header is", () =>
+    Effect.gen(function* () {
+      const service = yield* holds()
+      expect(yield* held(service, observation({ request: plain({ fetch: globalThis.fetch }) }))).toBe(false)
+      expect(
+        yield* held(service, observation({ request: plain({ http: { tls: { cert: "invented", key: "invented" } } }) })),
+      ).toBe(false)
+      expect(yield* held(service, observation({ request: plain({ headers: { "x-trace": "invented" } }) }))).toBe(true)
+    }),
+  )
+
+  // The Claude route as v2.4.3's model resolver builds it (V2-60): the provider's timeouts (a configured
+  // `headerTimeout` included) and its `http` transport fields land on the model's options, and the request compiles
+  // through the real client and the provider plugin's `http.request` hook, as the Claude add-on's requests do. Without
+  // a client certificate that request is kept; with one (a provider `tls` setting) the same route is not.
+  const claude = (tls?: { readonly cert: string; readonly key: string }) => {
+    const base = model("plugin")
+    return {
+      ...base,
+      model: LanguageModel.update(base.model, {
+        options: {
+          ...base.model.options,
+          ...mergeTransport(base.model.options, {
+            timeout: { headers: 120_000, chunk: 900_000 },
+            http: { encoding: undefined, tls },
+          }),
+        },
+      }),
+    }
+  }
+  it.effect("a Claude-route request compiled with its model's transport options is kept; with a certificate it is not", () =>
+    Effect.gen(function* () {
+      const current = yield* setup
+      for (const tls of [undefined, { cert: "invented-cert", key: "invented-key" }]) {
+        const selected = claude(tls)
+        current.catalog.entries = catalog(selected).entries
+        const attempt = yield* current.holds.acquire(current.root.id)
+        if (!attempt) return yield* Effect.die("missing attempt")
+        const prepared = yield* current.prepare(attempt, selected)
+        // Core's session request never sets its own `fetch`.
+        expect(prepared.request.fetch).toBeUndefined()
+        const generated = yield* LLMClient.generate(prepared.request, prepared.options).pipe(
+          Effect.provide(current.response()),
+        )
+        expect(current.holds.stats().pending).toBe(tls === undefined ? 1 : 0)
+        expect(yield* attempt.accept(true, generated.usage)).toBe(tls === undefined)
+        if (tls !== undefined) continue
+        const capture = current.holds.get(current.root.id)
+        expect(capture).toBeDefined()
+        expect(capture?.settings.timeout).toMatchObject({ headers: 120_000, chunk: 900_000 })
+        expect(capture?.settings.http?.tls).toBeUndefined()
+        expect(Object.keys(capture?.settings ?? {})).not.toContain("fetch")
+      }
     }),
   )
 
@@ -324,14 +378,7 @@ describe("cache-hold observation boundaries (CP-ocp-116)", () => {
     () =>
       Effect.gen(function* () {
         const service = yield* holds()
-        const overlaid = (overlay: Record<string, unknown>) =>
-          new LLMRequest({
-            model: model("api").model,
-            system: [],
-            messages: [],
-            tools: [],
-            http: new HttpOptions({ body: overlay }),
-          })
+        const overlaid = (overlay: Record<string, unknown>) => plain({ http: { body: overlay } })
         expect(yield* held(service, observation({ request: overlaid({ mcp_servers: [] }) }))).toBe(false)
         expect(yield* held(service, observation({ request: overlaid({ unknown_flag: true }) }))).toBe(false)
         expect(yield* held(service, observation({ request: overlaid({ system: "replaced" }) }))).toBe(false)

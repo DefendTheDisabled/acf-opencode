@@ -1,9 +1,10 @@
 // ACF CP-ocp-104 §2.4: the asks list. The entry builder is pure; the rest runs the whole application against a fake
 // server: off reads nothing new, on lists only the questions this view's own prompt does not show, a chosen question
 // is answered in place for the session that asked, and a reconnection re-reads every active session's questions.
-import type { FormInfo, PermissionRequest, SessionInfo } from "@opencode/client"
+import type { FormInfo, PermissionRequest, SessionInfo, SessionMessageInfo } from "@opencode/client"
 import { describe, expect, test } from "bun:test"
 import { Renderable, TextareaRenderable } from "@opentui/core"
+import { takeDraft } from "../../../src/component/prompt/draft-stash"
 import {
   familyRoot,
   formTitle,
@@ -416,20 +417,32 @@ test("on: lists the question from outside this view's family and answers it for 
   ])
 })
 
-// The maintainer's chord (November 8), shipped in ACF's TUI config by CP-105 rather than as a source default: the configured
-// `<leader>p` opens the only pending question, and without that config the same keys do nothing ("none").
-for (const enabled of [true, false])
-  test(`${enabled ? "on" : "off"}: the empty pending-asks chord ${enabled ? "shows a notice without typing p" : "keeps native fallthrough"}`, async () => {
+// ACF: CP-105 binds this in config, not by default. With no reachable pending-asks command, #66841 handles the
+// leader miss natively: it does not type the last key. A bare key must still type after every case.
+for (const item of [
+  { enabled: true, bound: true, notice: true, label: "enabled and bound" },
+  { enabled: false, bound: true, notice: false, label: "disabled and bound" },
+  { enabled: true, bound: false, notice: false, label: "enabled but unbound" },
+])
+  test(`empty pending-asks chord: ${item.label} runs only a reachable shortcut without changing the draft`, async () => {
+    // Each fixture has its own state directory, but the TUI's in-process draft stash is keyed by session ID.
+    using draft = {
+      sessionID: "ses_view",
+      [Symbol.dispose]() {
+        takeDraft(this.sessionID)
+      },
+    }
+    takeDraft(draft.sessionID)
     const state = { late: false, requests: [] as string[], replies: [] }
     await using app = await createAppFixture({
       width: 120,
       height: 36,
       config: {
         animations: false,
-        session: { pending_asks: enabled },
-        keybinds: { "session.pending_asks": "<leader>p" },
+        session: { pending_asks: item.enabled },
+        ...(item.bound ? { keybinds: { "session.pending_asks": "<leader>p" } } : {}),
       },
-      args: { sessionID: "ses_view" },
+      args: { sessionID: draft.sessionID },
       fetch: server(state, { mine: [], peer: [] }),
     })
     await app.waitForFrame(
@@ -437,16 +450,16 @@ for (const enabled of [true, false])
       { maxPasses: 200 },
     )
     const prompt = app.renderer.currentFocusedRenderable as TextareaRenderable
-    await app.mockInput.typeText("Keep this draft")
-    const draft = prompt.plainText
+    app.mockInput.pressKey("a")
+    await app.waitForFrame(() => prompt.plainText === "a", { maxPasses: 100 })
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("p")
-    const frame = await app.waitForFrame(
-      (value) => (enabled ? value.includes("No questions waiting") : prompt.plainText === draft + "p"),
-      { maxPasses: 100 },
-    )
-    expect(prompt.plainText).toBe(enabled ? draft : draft + "p")
-    expect(frame.includes("No questions waiting")).toBe(enabled)
+    if (item.notice) await app.waitForFrame((value) => value.includes("No questions waiting"), { maxPasses: 100 })
+    await app.renderOnce()
+    expect(prompt.plainText).toBe("a")
+    app.mockInput.pressKey("p")
+    const frame = await app.waitForFrame(() => prompt.plainText === "ap", { maxPasses: 100 })
+    expect(frame.includes("No questions waiting")).toBe(item.notice)
     expect(listShown(frame)).toBe(false)
     expect(listed(frame)).toEqual([])
   })
@@ -515,7 +528,7 @@ const reset = (id: string, sessionID: string) =>
 
 async function openChosen(app: Awaited<ReturnType<typeof createAppFixture>>) {
   app.mockInput.pressKey("p", { ctrl: true })
-  await app.waitForFrame((value) => value.includes("Commands"), { maxPasses: 200 })
+  await app.waitForFrame((value) => value.includes("Commands") || value.includes("Search commands"), { maxPasses: 200 })
   await app.mockInput.typeText("Answer pending")
   await app.waitForFrame((value) => value.includes("Answer pending questions"), { maxPasses: 200 })
   app.mockInput.pressEnter()
@@ -601,44 +614,174 @@ test("proof 30: a limit question chosen from the list offers Allow once and Reje
   expect(frame).toContain("100 of 100 exchanges")
 })
 
-// B4 audit B4-02: a foreign patch is answered from the request alone, so every file it changes must be on screen.
-test("audit B4-02: foreign native patch consent shows every resource", async () => {
-  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
-  const first = "--- first.txt\n+++ first.txt\n@@ -1 +1 @@\n-old\n+new\n"
-  const second = "--- second.txt\n+++ second.txt\n@@ -1 +1 @@\n-before\n+after\n"
-  await using app = await createAppFixture({
-    width: 120,
-    height: 35,
-    config: { animations: false, session: { pending_asks: true } },
-    args: { sessionID: "ses_view" },
-    fetch: server(state, {
-      mine: [],
-      peer: [
-        ask("per_patch", "ses_peer", {
-          action: "edit",
-          resources: ["first.txt", "second.txt"],
-          source: { type: "tool", messageID: "msg_patch", id: "call_patch" },
-          metadata: {
-            filepath: "first.txt, second.txt",
-            diff: first + second,
-            files: [
-              { path: "first.txt", patch: first },
-              { path: "second.txt", patch: second },
-            ],
-          },
-        }),
-      ],
-    }),
+function foreignPatch(resources: string[], save?: string[]) {
+  const files = resources.map((path, index) => ({
+    file: path,
+    patch: `--- ${path}\n+++ ${path}\n@@ -1 +1 @@\n-before-${index}\n+after-${index}\n`,
+  }))
+  return ask("per_patch", "ses_peer", {
+    action: "edit",
+    resources,
+    save,
+    source: { type: "tool", messageID: "msg_patch", id: "call_patch" },
+    metadata: { filepath: resources.join(", "), diff: files.map((file) => file.patch).join(""), files },
   })
+}
+
+async function openForeignPatch(app: Awaited<ReturnType<typeof createAppFixture>>) {
   await app.ready
   await app.waitForFrame((frame) => frame.includes("△ Peer work (principal)"), { maxPasses: 200 })
   await openChosen(app)
-  const frame = await app.waitForFrame((frame) => frame.includes("Details not loaded") && frame.includes("first.txt"), {
-    maxPasses: 200,
+  return app.waitForFrame(
+    (frame) => frame.includes("Details not loaded") && frame.includes("Edit first.txt") && frame.includes("Allow once"),
+    { maxPasses: 200 },
+  )
+}
+
+// ACF B4-02: this request is answered from the request alone. Check the drawn rows in the collapsed dock, not
+// just the presenter data or a fullscreen frame (both already showed the second file when the dock clipped it).
+for (const redesign of [false, true])
+  test(`audit B4-02: foreign native patch consent shows every resource (${redesign ? "new" : "classic"})`, async () => {
+    const state = { late: false, requests: [] as string[], replies: [] }
+    await using app = await createAppFixture({
+      width: 120,
+      height: 35,
+      config: {
+        animations: false,
+        session: { pending_asks: true },
+        experimental: { "new-designs": redesign },
+        theme: { name: redesign ? "opencode" : "opencode-classic" },
+      },
+      args: { sessionID: "ses_view" },
+      fetch: server(state, { mine: [], peer: [foreignPatch(["first.txt", "second.txt"])] }),
+    })
+    const frame = await openForeignPatch(app)
+    expect(frame).toContain("Also changes (diff not shown):")
+    expect(frame).toContain("- second.txt")
+    const diff = await app.waitForFrame((value) => value.includes("+ after-0"), { maxPasses: 100 })
+    expect(diff).not.toContain("after-1")
+    expect(diff).toContain("Allow once")
+    expect(state.replies).toEqual([])
   })
-  expect(frame).toContain("second.txt")
-  expect(frame).toContain("Also changes (diff not shown):")
+
+test("audit B4-02: narrow foreign patch dock scrolls all filenames and the first diff, keeping choices fixed", async () => {
+  const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+  const extras = Array.from({ length: 12 }, (_, index) => `extra-${String(index).padStart(2, "0")}.txt`)
+  await using app = await createAppFixture({
+    width: 76,
+    height: 24,
+    config: { animations: false, session: { pending_asks: true }, scroll: { speed: 1 } },
+    args: { sessionID: "ses_view" },
+    fetch: server(state, { mine: [], peer: [foreignPatch(["first.txt", ...extras], ["project/*"])] }),
+  })
+  const initial = await openForeignPatch(app)
+  expect(initial).not.toContain(extras.at(-1)!)
+  const row = initial.split("\n").findIndex((line) => line.includes("Also changes (diff not shown):"))
+  expect(row).toBeGreaterThanOrEqual(0)
+  const frames = [initial]
+  for (let i = 0; i < extras.length + 6 && !frames.at(-1)?.includes("+ after-0"); i++) {
+    await app.mockMouse.scroll(12, row, "down")
+    await app.renderOnce()
+    frames.push(app.captureCharFrame())
+  }
+  for (const file of extras) expect(frames.some((frame) => frame.includes(`- ${file}`))).toBe(true)
+  expect(frames.at(-1)).toContain("+ after-0")
+  for (const frame of frames) {
+    expect(frame).toContain("Edit first.txt")
+    expect(frame).toContain("Allow once")
+    expect(frame).toContain("Allow until restart")
+    expect(frame).toContain("Always allow")
+    expect(frame).toContain("Reject")
+  }
+  expect(state.replies).toEqual([])
+  app.mockInput.pressEnter()
+  await app.waitFor(() => state.replies.length > 0)
+  expect(state.replies).toEqual([
+    { path: "/api/session/ses_peer/permission/per_patch/reply", body: expect.objectContaining({ decision: "once" }) },
+  ])
 })
+
+for (const verbosity of ["low", "high"] as const)
+  test(`audit B4-02: a short collapsed dock at ${verbosity} verbosity shows four filenames at once`, async () => {
+    const state = { late: false, requests: [] as string[], replies: [] }
+    const files = ["first.txt", "second.txt", "third.txt", "fourth.txt"]
+    await using app = await createAppFixture({
+      width: 120,
+      height: 18,
+      config: { animations: false, session: { pending_asks: true, verbosity } },
+      args: { sessionID: "ses_view" },
+      fetch: server(state, { mine: [], peer: [foreignPatch(files)] }),
+    })
+    const frame = await openForeignPatch(app)
+    expect(frame).toContain("Also changes (diff not shown):")
+    for (const file of files.slice(1)) expect(frame).toContain(`- ${file}`)
+    expect(frame).toContain("Allow once")
+    expect(frame).toContain("Reject")
+    expect(frame).not.toContain("ctrl+f minimize")
+    expect(state.replies).toEqual([])
+  })
+
+// ACF L1: the native Edit permission covers the whole patch even when its tool call is loaded in this own session.
+for (const verbosity of ["low", "high"] as const)
+  test(`audit L1: the loaded patch lists all three files at ${verbosity} verbosity in the 18-row dock`, async () => {
+    const state = { late: false, requests: [] as string[], replies: [] as { path: string; body: unknown }[] }
+    const files = ["first.txt", "second.txt", "third.txt"]
+    const request = { ...foreignPatch(files, files), sessionID: "ses_view" }
+    const message: SessionMessageInfo = {
+      type: "assistant",
+      id: "msg_patch",
+      agent: "build",
+      model: { providerID: "provider", id: "model" },
+      time: { created: 1 },
+      content: [
+        {
+          type: "tool",
+          id: "call_patch",
+          name: "patch",
+          time: { created: 1, ran: 1 },
+          state: {
+            status: "running",
+            input: {
+              patchText: [
+                "*** Begin Patch",
+                ...files.flatMap((file, index) => [`*** Update File: ${file}`, "@@", `-before-${index}`, `+after-${index}`]),
+                "*** End Patch",
+              ].join("\n"),
+            },
+            metadata: {},
+          },
+        },
+      ],
+    }
+    const fallback = server(state, { mine: [], peer: [] })
+    await using app = await createAppFixture({
+      width: 120,
+      height: 18,
+      config: { animations: false, session: { verbosity } },
+      args: { sessionID: "ses_view" },
+      fetch: (url, requestInfo) => {
+        if (url.pathname === "/api/session/ses_view/message") return json({ data: [message], cursor: {} })
+        if (url.pathname === "/api/session/ses_view/permission") return json({ data: [request] })
+        return fallback(url, requestInfo)
+      },
+    })
+    const frame = await app.waitForFrame(
+      (value) => value.includes("Edit first.txt") && value.includes("Allow once") && !value.includes("Details not loaded"),
+      { maxPasses: 200 },
+    )
+    for (const file of files.slice(1)) expect(frame).toContain(`- ${file}`)
+    expect(frame).toContain("Also changes (diff not shown):")
+    expect(frame).toContain("Allow until restart")
+    expect(frame).toContain("Always allow")
+    expect(frame).toContain("Reject")
+    expect(frame).not.toContain("ctrl+f minimize")
+    expect(state.replies).toEqual([])
+    app.mockInput.pressEnter()
+    await app.waitFor(() => state.replies.length > 0, { maxPasses: 100 })
+    expect(state.replies).toEqual([
+      { path: "/api/session/ses_view/permission/per_patch/reply", body: expect.objectContaining({ decision: "once" }) },
+    ])
+  })
 
 // B4 audit B4-01: a foreign grep shows the search scope its request carries.
 test("audit B4-01: foreign native grep consent shows the request's scope", async () => {

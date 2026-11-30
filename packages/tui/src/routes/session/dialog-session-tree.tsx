@@ -18,7 +18,7 @@ import { useToast } from "../../ui/toast"
 import { useConfig } from "../../config"
 import { Locale } from "../../util/locale"
 import { errorMessage } from "../../util/error"
-import { interruptStep } from "../../util/session-interrupt"
+import { interruptStep, usePreparedInterrupt } from "../../util/session-interrupt"
 import { formatSessionIdShort } from "../../util/session-id"
 import { stringWidth } from "../../util/string-width"
 import { sessionStatusGutter } from "../../component/dialog-session-list"
@@ -920,6 +920,16 @@ export function DialogSessionTree(
       : sessionID
   }
 
+  // ACF: Ctrl+D is the Session Tree's action even when the low-detail transcript has not mounted the card.
+  const interrupt = usePreparedInterrupt({
+    sessions: data.session,
+    selected: () => {
+      const id = selection?.selected?.value
+      return open() && shown() === "sessions" && id !== rootID() ? id : undefined
+    },
+    connected: () => client.connection.status() === "connected",
+  })
+
   const treeView = () => {
     onMount(() => setContactsOpen(true))
     onCleanup(() => setContactsOpen(false))
@@ -999,16 +1009,16 @@ export function DialogSessionTree(
           disabled: (option) =>
             !option || synthetic(option.value) || option.value === rootID() || !interruptible(option.value),
           onTrigger: (option) => {
-            if (synthetic(option.value) || option.value === rootID() || !interruptible(option.value)) return
-            // A failed interrupt is shown rather than left looking successful (CP-ocp-066 C-2).
-            // The session-only interrupt resumes pending input as the prompt's does; the branch stop is called as before.
             const sessionID = option.value
-            void (
-              interruptStep(data.session, sessionID) === "session"
+            if (synthetic(sessionID) || sessionID === rootID() || !interruptible(sessionID)) return
+            // The session-only interrupt resumes pending input as the prompt's does; branch Stop is called as before.
+            void interrupt(sessionID, (step) =>
+              (step === "session"
                 ? client.api.experimental.session.interruptOwn({ sessionID, resume: true })
                 : client.api.session.interrupt({ sessionID })
-            ).catch((error) =>
-              toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }),
+              ).catch((error) =>
+                toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }),
+              ),
             )
           },
         },

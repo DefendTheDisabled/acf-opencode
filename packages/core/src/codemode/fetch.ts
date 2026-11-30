@@ -4,6 +4,7 @@ import { Extension } from "@opencode/codemode"
 import { isRecord } from "@opencode/util/record"
 import { Effect } from "effect"
 import { Permission } from "../permission.js"
+import { CodeModeBun } from "./bun.js"
 import { CodeModeExecution } from "./execution.js"
 
 const TIMEOUT_MS = 30_000
@@ -11,11 +12,24 @@ const TIMEOUT_MS = 30_000
 type Init = {
   readonly method?: string
   readonly headers?: Record<string, string> | Array<[string, string]>
-  readonly body?: string | Uint8Array<ArrayBuffer> | URLSearchParams
+  readonly body?: string | Uint8Array<ArrayBuffer> | URLSearchParams | Blob
 }
 
-const fetch = (input: string | URL, init: Init = {}) =>
+const fetch = (input: string | URL, given: Init = {}) =>
   Effect.gen(function* () {
+    // A BunFile reaches here as a plain copy, which `globalThis.fetch` would send as "[object Object]", as it would any
+    // other object, such as a response or its stream.
+    const init: Init = { ...given, body: yield* CodeModeBun.body(given.body) }
+    if (
+      typeof init.body === "object" &&
+      init.body !== null &&
+      !(init.body instanceof Uint8Array) &&
+      !(init.body instanceof URLSearchParams) &&
+      !(init.body instanceof Blob)
+    )
+      return yield* Effect.fail(
+        new TypeError("A fetch body must be a string, a Uint8Array, URLSearchParams, or a file from Bun.file()."),
+      )
     // Rules match the URL as written. The fragment is never sent, and would keep a rule for the exact URL from
     // matching.
     const url = String(input).split("#")[0]
@@ -25,6 +39,8 @@ const fetch = (input: string | URL, init: Init = {}) =>
     // Rules match the URL, so `https://user@evil.com` would slip past a rule for `https://evil.com/*`.
     if (parsed?.username || parsed?.password)
       return yield* Effect.fail(new TypeError("fetch cannot be used with credentials in the URL."))
+    // ACF: see OPENCODE_REFUSED.
+    if (parsed?.protocol === "opencode:") return yield* Effect.fail(new Error(OPENCODE_REFUSED))
     const execution = yield* CodeModeExecution.Service
     const permission = yield* Permission.Service
     const source = { type: "tool" as const, messageID: execution.messageID, id: execution.id }
@@ -45,9 +61,7 @@ const fetch = (input: string | URL, init: Init = {}) =>
           Effect.fail(new Error(`The user rejected fetching ${url}: ${error.feedback}`)),
         ),
       )
-    // ACF: upstream-early #60502. Redirects are followed here so each new URL meets the same deny rules as the
-    // webfetch tool's hops. Unlike upstream, only the init's method, headers and body reach globalThis.fetch (as
-    // before), and a redirect response's body is cancelled (upstream's a8dde001d3 does that too).
+    // Redirects are followed here so each new URL meets the same deny rules as the webfetch tool's hops.
     const check = (next: string) =>
       permission.assertNotDenied({
         action: "webfetch",
@@ -57,13 +71,13 @@ const fetch = (input: string | URL, init: Init = {}) =>
         agent: execution.agent,
         source,
       })
-    const signal = AbortSignal.timeout(TIMEOUT_MS)
-    const follow = (
-      target: string,
-      request: Init,
-      redirects: number,
-    ): Effect.Effect<{ response: Response; url: string; redirects: number }, unknown> =>
-      Effect.tryPromise({
+    const signal = AbortSignal.any([execution.signal, AbortSignal.timeout(TIMEOUT_MS)])
+    let target = url
+    let request = init
+    for (let redirects = 0; ; redirects++) {
+      const response = yield* Effect.tryPromise({
+        // ACF: only the method, headers and body reach globalThis.fetch, so a script cannot pass Bun-only options
+        // such as `unix` or `proxy` through its init.
         try: () =>
           globalThis.fetch(target, {
             method: request.method,
@@ -73,34 +87,36 @@ const fetch = (input: string | URL, init: Init = {}) =>
             signal,
           }),
         catch: (error) => error,
-      }).pipe(
-        Effect.flatMap((response) => {
-          const location = response.headers.get("location")
-          if (!redirectStatuses.has(response.status) || location === null)
-            return Effect.succeed({ response, url: target, redirects })
-          return Effect.tryPromise({ try: async () => response.body?.cancel(), catch: (error) => error }).pipe(
-            Effect.andThen(() => {
-              if (redirects >= MAX_REDIRECTS)
-                return Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
-              const next = new URL(location, target)
-              if (next.protocol !== "http:" && next.protocol !== "https:")
-                return Effect.fail(new Error(`fetch cannot follow a redirect to ${next.protocol} URLs.`))
-              if (next.username || next.password)
-                return Effect.fail(new Error("fetch cannot follow a redirect with credentials in the URL."))
-              next.hash = ""
-              return check(next.href).pipe(
-                Effect.andThen(follow(next.href, redirected(request, response.status, target, next), redirects + 1)),
-              )
-            }),
-          )
-        }),
-      )
-    const result = yield* follow(url, init, 0)
-    return yield* Effect.tryPromise({ try: () => read(result), catch: (error) => error })
+      })
+      const location = response.headers.get("location")
+      if (!redirectStatuses.has(response.status) || location === null)
+        return new Extension.StreamingResponse(response, redirects > 0)
+      yield* Effect.tryPromise({ try: async () => response.body?.cancel(), catch: (error) => error })
+      if (redirects >= MAX_REDIRECTS)
+        return yield* Effect.fail(new Error(`Too many redirects (more than ${MAX_REDIRECTS})`))
+      const next = new URL(location, target)
+      if (next.protocol !== "http:" && next.protocol !== "https:")
+        return yield* Effect.fail(new Error(`fetch cannot follow a redirect to ${next.protocol} URLs.`))
+      if (next.username || next.password)
+        return yield* Effect.fail(new Error("fetch cannot follow a redirect with credentials in the URL."))
+      next.hash = ""
+      yield* check(next.href)
+      request = redirected(request, response.status, target, next)
+      target = next.href
+    }
   })
 
 export const MAX_REDIRECTS = 20
 const redirectStatuses = new Set([301, 302, 303, 307, 308])
+
+// ACF: model-run code gets no `opencode://` bridge, even when the `opencode_api` flag is opted in. Code Mode runs only
+// model-written programs (the execute tool and automation code jobs), and upstream's bridge sent them to this
+// process's OpenCode API with the server's own credential: it returns user-only notes without the user-only filter,
+// and a program could answer its own permission requests or change a session's permissions. The refusal comes before
+// any ask, so no prompt offers what would be refused. Upstream's bridge (#65725: an `opencode api` shell ask, then
+// CodeModeApi) is left out rather than kept unreachable; a filtered opt-in is a later decision.
+export const OPENCODE_REFUSED =
+  "opencode:// URLs are not available to model-run code in this build, even with the opencode_api flag on: the OpenCode API they reach acts with the server's own credential. Use your tools instead, or ask the user for what only the OpenCode API offers."
 
 // The request a browser sends after a redirect: 303, and 301/302 after a POST, become a GET without a body, and
 // credentials are not sent to another origin.
@@ -118,30 +134,6 @@ const redirected = (request: Init, status: number, from: string, to: URL): Init 
     method: toGet ? "GET" : request.method,
     headers: Array.from(headers),
     body: toGet ? undefined : request.body,
-  }
-}
-
-const read = async (result: { response: Response; url: string; redirects: number }) => {
-  const response = result.response
-  const bytes = await response.bytes()
-  const headers = Object.fromEntries(response.headers)
-  const text = () => new TextDecoder().decode(bytes)
-  return {
-    // ACF: the URL fetch itself reports for the response, as before redirects were followed here; only the rules see
-    // the URL as written. A response that reports none (one not made by fetch) keeps the URL it was requested with.
-    url: response.url || result.url,
-    status: response.status,
-    statusText: response.statusText,
-    ok: response.ok,
-    redirected: result.redirects > 0,
-    headers: {
-      get: (name: string) => headers[name.toLowerCase()] ?? null,
-      has: (name: string) => name.toLowerCase() in headers,
-      entries: () => Object.entries(headers),
-    },
-    text: async () => text(),
-    json: async () => JSON.parse(text()) as unknown,
-    bytes: async () => bytes,
   }
 }
 

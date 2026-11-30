@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { currentValue } from "./select-options"
-import { makeSession, rpcError, secondModel, startWire } from "./wire-fixture"
+import {
+  durableEvent,
+  ephemeralEvent,
+  makeSession,
+  rpcError,
+  secondModel,
+  startSession,
+  startWire,
+} from "./wire-fixture"
 
 describe("acp catalog and config options over the wire", () => {
+  // ACF: aliases are projected, never eagerly written on resume; an explicitly picked model may write effort.
   test("ACP resolves the published alias without an eager commit; re-picking canonical mode is not a model reset", async () => {
     await using acp = await startWire()
     const pointer = { providerID: "test", id: secondModel.id, variant: "medium" }
@@ -26,14 +35,22 @@ describe("acp catalog and config options over the wire", () => {
     expect(currentValue(loaded, "effort")).toBe("high")
     expect(currentValue(absent, "model")).toBe("test/second-model")
     expect(currentValue(absent, "effort")).toBe("medium")
-    const paths = ["/api/plugin", "/api/model", "/api/model/default", "/api/agent", "/api/command"]
+    const paths = [
+      "/api/plugin",
+      "/api/model",
+      "/api/model/default",
+      "/api/agent",
+      "/api/command",
+      "/api/skill",
+      "/api/provider",
+    ]
     const count = () =>
       paths.map(
         (path) => acp.server.requests.filter((request) => request.method === "GET" && request.path === path).length,
       )
     // Non-vacuous baseline: both resumes already consumed this one complete cached catalog generation.
     const before = count()
-    expect(before).toEqual([1, 1, 1, 1, 1])
+    expect(before).toEqual(paths.map(() => 1))
     await acp.request("session/set_mode", { sessionId: "ses_alias", modeId: "plan" })
     expect(acp.server.selections).toEqual([])
     expect(count()).toEqual(before)
@@ -64,6 +81,62 @@ describe("acp catalog and config options over the wire", () => {
     expect(acp.server.selections).toEqual([])
     expect(acp.server.submissions).toEqual([])
   })
+
+  test.each(["gemini", "build"])("ACF: ACP checks saved mode %s before restoring MCP servers", async (agent) => {
+    await using acp = await startWire()
+    const sessionID = "ses_mcp_resume"
+    const cwd = "/workspace"
+    const reason = "Cannot resume this session: its Gemini model is no longer available. Start a new session."
+    acp.server.catalog.agents = acp.server.catalog.agents.map((item) => ({
+      ...item,
+      roleProfiles: true as const,
+      agentResolution: { gemini: { reason } },
+    }))
+    acp.server.sessions.set(sessionID, makeSession(sessionID, { agent }))
+    await acp.initialize()
+    await acp.request("session/resume", {
+      sessionId: sessionID,
+      cwd,
+      mcpServers: [{ name: "fixture-tools", command: "bun", args: ["fixture.ts"], env: [] }],
+    })
+
+    // ACF: observe the native registration method, not the later prompt POST.
+    const registration = (request: (typeof acp.server.requests)[number]) =>
+      request.method === "PUT" && request.path === "/api/experimental/mcp/fixture-tools"
+    const adds = () => acp.server.requests.filter(registration)
+    expect(adds()).toHaveLength(1)
+    expect(acp.server.mcp).toMatchObject([{ name: "fixture-tools", directory: cwd }])
+    acp.server.send(
+      ephemeralEvent("location.shutdown", {}, { directory: cwd }),
+      durableEvent("session.renamed", { sessionID, title: "After shutdown" }),
+    )
+    // This title arrives on the same subscription, after the cached MCP registration was cleared.
+    await acp.waitForUpdate(
+      (item) =>
+        item.sessionId === sessionID &&
+        item.update.sessionUpdate === "session_info_update" &&
+        item.update.title === "After shutdown",
+    )
+
+    if (agent === "gemini") {
+      expect(await rpcError(acp.prompt(sessionID, "retained input"))).toMatchObject({
+        code: -32602,
+        message: `Invalid params: ${reason}`,
+      })
+      expect(adds()).toHaveLength(1)
+      expect(acp.server.submissions).toEqual([])
+    } else {
+      await acp.prompt(sessionID, "retained input")
+      expect(adds()).toHaveLength(2)
+      expect(acp.server.prompts).toHaveLength(1)
+      const requests = acp.server.requests
+      const prompt = requests.findIndex(
+        (request) => request.method === "POST" && request.path === `/api/session/${sessionID}/prompt`,
+      )
+      expect(prompt).toBeGreaterThan(requests.findLastIndex(registration))
+    }
+  })
+
   test("catalog signal preserves a hidden saved mode and supplies omitted effort over the existing ACP transport", async () => {
     await using acp = await startWire()
     acp.server.catalog.agents.forEach((agent) => Object.assign(agent, { roleProfiles: true }))
@@ -153,6 +226,62 @@ describe("acp catalog and config options over the wire", () => {
     expect(currentValue(await set("model", `${overlap}/low`), "effort")).toBe("low")
   })
 
+  test("keeps the previous selection when a model or agent switch fails (#59789)", async () => {
+    const failing = new Set<string>()
+    await using acp = await startSession({
+      fetch: (request) => {
+        const kind = request.path.split("/").at(-1) ?? ""
+        if (request.method !== "POST" || !failing.delete(kind)) return undefined
+        return Response.json({ _tag: "ServiceUnavailableError", message: "unavailable" }, { status: 503 })
+      },
+    })
+    const set = (configId: string, value: string) =>
+      acp.request("session/set_config_option", { sessionId: acp.sessionId, configId, value })
+    await set("effort", "high")
+    failing.add("model").add("agent")
+
+    await rpcError(set("model", "test/second-model"))
+    await rpcError(set("mode", "plan"))
+    const selected = await set("effort", "high")
+
+    expect(currentValue(selected, "model")).toBe("test/test-model")
+    expect(currentValue(selected, "effort")).toBe("high")
+    expect(currentValue(selected, "mode")).toBe("build")
+  })
+
+  test("answers with the newest selection when an earlier switch's echo lands late (#60316)", async () => {
+    await using acp = await startSession()
+    const sessionID = acp.sessionId
+    const set = (configId: string, value: string) =>
+      acp.request("session/set_config_option", { sessionId: sessionID, configId, value })
+    const echo = (id: string, variant?: string) =>
+      durableEvent("session.model.selected", {
+        sessionID,
+        model: { providerID: "test", id, ...(variant ? { variant } : {}) },
+      })
+
+    await set("model", "test/second-model")
+    await set("model", "test/test-model")
+    acp.server.send(
+      echo("second-model"),
+      // Selection and title events share one stream, so the title arriving means the echo was seen.
+      durableEvent("session.renamed", { sessionID, title: "seen" }),
+    )
+    await acp.waitForUpdate((item) => item.update.sessionUpdate === "session_info_update")
+    const selected = await set("effort", "high")
+
+    expect(currentValue(selected, "model")).toBe("test/test-model")
+    expect(currentValue(selected, "effort")).toBe("high")
+    expect(acp.updates.filter((item) => item.update.sessionUpdate === "config_option_update")).toEqual([])
+
+    // Once its own switches are echoed, another client's switch still reaches this one.
+    acp.server.send(echo("test-model"), echo("test-model", "high"), echo("second-model"))
+    const update = await acp.waitForUpdate((item) => item.update.sessionUpdate === "config_option_update")
+    expect(
+      currentValue(update.update.sessionUpdate === "config_option_update" ? update.update : undefined, "model"),
+    ).toBe("test/second-model")
+  })
+
   test("answers the first session after a cold location activates its plugins (#52729, #52472)", async () => {
     await using acp = await startWire()
     const plugins = acp.server.catalog.plugins.splice(0)
@@ -175,8 +304,8 @@ describe("acp catalog and config options over the wire", () => {
       expect.objectContaining({
         id: "model",
         options: [
-          { value: "test/second-model", name: "test/Second Model" },
-          { value: "test/test-model", name: "test/Test Model" },
+          { value: "test/second-model", name: "Test Provider / Second Model" },
+          { value: "test/test-model", name: "Test Provider / Test Model" },
         ],
       }),
     )

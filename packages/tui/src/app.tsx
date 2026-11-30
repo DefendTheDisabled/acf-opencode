@@ -18,6 +18,7 @@ import { Locale } from "./util/locale"
 import {
   CliRenderEvents,
   createCliRenderer,
+  getTreeSitterClient,
   MouseButton,
   type CliRenderer,
   type CliRendererConfig,
@@ -113,6 +114,7 @@ import { CommandPaletteDialog } from "./component/command-palette"
 import { COMMAND_PALETTE_COMMAND, Keymap, type KeymapCommand } from "./context/keymap"
 
 import { DialogVariant } from "./component/dialog-variant"
+import { DialogSpeed } from "./component/dialog-speed"
 import { destroyRenderer, setTerminalTitle } from "./util/renderer"
 import { routeProcessWarnings, warningTags } from "./util/process-warnings"
 import { cliErrorMessage, errorFormat } from "./util/error"
@@ -124,8 +126,13 @@ import { PanelProvider, usePanel } from "./context/panel"
 import { SessionFrame } from "./component/session-frame"
 import { createTuiClipboard } from "./clipboard"
 
-// ACF CP-ocp-121 C20: the User Tasks list is reachable from home and from every session.
-const appGlobalBindingCommands = ["session.list", "session.new", "open.menu", "session.user_tasks"] as const
+const appGlobalBindingCommands = [
+  "session.list",
+  "session.new",
+  "open.menu",
+  "terminal.suspend",
+  "session.user_tasks", // ACF: CP-ocp-121 C20. Reachable from Home and every session.
+] as const
 
 const sessionTabBindingCommands = [
   "session.tab.next",
@@ -172,6 +179,8 @@ const appBindingCommands = [
   "agent.cycle.reverse",
   "variant.cycle",
   "variant.list",
+  "speed.cycle",
+  "speed.list",
   "provider.connect",
   "opencode.settings",
   "opencode.status",
@@ -188,7 +197,6 @@ const appBindingCommands = [
   "diff.open",
   "app.debug",
   "app.console",
-  "terminal.suspend",
   "terminal.title.toggle",
   "app.toggle.animations",
   "app.toggle.file_context",
@@ -544,12 +552,28 @@ function App() {
   const clipboard = useClipboard()
   const terminalEnvironment = useTuiTerminalEnvironment()
   let paletteTimer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+  // OpenTUI draws Markdown prose natively, so the first thought or code fence would start the tree-sitter worker
+  // and load the markdown grammars itself. Do that once the first frame is out, off the main thread.
+  const warmHighlighter = async () => {
+    if (disposed) return
+    const client = getTreeSitterClient()
+    await client.initialize()
+    for (const filetype of ["markdown", "markdown_inline"]) {
+      if (disposed) return
+      await client.preloadParser(filetype)
+    }
+  }
   const afterFrame = () => {
     // The native writer can still be flushing the frame when FRAME fires. Keep OSC probes behind visible app output.
-    paletteTimer = setTimeout(afterPaint, 50)
+    paletteTimer = setTimeout(() => {
+      afterPaint()
+      warmHighlighter().catch(() => {})
+    }, 50)
   }
   onMount(() => renderer.once(CliRenderEvents.FRAME, afterFrame))
   onCleanup(() => {
+    disposed = true
     renderer.off(CliRenderEvents.FRAME, afterFrame)
     if (paletteTimer) clearTimeout(paletteTimer)
   })
@@ -706,7 +730,9 @@ function App() {
   })
 
   const args = useArgs()
-  const startupPrompt = args.prompt ? { text: args.prompt, files: [], agents: [], pasted: [] } : undefined
+  // ACF: CP-ocp-104 2.1. Giving the launch text to its route does not consume its one-shot send.
+  const startupText = args.sessionID || args.continue ? args.launchPrompt() : undefined
+  const startupPrompt = startupText ? { text: startupText, files: [], agents: [], pasted: [] } : undefined
   onMount(() => {
     batch(() => {
       if (args.agent) local.agent.set(args.agent)
@@ -749,6 +775,7 @@ function App() {
         limit: 1,
         order: "desc",
         parentID: null,
+        archived: false,
         directory: location.directory,
       })
       .then((response) => {
@@ -1081,6 +1108,28 @@ function App() {
           dialog.replace(() => <DialogVariant />)
         },
       },
+      // Only for a model that has other speeds, so nothing about speeds shows for the rest.
+      ...(local.model.speed.list().length > 0
+        ? [
+            {
+              name: "speed.cycle",
+              title: "Speed cycle",
+              category: "Agent",
+              run: () => {
+                local.model.speed.cycle()
+              },
+            },
+            {
+              name: "speed.list",
+              title: "Switch model speed",
+              category: "Agent",
+              slash: { name: "speed", aliases: ["fast"] },
+              run: () => {
+                dialog.replace(() => <DialogSpeed />)
+              },
+            },
+          ]
+        : []),
       {
         name: "agent.cycle.reverse",
         title: "Agent cycle reverse",
@@ -1094,11 +1143,11 @@ function App() {
         name: "provider.connect",
         title: "Connect an integration",
         suggested: !connected(),
-        slash: { name: "connect" },
+        slash: { name: "connect", aliases: ["login", "auth"] },
         run: () => {
           dialog.replace(() => (
             <DialogIntegration
-              onConnected={(providerID) => dialog.replace(() => <DialogModel providerID={providerID} />)}
+              onConnected={(integrationID) => dialog.replace(() => <DialogModel integrationID={integrationID} />)}
             />
           ))
         },
@@ -1253,7 +1302,7 @@ function App() {
         name: "docs.open",
         title: "Open docs",
         run: () => {
-          openUrl("https://opencode.ai/v2/docs").catch(() => {})
+          openUrl("https://opencode.ai/docs").catch(() => {})
           dialog.clear()
         },
         category: "System",

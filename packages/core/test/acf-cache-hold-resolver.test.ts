@@ -27,7 +27,7 @@ const model = {
   limit: { context: 500_000, output: 10_000 },
 }
 const install = Effect.fn(function* (providers: Record<string, unknown>) {
-  const host = yield* PluginHost.make(yield* Plugin.Service)
+  const host = yield* PluginHost.make(yield* Plugin.Service, "test")
   yield* ConfigProviderPlugin.Plugin.effect(host).pipe(
     Effect.provide(
       Config.testLayer([new Document({ type: "document", info: Schema.decodeUnknownSync(Info)({ providers }) })]),
@@ -42,6 +42,8 @@ const resolver = Effect.gen(function* () {
     resolve: (name) => Effect.sync(() => void calls.push(`resolve:${name}`)).pipe(Effect.as({ directory: "", name })),
     check: () => Effect.succeed(false),
     update: (name) => Effect.sync(() => void calls.push(`update:${name}`)).pipe(Effect.as({ directory: "", name })),
+    follows: () => Effect.succeed(false),
+    reject: () => Effect.succeed(false),
     which: () => Effect.undefined,
   })
   // Fresh: the shared memo map would otherwise hand back the harness's resolver, built with its own npm.

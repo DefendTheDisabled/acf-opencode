@@ -1,16 +1,17 @@
 export * as FileMutation from "./file-mutation.js"
 
 import { isUtf8 } from "node:buffer"
-import { makeLocationNode } from "@opencode/util/effect/app-node"
+import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Schema } from "effect"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Bom } from "@opencode/util/bom"
 import { Environment } from "./environment/index.js"
 import type { Files } from "./environment/index.js"
-import type { FileAccess } from "./file-access.js"
+import { FileAccess } from "./file-access.js"
+import { AbsolutePath } from "./schema.js"
 
-export type Target = Pick<FileAccess.Target, "absolute" | "resource">
+export type Target = Pick<FileAccess.Target, "absolute" | "resource" | "environment">
 
 export interface WriteInput {
   readonly target: Target
@@ -29,16 +30,25 @@ export interface WriteResult {
   readonly existed: boolean
 }
 
+export interface TextWriteResult extends WriteResult {
+  readonly bom: boolean
+}
+
 export interface Interface {
-  /** Serialize a complete read/prepare/write mutation transaction by resolved path. */
+  /**
+   * Serialize a complete read/prepare/write mutation transaction by file. A typed path is located first, so it
+   * names its machine when the text does.
+   */
   readonly withLock: (
-    targets: ReadonlyArray<string>,
-  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+    targets: ReadonlyArray<Environment.Place | string>,
+  ) => <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E | Environment.Failed, R>
   readonly write: (input: WriteInput) => Effect.Effect<WriteResult, Environment.Failed>
+  /** Add bytes to the end of a file, creating it when missing. */
+  readonly append: (input: WriteInput) => Effect.Effect<WriteResult, Environment.Failed>
   /** Write text while retaining an existing UTF-8 BOM and emitting at most one BOM. */
   readonly writeTextPreservingBom: (
     input: TextWriteInput,
-  ) => Effect.Effect<WriteResult, Environment.WrongKind | Environment.Failed>
+  ) => Effect.Effect<TextWriteResult, Environment.WrongKind | Environment.Failed>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/FileMutation") {}
@@ -62,6 +72,11 @@ export const readEditableText = Effect.fn("FileMutation.readEditableText")(funct
   return Bom.decodeBytes(bytes)
 })
 
+export const readOptionalText = Effect.fn("FileMutation.readOptionalText")(function* (files: Files, target: string) {
+  const result = yield* files.read(target).pipe(Effect.catchTag("Environment.NotFound", () => Effect.undefined))
+  return result ? Bom.decodeBytes(result.bytes) : undefined
+})
+
 export const syncTextBom = Effect.fn("FileMutation.syncTextBom")(function* (
   files: Files,
   target: string,
@@ -72,26 +87,49 @@ export const syncTextBom = Effect.fn("FileMutation.syncTextBom")(function* (
   return synced.text
 })
 
-/** Share transaction locks across Location graphs that address the same file. */
-const transactionLocks = KeyedMutex.makeUnsafe<string>()
+/** Share transaction locks across Location graphs within the same host. */
+class TransactionLocks extends Context.Service<TransactionLocks, KeyedMutex.KeyedMutex<string>>()(
+  "@opencode/FileMutation.TransactionLocks",
+) {}
+
+const transactionLocksNode = makeGlobalNode({
+  service: TransactionLocks,
+  layer: Layer.effect(TransactionLocks, KeyedMutex.make<string>()),
+  deps: [],
+})
 
 /**
- * Mutation locking is process-local and serializes cooperating OpenCode
+ * Mutation locking is host-local and serializes cooperating OpenCode
  * changes; external writes can still race.
  */
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const environment = yield* Environment.Service
+    const access = yield* FileAccess.Service
+    const transactionLocks = yield* TransactionLocks
     const locks = KeyedMutex.makeUnsafe<string>()
     const withLock: Interface["withLock"] = (targets) => (effect) =>
-      [...new Set(targets.map(FSUtil.resolve))]
-        .sort()
-        .reduceRight((result, target) => transactionLocks.withLock(target)(result), effect)
+      Effect.gen(function* () {
+        const places = yield* Effect.forEach(targets, (target) =>
+          typeof target === "string" ? access.locate(target) : Effect.succeed(target),
+        )
+        return yield* [
+          ...new Set(
+            places.map((target) =>
+              FileAccess.key({
+                absolute: AbsolutePath.make(FSUtil.resolve(target.absolute)),
+                environment: target.environment,
+              }),
+            ),
+          ),
+        ]
+          .sort()
+          .reduceRight((result, file) => transactionLocks.withLock(file)(result), effect)
+      })
     const withTargetLock =
       (target: Target) =>
       <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-        locks.withLock(target.absolute)(Effect.uninterruptible(effect))
+        locks.withLock(FileAccess.key(target))(Effect.uninterruptible(effect))
 
     const writeResult = (target: Target, existed: boolean): WriteResult => ({
       operation: "write",
@@ -100,44 +138,50 @@ const layer = Layer.effect(
       existed,
     })
 
-    const write = Effect.fn("FileMutation.write")((input: WriteInput) =>
+    const put = (input: WriteInput, store: "write" | "append") =>
       withTargetLock(input.target)(
         Effect.gen(function* () {
-          const existed = yield* environment.files.stat(input.target.absolute).pipe(
+          const existed = yield* input.target.environment.files.stat(input.target.absolute).pipe(
             Effect.as(true),
             Effect.catchTag("Environment.NotFound", () => Effect.succeed(false)),
           )
-          yield* environment.files.write(
+          yield* input.target.environment.files[store](
             input.target.absolute,
             typeof input.content === "string" ? new TextEncoder().encode(input.content) : input.content,
           )
           return writeResult(input.target, existed)
         }),
-      ),
-    )
+      )
+
+    const write = Effect.fn("FileMutation.write")((input: WriteInput) => put(input, "write"))
+
+    const append = Effect.fn("FileMutation.append")((input: WriteInput) => put(input, "append"))
 
     const writeTextPreservingBom = Effect.fn("FileMutation.writeTextPreservingBom")((input: TextWriteInput) =>
       withTargetLock(input.target)(
         Effect.gen(function* () {
           const next = Bom.split(input.content)
-          const current = yield* environment.files.read(input.target.absolute, { offset: 0, length: 3 }).pipe(
-            Effect.map((result) => result.bytes),
-            Effect.catchTag("Environment.NotFound", () => Effect.undefined),
-          )
-          yield* environment.files.write(
+          const current = yield* input.target.environment.files
+            .read(input.target.absolute, { offset: 0, length: 3 })
+            .pipe(
+              Effect.map((result) => result.bytes),
+              Effect.catchTag("Environment.NotFound", () => Effect.undefined),
+            )
+          const bom = Boolean(current && Bom.has(current)) || next.bom
+          yield* input.target.environment.files.write(
             input.target.absolute,
-            new TextEncoder().encode(Bom.join(next.text, Boolean(current && Bom.has(current)) || next.bom)),
+            new TextEncoder().encode(Bom.join(next.text, bom)),
           )
-          return writeResult(input.target, current !== undefined)
+          return { ...writeResult(input.target, current !== undefined), bom }
         }),
       ),
     )
 
-    return Service.of({ withLock, write, writeTextPreservingBom })
+    return Service.of({ withLock, write, append, writeTextPreservingBom })
   }),
 )
 
-export const node = makeLocationNode({ service: Service, layer, deps: [Environment.node] })
+export const node = makeLocationNode({ service: Service, layer, deps: [FileAccess.node, transactionLocksNode] })
 
 /**
  * Deferred until the corresponding integrations exist.

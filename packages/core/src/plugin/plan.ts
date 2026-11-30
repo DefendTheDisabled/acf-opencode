@@ -11,6 +11,7 @@ import { Permission } from "../permission.js"
 
 const plan = Agent.ID.make("plan")
 
+// ACF (CP-ocp-075): Plan is delivered as a conversation reminder, not built-in agent instructions.
 const enter = (directory: string) => `<system-reminder>
 You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:
 ${directory}
@@ -52,7 +53,7 @@ export const Plugin = define({
       return Effect.void
     })
 
-    // Compaction and committed reverts can strip reminders while the session's agent stays
+    // ACF: Compaction and committed reverts can strip reminders while the session's agent stays
     // put. Reconcile per request, appending near the tail so the cached prefix stays warm.
     yield* ctx.session.hook("context", (event) => {
       const reminder = lastReminder(event.messages, enterReminder)

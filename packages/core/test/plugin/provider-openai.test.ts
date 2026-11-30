@@ -8,6 +8,8 @@ import { Credential } from "@opencode/core/credential"
 import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { Model } from "@opencode/core/model"
+import { ModelsDev } from "@opencode/core/models-dev"
+import { Bus } from "@opencode/core/bus"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -19,6 +21,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { drain } from "../lib/clock"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
 
@@ -26,13 +29,29 @@ const it = testEffect(PluginTestLayer)
 
 const addPlugin = Effect.fn(function* () {
   const plugin = yield* Plugin.Service
-  const host = yield* PluginHost.make(plugin)
+  const host = yield* PluginHost.make(plugin, "test")
   yield* OpenAIPlugin.effect(host)
 })
 
+
+// A catalog whose OpenAI entry carries the given subscription model lists; `lists.current` can be swapped before a refresh.
+const subscriptionCatalog = (lists: { current: Record<string, readonly string[]> }) =>
+  ModelsDev.Service.of({
+    get: () =>
+      Effect.sync(() => [
+        {
+          info: { id: Provider.ID.openai, name: "OpenAI", activation: "auto", package: "@opencode/ai/providers/openai" },
+          models: [],
+          environment: [],
+          subscriptions: lists.current,
+        },
+      ]),
+    refresh: () => Effect.void,
+  })
+
 const addGithubCopilotPlugin = Effect.fn(function* () {
   const plugin = yield* Plugin.Service
-  const host = yield* PluginHost.make(plugin)
+  const host = yield* PluginHost.make(plugin, "test")
   yield* GithubCopilotPlugin.effect(host)
 })
 
@@ -84,7 +103,7 @@ describe("OpenAIPlugin", () => {
     }),
   )
 
-  it.effect("filters the OpenAI catalog to codex-eligible models under a ChatGPT connection", () =>
+  it.effect("filters the OpenAI catalog to codex-eligible models under a ChatGPT connection when the catalog's Codex list is empty", () =>
     Effect.gen(function* () {
       const catalog = yield* Provider.Service
       const models = yield* Model.Service
@@ -152,7 +171,7 @@ describe("OpenAIPlugin", () => {
           metadata: { accountID: "acct_123" },
         }),
       })
-      yield* addPlugin()
+      yield* addPlugin().pipe(Effect.provideService(ModelsDev.Service, subscriptionCatalog({ current: { "openai-codex": [] } })))
 
       const direct = yield* request(Provider.ID.openai, "https://api.openai.com/v1")
       const custom = yield* request(Provider.ID.make("custom-openai"), "https://custom.example/v1")
@@ -204,6 +223,109 @@ describe("OpenAIPlugin", () => {
     }),
   )
 
+  it.effect("offers the catalog's Codex list first under a ChatGPT connection, and follows its refreshes", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Provider.Service
+      const models = yield* Model.Service
+      const credentials = yield* Credential.Service
+      const bus = yield* Bus.Service
+      yield* catalog.transform((catalog) => {
+        catalog.update(Provider.ID.openai, (draft) => {
+          draft.package = "@opencode/ai/providers/openai"
+        })
+        for (const id of ["gpt-5.5", "gpt-6-sol", "gpt-6-sol-fast", "gpt-6-sol-pro", "gpt-7"])
+          catalog.models.update(Provider.ID.openai, Model.ID.make(id), () => {})
+        // ACF: a catalog pro mode asks for pro reasoning, which the version rule hides when the list does not cover it.
+        catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-6-sol-pro"), (model) => {
+          model.body = { reasoning: { mode: "pro" } }
+        })
+        catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-image-2"), (model) => {
+          model.type = "image"
+        })
+      })
+      yield* credentials.create({
+        integrationID: Integration.ID.make("openai"),
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("chatgpt-browser"),
+          access: "chatgpt-token",
+          refresh: "refresh",
+          expires: Date.now() + 60_000,
+          metadata: { accountID: "acct_123" },
+        }),
+      })
+      const lists = { current: { "openai-codex": ["gpt-5.5", "gpt-6-sol", "gpt-6-sol-fast", "gpt-image-2"] } }
+      const plugin = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugin, "test")
+      yield* OpenAIPlugin.effect(host).pipe(Effect.provideService(ModelsDev.Service, subscriptionCatalog(lists)))
+      const enabled = (id: string) =>
+        models.get(Provider.ID.openai, Model.ID.make(id)).pipe(Effect.map((model) => required(model).enabled))
+
+      // The list wins over the version rule for the IDs it has: gpt-5.5 is listed, though the rule rejects it.
+      // ACF: the rule still fills what the list lacks, so the unlisted gpt-7 stays offered (upstream hides it).
+      expect(yield* enabled("gpt-5.5")).toBe(true)
+      expect(yield* enabled("gpt-6-sol-fast")).toBe(true)
+      expect(yield* enabled("gpt-6-sol-pro")).toBe(false)
+      expect(yield* enabled("gpt-7")).toBe(true)
+      const images = (yield* models.available(["image"])).filter((model) => model.providerID === Provider.ID.openai)
+      expect(images.map((model) => model.id)).toEqual([Model.ID.make("gpt-image-2")])
+      expect(required(yield* models.get(Provider.ID.openai, Model.ID.make("gpt-6-sol"))).cost).toEqual([])
+
+      lists.current = { "openai-codex": ["gpt-7"] }
+      yield* bus.publish(ModelsDev.Event.Refreshed, {})
+      yield* drain
+      expect(yield* enabled("gpt-7")).toBe(true)
+      expect(yield* enabled("gpt-5.5")).toBe(false)
+    }),
+  )
+
+  // ACF: models.dev's Codex list comes first for the IDs it has, and ACF's version rule fills only what it lacks. An ID
+  // the list lacks (gpt-6.2-astra) stays offered; an ID both have (gpt-6.2-sol) keeps its catalog entry.
+  it.effect("fills what the catalog's Codex list lacks, and keeps the listed model's own entry", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Provider.Service
+      const models = yield* Model.Service
+      const credentials = yield* Credential.Service
+      const limit = { context: 628_000, input: 500_000, output: 128_000 }
+      const variants = [{ id: Model.VariantID.make("max"), settings: { reasoningEffort: "max" } }]
+      yield* catalog.transform((catalog) => {
+        catalog.update(Provider.ID.openai, (draft) => {
+          draft.package = "@opencode/ai/providers/openai"
+        })
+        catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-6.2-sol"), (model) => {
+          model.limit = { ...limit }
+          model.variants = structuredClone(variants)
+        })
+        catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-6.2-astra"), () => {})
+        catalog.models.update(Provider.ID.openai, Model.ID.make("gpt-5.5"), () => {})
+      })
+      yield* credentials.create({
+        integrationID: Integration.ID.make("openai"),
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("chatgpt-browser"),
+          access: "chatgpt-token",
+          refresh: "refresh",
+          expires: Date.now() + 60_000,
+          metadata: { accountID: "acct_123" },
+        }),
+      })
+      yield* addPlugin().pipe(
+        Effect.provideService(ModelsDev.Service, subscriptionCatalog({ current: { "openai-codex": ["gpt-6.2-sol"] } })),
+      )
+      const listed = required(yield* models.get(Provider.ID.openai, Model.ID.make("gpt-6.2-sol")))
+      expect(listed.enabled).toBe(true)
+      expect(listed.cost).toEqual([])
+      expect(listed.limit).toEqual(limit)
+      expect(listed.variants).toEqual(variants)
+      const filled = required(yield* models.get(Provider.ID.openai, Model.ID.make("gpt-6.2-astra")))
+      expect(filled.enabled).toBe(true)
+      expect(filled.cost).toEqual([])
+      // The rule still rejects what it always rejected.
+      expect(required(yield* models.get(Provider.ID.openai, Model.ID.make("gpt-5.5"))).enabled).toBe(false)
+    }),
+  )
+
   it.effect("keeps the full OpenAI catalog under an API key connection", () =>
     Effect.gen(function* () {
       const catalog = yield* Provider.Service
@@ -240,6 +362,51 @@ describe("OpenAIPlugin", () => {
       expect(direct.hasHttpHooks).toBe(false)
       expect(provider.headers).not.toHaveProperty("originator")
       expect(required(yield* models.get(Provider.ID.openai, Model.ID.make("gpt-4.1"))).enabled).toBe(true)
+    }),
+  )
+
+  it.effect("reloads providers on a switch only when the ChatGPT login changes", () =>
+    Effect.gen(function* () {
+      const catalog = yield* Provider.Service
+      const credentials = yield* Credential.Service
+      yield* catalog.transform((catalog) => {
+        catalog.update(Provider.ID.openai, () => {})
+      })
+      const first = yield* credentials.create({
+        integrationID: Integration.ID.make("openai"),
+        value: Credential.Key.make({ type: "key", key: "sk-first" }),
+      })
+      yield* addPlugin()
+      const folds = { count: 0 }
+      yield* catalog.transform(() => {
+        folds.count++
+      })
+      const before = folds.count
+
+      yield* credentials.create({
+        integrationID: Integration.ID.make("openai"),
+        value: Credential.Key.make({ type: "key", key: "sk-second" }),
+      })
+      yield* credentials.activate(first.id)
+      yield* drain
+      expect(folds.count).toBe(before)
+
+      yield* credentials.create({
+        integrationID: Integration.ID.make("openai"),
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: Integration.MethodID.make("chatgpt-browser"),
+          access: "chatgpt-token",
+          refresh: "refresh",
+          expires: Date.now() + 60_000,
+          metadata: { accountID: "acct_123" },
+        }),
+      })
+      yield* drain
+      expect(folds.count).toBeGreaterThan(before)
+      expect(required(yield* catalog.get(Provider.ID.openai)).headers).toMatchObject({
+        "chatgpt-account-id": "acct_123",
+      })
     }),
   )
 

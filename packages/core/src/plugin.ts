@@ -17,6 +17,7 @@ import { type Failure, type Generation, Service } from "./plugin/service.js"
 import { State } from "./state.js"
 import { CacheHold } from "./acf/cache-hold/service.js"
 import { CacheHoldInvalidation } from "./acf/cache-hold/invalidation.js"
+import type { ContextBinding } from "./acf/context/binding.js"
 import { ContextCommit } from "./acf/context/commit.js"
 import { ContextInventory } from "./acf/context/inventory.js"
 import { ContextOwners } from "./acf/context/owners.js"
@@ -29,12 +30,13 @@ import { Location } from "./location.js"
 import { LocationServiceMap } from "./location-service-map.js"
 import { Session } from "./session.js"
 
-export { awaitActivation, type Generation, type Interface, Service } from "./plugin/service.js"
+export { awaitActivation, type Failure, type Generation, type Interface, Service } from "./plugin/service.js"
 
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    // ACF: each activation's own storage namespace and integration owner (PluginHost.activation, changes index V2-8).
     const kv = yield* KV.Service
     const integration = yield* Integration.Service
     const scope = yield* Scope.make()
@@ -79,6 +81,7 @@ const layer = Layer.effect(
     const pendingFailures = yield* Queue.unbounded<PendingFailure>()
     let discovered: readonly Failure[] = []
     let inventory: Plugin.Info[] = []
+    const snapshot = () => [...Array.from(active.values()).map(slotInfo), ...discovered]
     // A changed `./gui-experimental` bundle alone restarts nothing; its revision is part of what changes, so the event
     // tells the app to reload it.
     const publish = State.changes(
@@ -112,7 +115,8 @@ const layer = Layer.effect(
     const commits = yield* ContextCommit.make((sessionID, reason) =>
       invalidate({ sessionID, reason }).pipe(Effect.orDie),
     )
-    const host = yield* PluginHost.make({ list }, undefined, {
+    // ACF: the context-management binding (V2-22/V2-23) is built once and shared by every plugin's host.
+    const binding: ContextBinding.Input = {
       owners,
       commits,
       shared: {
@@ -120,7 +124,8 @@ const layer = Layer.effect(
         bodies: (sessionID, ids, options) => ContextView.bodies(db, sessionID, ids, options),
         readings: release.readings,
       },
-    })
+    }
+    const hostContext = yield* Effect.context<Effect.Services<ReturnType<typeof PluginHost.make>>>()
     const load = Effect.fnUntraced(function* (plugin: Generation) {
       const activation: Activation = { plugin, scope: yield* Scope.fork(scope) }
       const inherit = yield* State.inherit()
@@ -138,6 +143,8 @@ const layer = Layer.effect(
           release: holdUnsafe(),
         })
       })
+      // Upstream #61137: one host per plugin, with its real ID.
+      const host = yield* PluginHost.make({ list }, plugin.id, binding).pipe(Effect.provideContext(hostContext))
       // ACF: names the plugin's setup as running work when the service thread is held (EventLoop).
       const exit = yield* EventLoop.track(
         `plugin setup ${plugin.id}`,
@@ -213,7 +220,7 @@ const layer = Layer.effect(
                 if (entry) active.set(definition.id, { ...entry, plugin: definition })
               }
               if (prefix === definitions.length && active.size === definitions.length) {
-                inventory = [...Array.from(active.values()).map(slotInfo), ...failures]
+                inventory = snapshot()
                 yield* publish(inventory)
                 evidence = context ?? evidence
                 return
@@ -228,8 +235,14 @@ const layer = Layer.effect(
                     ([id, slot]) =>
                       Effect.gen(function* () {
                         active.delete(id)
-                        if (slot.activation && !slot.activation.failure)
-                          yield* Scope.close(slot.activation.scope, Exit.void)
+                        if (!slot.activation || slot.activation.failure) return
+                        // Later plugins, including the config agents and commands, are already closed. A failing
+                        // finalizer must not abort the swap, or they stay unregistered until the next reload.
+                        yield* Scope.close(slot.activation.scope, Exit.void).pipe(
+                          Effect.catchCause((cause) =>
+                            Effect.logError("failed to clean up plugin", { "plugin.id": id, cause }),
+                          ),
+                        )
                       }),
                     { discard: true },
                   )
@@ -266,7 +279,7 @@ const layer = Layer.effect(
                     })
                   }
 
-                  inventory = [...Array.from(active.values()).map(slotInfo), ...failures]
+                  inventory = snapshot()
                 }),
               )
               yield* publish(inventory)
@@ -291,7 +304,7 @@ const layer = Layer.effect(
               if (closed) return
               // Failure is already recorded on its exact activation, so an old queued item
               // cannot disable a replacement and teardown need not wait for this worker.
-              inventory = [...Array.from(active.values()).map(slotInfo), ...discovered]
+              inventory = snapshot()
               const refreshed = yield* State.batch(item.refresh).pipe(Effect.exit)
               yield* publish(inventory)
               if (Exit.isFailure(refreshed))

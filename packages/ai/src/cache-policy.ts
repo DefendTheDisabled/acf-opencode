@@ -17,8 +17,19 @@
 // conservatively chooses only among the messages before the first of them, and
 // skips system updates there because a protocol may move them later on the wire.
 import { CacheHint, type CachePolicy, type CachePolicyObject, type CacheTTL } from "./schema/options.js"
-import { LLMRequest, Message, ToolDefinition, type ContentPart, type ToolEntry } from "./schema/messages.js"
+import {
+  AssistantMessage,
+  type LLMRequest,
+  type Message,
+  SystemMessage,
+  ToolDefinition,
+  ToolMessage,
+  UserMessage,
+  type ContentPart,
+  type ToolEntry,
+} from "./schema/messages.js"
 import { effortUpdate } from "./effort-updates.js"
+import { toolsUpdate } from "./tool-updates.js"
 import { moveCacheAnchor, type CacheAnchorKey } from "./cache-anchor.js"
 
 const AUTO: CachePolicyObject = {
@@ -131,12 +142,12 @@ const firstRequestOnly = (messages: ReadonlyArray<Message>) => {
   return index < 0 ? messages.length : index
 }
 
-// Messages automatic placement may choose: those before the first request-only message, excluding effort updates
-// (they lower to provider settings). With request-only content present, system updates are excluded too: protocols may
-// move them later on the wire (Anthropic's native system messages wait for the next assistant turn or the end), which
-// would carry their breakpoint past the request-only content.
+// Messages automatic placement may choose: those before the first request-only message, excluding effort and tool-change
+// markers (they lower to provider settings or tool changes; upstream's `isMarker`). With request-only content present,
+// system updates are excluded too: protocols may move them later on the wire (Anthropic's native system messages wait
+// for the next assistant turn or the end), which would carry their breakpoint past the request-only content.
 const eligible = (message: Message, index: number, first: number, count: number) =>
-  index < first && effortUpdate(message) === undefined && !(message.role === "system" && first < count)
+  index < first && !isMarker(message) && !(message.role === "system" && first < count)
 
 const lastIndexOfRole = (messages: ReadonlyArray<Message>, role: Message["role"], first: number): number =>
   messages.findLastIndex((m, index) => index < first && m.role === role)
@@ -163,8 +174,7 @@ const markMessageAt = (
   const existing = target.content[markAt]
   if (!existing || !isCacheablePart(existing) || existing.cache || budget.remaining === 0) return messages
   budget.remaining -= 1
-  const nextContent = target.content.map((part, i) => (i === markAt ? { ...existing, cache: hint } : part))
-  const next = new Message({ ...target, content: nextContent })
+  const next = cachePartAt(target, markAt, hint)
   // Single pass over `messages`, substituting the one updated entry. Long
   // conversations call this on every request, so avoid `.map()` here — its
   // closure dispatch and identity copies show up in profiling.
@@ -172,6 +182,22 @@ const markMessageAt = (
   result[index] = next
   return result
 }
+
+const cachePartAt = (message: Message, index: number, hint: CacheHint): Message => {
+  switch (message.role) {
+    case "system":
+      return new SystemMessage({ ...message, content: cacheContentAt(message.content, index, hint) })
+    case "user":
+      return new UserMessage({ ...message, content: cacheContentAt(message.content, index, hint) })
+    case "assistant":
+      return new AssistantMessage({ ...message, content: cacheContentAt(message.content, index, hint) })
+    case "tool":
+      return new ToolMessage({ ...message, content: cacheContentAt(message.content, index, hint) })
+  }
+}
+
+const cacheContentAt = <Part extends ContentPart>(content: ReadonlyArray<Part>, index: number, hint: CacheHint) =>
+  content.map((part, i) => (i === index ? { ...part, cache: hint } : part))
 
 const markMessages = (
   messages: ReadonlyArray<Message>,
@@ -189,6 +215,7 @@ const markMessages = (
   let remaining = strategy.tail
   while (remaining > 0 && start > 0) {
     start -= 1
+    // ACF: CP-ocp-063 (V2-13): `eligible` adds the request-only bound to upstream's `!isMarker`.
     if (eligible(messages[start]!, start, first, messages.length)) remaining -= 1
   }
   let next = messages
@@ -196,6 +223,8 @@ const markMessages = (
     if (eligible(messages[i]!, i, first, messages.length)) next = markMessageAt(next, i, hint, budget)
   return next
 }
+
+const isMarker = (message: Message) => effortUpdate(message) !== undefined || toolsUpdate(message) !== undefined
 
 const countHints = (request: LLMRequest) =>
   countToolHints(request.tools) +
@@ -221,12 +250,21 @@ export const applyCachePolicy = (request: LLMRequest, anchor?: CacheAnchorKey): 
   const system = policy.system ? markSystemBoundaries(request.system, hint, budget) : request.system
   const messages = policy.messages ? markMessages(request.messages, policy.messages, hint, budget) : request.messages
 
-  // ACF: CP-ocp-126. Substitute within this one compile; never add to the regular marker budget.
+  // ACF: CP-ocp-126. Retained tool updates can also carry manual hints. Check those only for the
+  // anchor; changing the ordinary AUTO budget would change unanchored requests.
   const anchored =
-    anchor && manual === 0 && isAuto(request.cache) ? moveCacheAnchor(request, system, messages, anchor) : undefined
-  if (anchored) return LLMRequest.update(request, { tools, ...anchored })
+    anchor &&
+    manual === 0 &&
+    isAuto(request.cache) &&
+    !request.messages.some((message) => {
+      const update = toolsUpdate(message)
+      return update !== undefined && countToolHints(update.add) > 0
+    })
+      ? moveCacheAnchor(request, system, messages, anchor)
+      : undefined
+  if (anchored) return { ...request, tools, ...anchored }
   if (tools === request.tools && system === request.system && messages === request.messages) return request
-  return LLMRequest.update(request, { tools, system, messages })
+  return { ...request, tools, system, messages }
 }
 
 /** Whether the cache policy places inline markers, which then carry the requested lifetime. */

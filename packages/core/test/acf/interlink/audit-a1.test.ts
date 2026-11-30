@@ -19,6 +19,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable, SessionMessageTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
+import { noToolCalls } from "../../lib/tool"
 import {
   allow,
   call,
@@ -65,6 +66,7 @@ const context = (sessionID: Session.ID, messageID: SessionMessage.ID, id: string
   messageID,
   id: Tool.CallID.make(id),
   progress: () => Effect.void,
+  tool: noToolCalls,
 })
 
 /** Caller allows bare `profiled` but denies `profiled#two`; profile `one` is allowed. */

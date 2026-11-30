@@ -9,11 +9,13 @@ import {
   busyError,
   decide,
   fallback,
+  foreignPortError,
   headers,
   isUninterruptibleDiskSleep,
   lingering,
   probeResult,
   same,
+  serviceAddress,
   unconfirmed,
   unreadableError,
   unresponsiveOwner,
@@ -69,6 +71,8 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
 
   try {
     let unanswered = false
+    // ACF: a confirmed service answered 503, which it does both while it starts and while it stops.
+    let unready = false
     let unreadable = false
     let busy: Info | undefined
     let unverified: { readonly info: Info; readonly detail: string } | undefined
@@ -86,12 +90,15 @@ export async function ensure(options: EnsureOptions = {}): Promise<Endpoint> {
                 new Error(
                   unanswered
                     ? "Timed out waiting for the background service to respond"
-                    : "Timed out waiting for the background service to start",
+                    : unready
+                      ? "Timed out waiting for the background service to become ready"
+                      : "Timed out waiting for the background service to start",
                 ))
       const probedAt = Date.now()
       const registration = await registered(options.file, timing.requestTimeout)
       const info = registration.info
       unreadable = registration.unreadable
+      unready = registration.service?.state === "waiting"
       // A server this call started can block its event loop while it boots, opening a large database on a slow disk.
       // The startup deadline bounds it rather than the unresponsive budget, so that boot is never killed and repeated.
       const owner = registration.timedOut && info !== undefined && !pool.spawned(info.pid) ? info : undefined
@@ -199,6 +206,9 @@ function registration(text: string) {
   if (typeof value !== "object" || value === null) return undefined
   const fields = value as Record<string, unknown>
   if (typeof fields.url !== "string" || !Number.isInteger(fields.pid) || (fields.pid as number) <= 0) return undefined
+  // ACF: a registration whose address is not a service address (http: or https:) is not a registration either;
+  // probing it would throw.
+  if (!serviceAddress(fields.url)) return undefined
   if ([fields.id, fields.version, fields.password].some((field) => field !== undefined && typeof field !== "string"))
     return undefined
   return value as Info
@@ -258,10 +268,7 @@ async function terminate(
   if (current === undefined || !same(current, info)) return false
   const owners = await listeners(info.url)
   if (owners !== null && owners.length === 0) return false
-  if (owners !== null && !owners.includes(info.pid))
-    throw new Error(
-      `Port of ${info.url} belongs to PID ${owners.join(", ")}, not the registered service PID ${info.pid}; nothing was stopped`,
-    )
+  if (owners !== null && !owners.includes(info.pid)) throw foreignPortError(info, owners)
   if (owners === null) throw unconfirmed(info, how.automatic)
   // Terminal handoff is best-effort; it must never keep the old service running.
   await (

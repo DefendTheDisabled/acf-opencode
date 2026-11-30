@@ -301,14 +301,15 @@ export const make = (base: InterlinkBase.Part, gatePart: InterlinkGates.Part) =>
       base.bus.publish(AcfUserTasks.Changed, { sessionID }, { global: true }).pipe(Effect.ignore)
 
     /**
-     * One write and its changed event; this adds no uninterruptible region of its own (review R5). The transaction helper
-     * masks reserving the connection, BEGIN, COMMIT and ROLLBACK, and runs the body, and its pauses between attempts on
-     * another connection's lock, at the caller's interruptibility (`database/drizzle/effect-sqlite/session.ts:148-212`).
-     * An interrupt in the body or in such a pause writes nothing. One that arrives while this process's only connection
-     * is held by another transaction takes effect once that releases it, still before anything is written; one that
-     * arrives during COMMIT is deferred past it (review S1). The body marks the session it changed as its last step, and
-     * the write's exit finalizer, which runs uninterruptibly, publishes the event, so an interrupt deferred past the
-     * commit cannot drop it. A commit that fails after the mark publishes a needless event: each client re-reads once.
+     * One write and its changed event; this adds no uninterruptible region of its own (review R5).
+     * Waiting for this process's connection, running the body, and pausing between attempts on another connection's
+     * lock use the caller's interruptibility. BEGIN, COMMIT and ROLLBACK remain masked by the client's `withTransaction`
+     * (`effect/sql/SqlClient`'s `makeWithTransaction`, reached through `database/drizzle/effect-sqlite/session.ts`).
+     * An interrupt while waiting for the connection ends the write before BEGIN (review S1). One in the body or a
+     * retry pause also writes nothing; one during COMMIT is deferred past it. The body marks the session it changed
+     * as its last step. The write's exit finalizer runs uninterruptibly, so an interrupt deferred past the commit
+     * cannot drop its changed event. A commit that fails after the mark publishes a needless event: each client
+     * re-reads once.
      */
     const write = <A>(body: (mark: (sessionID: SessionID) => void) => Effect.Effect<A>) =>
       Effect.suspend(() => {

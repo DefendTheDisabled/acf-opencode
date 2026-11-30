@@ -8,6 +8,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { EventFeed } from "../../server/src/event-feed"
 import { ContextHandover } from "../../core/src/acf/context/handover"
+import { ContextIdentity } from "../../core/src/acf/context/identity"
 import { SessionHistory } from "../../core/src/session/history"
 import { ContextFixture } from "../../core/test/acf/context/fixture"
 import { convert } from "../../core/test/acf/context/a1"
@@ -29,6 +30,7 @@ const setup = Effect.fn(function* (
     readonly started: () => void
     readonly resume: Promise<void>
     readonly paged?: boolean
+    readonly older?: { readonly started: () => void; readonly resume: Promise<void> }
   },
   pending?: {
     readonly started: () => void
@@ -48,7 +50,8 @@ const setup = Effect.fn(function* (
   )
   // Exercise the actual public filter and SSE encoder, not a test-created invalidation event.
   const feed = yield* EventFeed.make(f.bus.listen)
-  const stream = yield* feed.subscribe()
+  // v2.4.3: `subscribe` returns the subscription with its IDs; its frames are `events`.
+  const stream = (yield* feed.subscribe()).events
   yield* Stream.runForEach(stream, (frame) =>
     Effect.sync(() => {
       const event = JSON.parse(frame.slice("data: ".length).trim()) as OpenCodeEvent
@@ -57,47 +60,50 @@ const setup = Effect.fn(function* (
     }),
   ).pipe(Effect.forkChild)
   const reads = { messages: 0, sessions: 0 }
-  const api = OpenCode.make({
-    baseUrl: "http://127.0.0.1",
-    fetch: async (input, init) => {
-      const request = input instanceof Request ? input : new Request(input, init)
-      const url = new URL(request.url)
-      const pathname = url.pathname
-      if (pathname === `/api/session/${f.id}`) {
-        const count = ++reads.sessions
-        const info = await Effect.runPromise(f.raw.get(f.id))
-        if (!info) throw new Error("Missing native session")
-        if (count === 2 && pending) {
-          // A valid session-info snapshot captured before handover can still carry the owner meter.
-          const snapshot = { ...Schema.encodeSync(Session.Info)(info), acfContextFigure: pending.figure }
-          pending.started()
-          await pending.resume
-          return Response.json({ data: snapshot })
-        }
-        return Response.json({ data: Schema.encodeSync(Session.Info)(info) })
+  const fetcher = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    const url = new URL(request.url)
+    const pathname = url.pathname
+    if (pathname === `/api/session/${f.id}`) {
+      const count = ++reads.sessions
+      const info = await Effect.runPromise(f.raw.get(f.id))
+      if (!info) throw new Error("Missing native session")
+      if (count === 2 && pending) {
+        // A valid session-info snapshot captured before handover can still carry the owner meter.
+        const snapshot = { ...Schema.encodeSync(Session.Info)(info), acfContextFigure: pending.figure }
+        pending.started()
+        await pending.resume
+        return Response.json({ data: snapshot })
       }
-      if (pathname === `/api/session/${f.id}/message`) {
-        const count = ++reads.messages
-        const rows = await Effect.runPromise(f.raw.messagesWithRefs({ sessionID: f.id, order: "desc" }))
-        // An old cursor stays before the original tail, even while a fresh newest-page read is in flight.
-        if (delay?.paged && url.searchParams.has("cursor"))
-          return Response.json({
-            data: rows
-              .filter((row) => row.id === SessionMessage.ID.fromEvent(f.first.id))
-              .map(Schema.encodeSync(SessionMessage.MediaInfo)),
-            cursor: {},
-          })
-        if (count === 2 && delay) {
-          delay.started()
-          await delay.resume
-        }
+      return Response.json({ data: Schema.encodeSync(Session.Info)(info) })
+    }
+    if (pathname === `/api/session/${f.id}/message`) {
+      const count = ++reads.messages
+      const rows = await Effect.runPromise(f.raw.messagesWithRefs({ sessionID: f.id, order: "desc" }))
+      const encode = Schema.encodeSync(SessionMessage.MediaInfo)
+      // An old cursor stays before the original tail, even while a fresh newest-page read is in flight.
+      if (delay?.paged && url.searchParams.has("cursor")) {
+        delay.older?.started()
+        if (delay.older) await delay.older.resume
         return Response.json({
-          data: (delay?.paged ? rows.slice(0, 1) : rows).map(Schema.encodeSync(SessionMessage.MediaInfo)),
-          cursor: delay?.paged ? { next: "older" } : {},
+          data: rows.filter((row) => row.id === SessionMessage.ID.fromEvent(f.first.id)).map((row) => encode(row)),
+          cursor: {},
         })
       }
-      throw new Error(`Unexpected request: ${request.url}`)
-    },
+      if (count === 2 && delay) {
+        delay.started()
+        await delay.resume
+      }
+      return Response.json({
+        data: (delay?.paged ? rows.slice(0, 1) : rows).map((row) => encode(row)),
+        cursor: delay?.paged ? { next: "older" } : {},
+      })
+    }
+    throw new Error(`Unexpected request: ${request.url}`)
+  }
+  const api = OpenCode.make({
+    baseUrl: "http://127.0.0.1",
+    fetch: Object.assign(fetcher, { preconnect: () => {} }),
   })
   const app = createRoot((dispose) => ({
     dispose,
@@ -149,7 +155,7 @@ it.live(
       const boundary = (yield* f.store.session(f.id))!.handoverID!
       expect(f.signals).toHaveLength(1)
       expect(f.signals[0]!.data).toEqual({ sessionID: f.id })
-      expect(f.signals[0]!.durable).toBeUndefined()
+      expect("durable" in f.signals[0]!).toBe(false)
       expect(
         yield* Effect.promise(() => until(() => f.app.data.session.message.get(f.id, boundary) !== undefined)),
       ).toBe(true)
@@ -239,13 +245,20 @@ it.live("no owner changes neither the native send bytes nor the public feed or o
   Effect.gen(function* () {
     const f = yield* setup()
     const before = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "local")
-    const bytes = JSON.stringify(convert({ rows: before.entries, labels: [], model: ContextFixture.model }).messages)
+    const wire = (rows: typeof before.entries) =>
+      JSON.stringify(
+        convert({
+          rows,
+          labels: [],
+          items: ContextIdentity.items(rows.map((row) => row.message)),
+          model: ContextFixture.model,
+        }).messages,
+      )
+    const bytes = wire(before.entries)
     expect(before.presentation).toBeUndefined()
     expect(yield* handover(f)).toBe("stale")
     const after = yield* SessionHistory.loadPresentedEntries(f.db, f.id, "local")
-    expect(JSON.stringify(convert({ rows: after.entries, labels: [], model: ContextFixture.model }).messages)).toBe(
-      bytes,
-    )
+    expect(wire(after.entries)).toBe(bytes)
     expect(f.signals).toHaveLength(0)
     expect(f.reads.messages).toBe(1)
     expect(after.presentation).toBeUndefined()
@@ -275,6 +288,42 @@ it.live("a handover reread does not mistake history backfilled before its old ta
       yield* Effect.promise(() => until(() => f.app.data.session.message.get(f.id, newest.id) !== undefined)),
     ).toBe(true)
     expect(f.app.data.session.message.list(f.id).map((row) => row.id)).toEqual([newest.id])
+    expect(f.reads.messages).toBe(3)
+  }),
+)
+
+// ACF: the cursor string alone does not distinguish a page for the old window from the replacement window.
+it.live("a late page for the old window cannot publish after the handover, even with the same cursor", () =>
+  Effect.gen(function* () {
+    const reread = Promise.withResolvers<void>()
+    const replace = Promise.withResolvers<void>()
+    const oldPage = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        replace.resolve()
+        release.resolve()
+      }),
+    )
+    const f = yield* setup({
+      started: reread.resolve,
+      resume: replace.promise,
+      paged: true,
+      older: { started: oldPage.resolve, resume: release.promise },
+    })
+    yield* f.bus.publish(AcfContextEvent.Enrolled, { sessionID: f.id, owner: "icm", api: 1, template: null })
+    expect(yield* handover(f)).toBe("handed-over")
+    yield* Effect.promise(() => reread.promise)
+    let publications = 0
+    const load = f.app.data.session.message.loadMore(f.id, { beforePublish: () => publications++ })
+    yield* Effect.promise(() => oldPage.promise)
+    const newest = (yield* f.raw.messagesWithRefs({ sessionID: f.id, order: "desc", limit: 1 }))[0]!
+    replace.resolve()
+    expect(yield* Effect.promise(() => until(() => !!f.app.data.session.message.get(f.id, newest.id)))).toBe(true)
+    release.resolve()
+    yield* Effect.promise(() => load)
+    expect(f.app.data.session.message.list(f.id).map((row) => row.id)).toEqual([newest.id])
+    expect(publications).toBe(0)
     expect(f.reads.messages).toBe(3)
   }),
 )

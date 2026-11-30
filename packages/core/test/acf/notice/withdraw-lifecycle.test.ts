@@ -44,7 +44,8 @@ type DB = Database.Interface["db"]
 interface Controls {
   readonly beforeCancel?: (data: Cancelled["data"]) => Effect.Effect<void>
   readonly afterCancel?: (event: Event.Payload) => Effect.Effect<void>
-  readonly failedCancel?: (cause: Cause.Cause<never>) => Effect.Effect<void>
+  // `Bus.publish` is generic in the failure of its `commit` option, so the wrapped call's cause is not `Cause<never>`.
+  readonly failedCancel?: (cause: Cause.Cause<unknown>) => Effect.Effect<void>
   readonly afterLiveLookup?: (id: Session.ID) => Effect.Effect<void>
 }
 

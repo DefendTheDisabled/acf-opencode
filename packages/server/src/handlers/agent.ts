@@ -6,6 +6,8 @@ import { Api } from "../api"
 import { awaitPlugins, response } from "../location"
 import { AgentNotFoundError } from "@opencode/protocol/errors"
 
+// ACF: both reads wait for the Location's plugins (location.ts awaitPlugins; kept at v2.4.3 for parity), so a cold
+// first read lists configured agents and a retired agent's refusal text instead of an empty list or a bare not-found.
 export const AgentHandler = HttpApiBuilder.group(Api, "server.agent", (handlers) =>
   handlers
     .handle("agent.list", () =>
@@ -17,6 +19,7 @@ export const AgentHandler = HttpApiBuilder.group(Api, "server.agent", (handlers)
     .handle(
       "agent.get",
       Effect.fn(function* (ctx) {
+        // ACF: V2-72 F-2, before the first lookup.
         yield* awaitPlugins
         const agents = yield* Agent.Service
         const agent = yield* agents.get(ctx.params.agentID)

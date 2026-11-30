@@ -24,6 +24,13 @@ export type SubscriptionID = typeof SubscriptionID.Type
 export const Connected = Event.ephemeral({
   type: "server.connected",
   schema: {
+    // Upstream #63998, moved here from protocol/groups/event.ts so this stays the one owner of the data shape.
+    // Optional for clients and fixtures that predate it; the server always sends it.
+    // ACF: CP-int-017. A different ID from experimental.subscription below, on purpose: experimental.space.subscribe
+    // accepts this one as input, so it is never listed in server info; the subscription ID is listed and never accepted.
+    stream: Schema.optional(Schema.String).annotate({
+      description: "This stream's random ID, which addresses it, e.g. in experimental.space.subscribe.",
+    }),
     // ACF: CP-int-017. Optional at every level: clients built before it decode the frame and ignore the key.
     experimental: optional(
       Schema.Struct({

@@ -9,6 +9,7 @@ import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { ProfileAgent } from "@opencode/core/acf/profiles/agent"
 import { Agent } from "@opencode/core/agent"
+import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
@@ -74,7 +75,7 @@ const request = Effect.fn("InterlinkTest.modelRequest")(function* (from: Party, 
   ).pipe(Effect.provide(from.scoped))
   const session = yield* (yield* AcfInterlink.Service).session(from.session.id)
   const snapshot = yield* from.registry.snapshot(
-    ProfileAgent.permissions(definition!, ref(model), session?.permissions),
+    Permission.Policy.fromRules(ProfileAgent.permissions(definition!, ref(model), session?.permissions)),
   )
   const hooks = yield* PluginHooks.Service.pipe(Effect.provide(from.scoped))
   const event = yield* hooks.trigger("session", "context", {

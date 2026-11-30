@@ -1,5 +1,5 @@
 import { expect, spyOn } from "bun:test"
-import { LLMRequest } from "@opencode/ai/effect"
+import type { LLMRequest } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Clock, Effect, Fiber, Option, Scheduler, Scope } from "effect"
 import { TestClock, TestConsole } from "effect/testing"
@@ -305,12 +305,12 @@ it.effect("Q-AR synchronous project under the same queued resumption has no time
     if (!state) return yield* Effect.die("missing enrollment")
     const original = yield* Clock.Clock
     const timers = { count: 0 }
-    const request = new LLMRequest({
+    const request: LLMRequest = {
       model: AnthropicMessages.route.model({ provider: "provider", id: "model" }),
       system: [],
       messages: [],
       tools: [],
-    })
+    }
     const before = (yield* TestConsole.logLines).length
     const result = yield* delayed(
       clock,

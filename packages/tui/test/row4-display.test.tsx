@@ -197,7 +197,8 @@ async function transcript(input: {
     width: input.width ?? 120,
     height: input.extra ? 44 : 30,
     state: state.path,
-    config: { animations: false, tabs: { mode: "off" } },
+    // ACF: task-card title assertions need the individual rows, not the default activity summary (#63207).
+    config: { animations: false, tabs: { mode: "off" }, session: { verbosity: "medium" } },
     args: { sessionID: root },
     fetch: (url) => {
       if (url.pathname === "/api/location") return json(location)

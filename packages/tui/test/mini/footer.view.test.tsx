@@ -45,6 +45,7 @@ import type {
   RunCommand,
   RunInput,
   RunPrompt,
+  RunPromptPart,
   RunProvider,
   RunTuiConfig,
   StreamCommit,
@@ -952,8 +953,8 @@ test("run entry content eagerly renders final monochrome markdown", async () => 
   try {
     await app.renderOnce()
     const frame = app.captureCharFrame()
-    expect(frame).toContain("# Caf? ->")
-    expect(frame).toContain("Caf? ->")
+    // The heading (its marker concealed) and the fence's code.
+    expect(frame.match(/^Caf\? ->/gm)).toHaveLength(2)
     expect(frame).not.toMatch(/[^\x00-\x7f]/)
   } finally {
     app.renderer.destroy()
@@ -1556,6 +1557,47 @@ test("undo retains mentioned files when the prompt is sent again", async () => {
   }
 })
 
+test("an undone chip deletion keeps the chip's file", async () => {
+  const submitted: RunPrompt[] = []
+  const file: RunPromptPart = {
+    type: "file",
+    url: "file:///src/main.ts",
+    filename: "main.ts",
+    source: { type: "file", path: "src/main.ts", text: { start: 8, end: 20, value: "@src/main.ts" } },
+  }
+  const app = await renderFooter({
+    queuedPrompts: [
+      { messageID: "m-1", delivery: "queue", prompt: { text: "inspect @src/main.ts please", parts: [file] } },
+    ],
+    onQueuedPromptAction: async () => {
+      app.setQueuedPrompts([])
+    },
+    onSubmit: (prompt) => {
+      submitted.push(prompt)
+      return true
+    },
+  })
+  try {
+    await app.renderOnce()
+    app.mockInput.pressKey("x", { ctrl: true })
+    app.mockInput.pressKey("q")
+    await app.renderOnce()
+    app.mockInput.pressKey("u", { ctrl: true })
+    await Bun.sleep(0)
+    const text = () => (app.renderer.currentFocusedEditor as TextareaRenderable | null)?.plainText
+    await app.waitFor(() => text() === "inspect @src/main.ts please")
+    app.mockInput.pressKey("u", { ctrl: true })
+    await app.waitFor(() => text() === "")
+    app.mockInput.pressKey("z", { super: true })
+    await app.waitFor(() => text() === "inspect @src/main.ts please")
+    app.mockInput.pressEnter()
+    await Bun.sleep(0)
+    expect(submitted).toMatchObject([{ text: "inspect @src/main.ts please", parts: [file] }])
+  } finally {
+    app.cleanup()
+  }
+})
+
 test("direct footer steers the oldest queued prompt from an empty composer", async () => {
   const steered: string[] = []
   const app = await renderFooter({
@@ -2075,7 +2117,7 @@ test.each(["ctrl+g", "none"])("context actions use only configured bindings (%s)
         "session.interrupt": "ctrl+i",
         "session.queued_prompts": queued,
         "session.child.first": "ctrl+j",
-        "session.background": "none",
+        "session.background": "none", // ACF: the restored action would otherwise show its default binding.
         "command.palette.show": "ctrl+y",
       },
     }),
@@ -2119,33 +2161,39 @@ test("identity and context precede the provider and a non-fitting provider block
   }
 })
 
-test("direct footer keeps compact work, model detail, and context ahead of cost and rich labels", async () => {
-  const app = await renderFooter({
-    currentAgent: "Plan",
-    subagents: {
-      tabs: [subagent({ sessionID: "s-1", label: "Explore", description: "Inspect auth flow" })],
-      details: {},
-      permissions: [],
-      forms: [],
-    },
-    state: {
-      phase: "running",
-      model: "a-model-name-long-enough-to-force-responsive-truncation",
-      usage: { tokens: 159600, percent: 16, cost: 4.23 },
-    },
-    width: 80,
-  })
+test.each([undefined, true])(
+  "direct footer keeps work, model detail, context, and cost in priority order (async=%s)",
+  async (background) => {
+    const app = await renderFooter({
+      currentAgent: "Plan",
+      subagents: {
+        tabs: [{ ...subagent({ sessionID: "s-1", label: "Explore", description: "Inspect auth flow" }), background }],
+        details: {},
+        permissions: [],
+        forms: [],
+      },
+      state: {
+        phase: "running",
+        model: "a-model-name-long-enough-to-force-responsive-truncation",
+        usage: { tokens: 159600, percent: 16, cost: 4.23 },
+      },
+      width: 80,
+    })
 
-  try {
-    await app.renderOnce()
-    const statusline = footerStatusline(app.renderer.root)
-    expect(app.captureCharFrame().split("\n")[statusline.y].trimEnd()).toBe(
-      "\u25aa esc stop · ↓ 1 sub · ctrl+b async · Plan · a-model-name-long-enough… · 16% ctx",
-    )
-  } finally {
-    app.cleanup()
-  }
-})
+    try {
+      await app.renderOnce()
+      const statusline = footerStatusline(app.renderer.root)
+      expect(app.captureCharFrame().split("\n")[statusline.y].trimEnd()).toBe(
+        // ACF: the foreground action takes priority over the richer context and cost details.
+        background
+          ? "\u25aa esc stop · ↓ 1 sub · Plan · a-model-name-long-enough… · 159.6K (16%) · $4.23"
+          : "\u25aa esc stop · ↓ 1 sub · ctrl+b async · Plan · a-model-name-long-enough… · 16% ctx",
+      )
+    } finally {
+      app.cleanup()
+    }
+  },
+)
 
 test("direct footer keeps the stop action before the menu at minimum width", async () => {
   const app = await renderFooter({ state: { phase: "running" }, width: 10 })
@@ -2210,6 +2258,22 @@ test.each(["Build", "Plan"])("working marker matches the %s label and prompt rai
   }
 })
 
+test("configured agent color paints the label, prompt rail, and working marker", async () => {
+  const app = await renderFooter({
+    agents: [{ id: "build", name: "Build", mode: "primary", hidden: false, color: "#ff79c6" }],
+    state: { phase: "running" },
+  })
+  try {
+    await app.renderOnce()
+    const spans = app.captureSpans().lines.flatMap((line) => line.spans)
+    for (const text of ["Build", "\u2503", "\u25aa"]) {
+      expect(spans.find((span) => span.text.includes(text))?.fg.toInts()).toEqual([255, 121, 198, 255])
+    }
+  } finally {
+    app.cleanup()
+  }
+})
+
 test("spinner repaints keep the prompt instance, cursor state, and footer height stable", async () => {
   const app = await renderFooter({
     tuiConfig: createTuiResolvedConfig({ animations: true }),
@@ -2255,27 +2319,35 @@ test("direct footer reserves the working indicator beside complete status text",
   }
 })
 
-test("direct footer always offers backgrounding for a foreground subagent", async () => {
-  const app = await renderFooter({
-    subagents: {
-      tabs: [subagent({ sessionID: "s-1", label: "Explore", description: "Inspect auth flow" })],
-      details: {},
-      permissions: [],
-      forms: [],
-    },
-    width: 160,
-  })
+test.each([undefined, true])(
+  "ACF: direct footer offers the async action only for a blocking subagent (async=%s)",
+  async (background) => {
+    const app = await renderFooter({
+      subagents: {
+        tabs: [{ ...subagent({ sessionID: "s-1", label: "Explore", description: "Inspect auth flow" }), background }],
+        details: {},
+        permissions: [],
+        forms: [],
+      },
+      width: 160,
+    })
 
-  try {
-    await app.renderOnce()
-    const frame = app.captureCharFrame()
+    try {
+      await app.renderOnce()
+      const frame = app.captureCharFrame()
 
-    expect(frame).toContain("↓ 1 subagent · ctrl+b async · Build · gpt-5 · ctrl+p menu")
-    expect(frame).not.toContain("queued")
-  } finally {
-    app.cleanup()
-  }
-})
+      expect(frame).toContain(
+        background
+          ? "↓ 1 subagent · Build · gpt-5 · ctrl+p menu"
+          : "↓ 1 subagent · ctrl+b async · Build · gpt-5 · ctrl+p menu",
+      )
+      if (background) expect(frame).not.toContain("ctrl+b")
+      expect(frame).not.toContain("queued")
+    } finally {
+      app.cleanup()
+    }
+  },
+)
 
 test("direct footer hides the subagent hint when only completed subagents remain", async () => {
   const app = await renderFooter({

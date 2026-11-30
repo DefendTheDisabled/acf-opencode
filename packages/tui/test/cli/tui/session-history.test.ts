@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createHistoryPrepend } from "../../../src/routes/session/history"
 
-test("loads older history, then applies the reader's deferred page movement", async () => {
+test("loads older history and applies the deferred scroll after layout", async () => {
   let resolveLoad: (() => void) | undefined
   const scrolled: number[] = []
   const prepend = createHistoryPrepend({
@@ -131,14 +131,14 @@ test("continues navigation after the prepended page is laid out", async () => {
       continuation()
     },
     active: () => true,
-    scrollBy: () => events.push("anchored"),
+    scrollBy: () => events.push("scrolled"),
   })
 
   expect(prepend(0, () => events.push("continued"))).toBe(true)
   await Promise.resolve()
   await Promise.resolve()
 
-  expect(events).toEqual(["loaded", "layout", "anchored", "continued"])
+  expect(events).toEqual(["loaded", "layout", "scrolled", "continued"])
 })
 
 test.each(["success", "failure", "cancel", "takeover"])("settles superseded prepend navigation (%s)", async (mode) => {

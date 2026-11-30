@@ -190,6 +190,8 @@ export const read = Effect.fn("SessionChangeLog.read")(function* (db: DB, sessio
         const hydrated = yield* SessionBlob.hydrate(db, yield* SessionHistory.withParts(db, rows))
         return { revision: JSON.stringify(token), reset, rows: hydrated }
       }),
+      // A pure read: deferred keeps it on the committed snapshot while another connection writes (w1-db B1).
+      { behavior: "deferred" },
     )
     .pipe(Effect.orDie)
 })

@@ -57,6 +57,11 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   timezone: Schema.String.pipe(optional).annotate({
     description: "IANA time zone for schedules, e.g. America/Los_Angeles. Defaults to the server's local zone",
   }),
+  automations: Schema.Boolean.pipe(optional).annotate({
+    // ACF: the public default is on, but only scheduled prompts can run in this build.
+    description:
+      "Run prompts once at a set time or after a delay, or repeatedly on an interval or cron schedule. Defaults to true; set false to disable. Command jobs, Code Mode scripts and MCP event watches are unavailable in this build.",
+  }),
   permissions: Permission.Ruleset.pipe(optional).annotate({
     description: "Ordered tool permission rules applied to agent tool use",
   }),

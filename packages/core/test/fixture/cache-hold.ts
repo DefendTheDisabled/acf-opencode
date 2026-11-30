@@ -1,4 +1,4 @@
-import { LLMRequest, Message, SystemPart, ToolDefinition, Usage } from "@opencode/ai"
+import { Message, SystemPart, ToolDefinition, Usage, type LLMRequest } from "@opencode/ai"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Auth, type HttpMiddleware } from "@opencode/ai/route"
 import { Agent as AgentService } from "@opencode/core/agent"
@@ -185,7 +185,7 @@ export const observation = (
   const resolved = options.resolved ?? model("api")
   return {
     compiled: {
-      request: options.request ?? new LLMRequest({ model: resolved.model, system: [], messages: [], tools: [] }),
+      request: options.request ?? { model: resolved.model, system: [], messages: [], tools: [] },
       route: resolved.model.route,
       body: options.body ?? body(),
       url: options.url ?? "https://anthropic.test/v1/messages",

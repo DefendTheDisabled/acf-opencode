@@ -17,9 +17,11 @@ import path from "node:path"
 import { EOL, tmpdir } from "node:os"
 import { mkdir, writeFile } from "node:fs/promises"
 import { useRoute, useRouteData } from "../../context/route"
+import { createStore, reconcile } from "solid-js/store"
 import { useData } from "../../context/data"
 import { SplitBorder } from "../../ui/border"
-import { useTuiTerminalEnvironment } from "../../context/runtime"
+import { useSessionLinks } from "../../ui/session-link"
+import { useTuiPaths, useTuiTerminalEnvironment } from "../../context/runtime"
 import { Spinner, SPINNER_FRAMES } from "../../component/spinner"
 import { PatchDiff } from "../../component/patch-diff"
 import { useTheme, useThemes } from "../../context/theme"
@@ -45,6 +47,7 @@ import {
   type SessionMessageUser,
   type SessionInfo,
   type ModelInfo,
+  type PermissionRequest,
 } from "@opencode/client"
 import { useLocal } from "../../context/local"
 import { Locale } from "../../util/locale"
@@ -66,6 +69,7 @@ import { useRenderer, useTerminalDimensions, type JSX } from "@opentui/solid"
 import { useClient } from "../../context/client"
 import { useEditorContext } from "../../context/editor"
 import { useDialog } from "../../ui/dialog"
+import { clickedLink } from "../../ui/link"
 import { DialogSelect } from "../../ui/dialog-select"
 import { DialogSessionRename } from "../../component/dialog-session-rename"
 import { TodoItem } from "../../component/todo-item"
@@ -115,7 +119,7 @@ import parsers from "../../parsers-config"
 import { errorMessage } from "../../util/error"
 import { denied, retrySessionSync } from "../../util/session-sync"
 import { abort } from "@opencode/util/abort"
-import { interruptStep, needsInterruptConfirmation } from "../../util/session-interrupt"
+import { interruptStep, needsInterruptConfirmation, usePreparedInterrupt } from "../../util/session-interrupt"
 import { useToast } from "../../ui/toast"
 import stripAnsi from "strip-ansi"
 import { usePromptRef } from "../../context/prompt"
@@ -131,7 +135,7 @@ import { PermissionPrompt } from "./permission"
 import { FormPrompt } from "./form"
 import { DialogExportOptions } from "../../ui/dialog-export-options"
 import { DialogExportResult } from "../../ui/dialog-export-result"
-import { useConfig, useNewDesigns } from "../../config"
+import { useConfig, useNewDesigns, useSessionFindExperiment } from "../../config"
 import { useClipboard } from "../../context/clipboard"
 import { nextThinkingMode, type ThinkingMode } from "../../context/thinking"
 import { getScrollAcceleration } from "../../util/scroll"
@@ -158,9 +162,11 @@ import { stringWidth } from "../../util/string-width"
 import { useArgs } from "../../context/args"
 import { withTimestampedFallback } from "@opencode/util/session-title-fallback"
 import { SessionTurn } from "@opencode/util/session-turn"
+import { TextBoundary } from "@opencode/util/text-boundary"
 import { useSessionTabs, type ScrollAnchor } from "../../context/session-tabs"
 import { createSingleFlight } from "../../util/single-flight"
 import { createDelayedPresence } from "../../util/delayed-presence"
+import { createWindowsPathContent } from "../../ui/windows-path-content"
 import { SessionLocationMissing } from "./location-missing"
 import { isRecord } from "../../util/record"
 import { parseTodos } from "../../util/todo"
@@ -190,6 +196,8 @@ import { INTERLINK_ICON, InterlinkRow, InterlinkSessionLink } from "./interlink-
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
 import { interlinkPeerLabel, interlinkSent, userTaskCall } from "../../util/interlink-sent"
+import { findMatches, findParts, findPattern, sameFindMatch, type FindMatch } from "./find"
+import { FindBar, FindText, useFindHighlight } from "./find-view"
 export { InlineToolRow } from "./message-parts"
 export { toolDisplay } from "./message-parts"
 
@@ -217,6 +225,7 @@ export function Session(props: {
 }) {
   const epilogue = useEpilogue()
   const clipboard = useClipboard()
+  const paths = useTuiPaths()
   const writeExport = async (file: string, content: string) => {
     await mkdir(path.dirname(file), { recursive: true })
     await writeFile(file, content)
@@ -288,6 +297,11 @@ export function Session(props: {
       ? permissions().filter((request) => !permissionAutoAnswered(request.action))
       : permissions(),
   )
+  // Apply upstream's sticky selection after ACF filters the auto-answered requests, not before it.
+  const promptedPermission = createMemo((previous?: PermissionRequest) => {
+    const requests = promptedPermissions()
+    return requests.find((request) => request.id === previous?.id) ?? requests[0]
+  })
   // ACF CP-ocp-104 §2.4: the asks list. Pending questions this view's own prompt does not show; in a subagent view,
   // whose own prompt shows none, that is every pending question. Selecting one answers it here, in place.
   const askInterlink = useInterlinkAsks(
@@ -327,8 +341,8 @@ export function Session(props: {
   const userTasks = useOpenUserTasks()
   const userTaskListed = useListedUserTaskCall()
   const goToUserTask = useGoToUserTask()
-  // ACF CP-ocp-123 4.12b: reply mode, entered when "go to message" lands on a task that is not waiting. Each entry gets
-  // a new token, so a late outcome of an earlier answer cannot end a newer reply.
+  // ACF CP-ocp-123 4.12b: "go to message" arms reply mode for an open task that is not waiting, before scrolling to
+  // its call. Each entry gets a new token, so a late outcome of an earlier answer cannot end a newer reply.
   const [replying, setReplying] = createSignal<{ taskID: string; subject: string; token: number }>()
   let replyToken = 0
   const leaveReply = () => setReplying(undefined)
@@ -436,7 +450,12 @@ export function Session(props: {
     (id) => {
       if (id === sessionID) setRowsSynced(true)
     },
-    (message) => toast.show({ title: "Failed to load session history", message, variant: "error", duration: 5000 }),
+    {
+      // A scroll-triggered history load may join this boundary load instead of publishing its own page.
+      beforePublish: () => place?.reselect(),
+      onError: (message) =>
+        toast.show({ title: "Failed to load session history", message, variant: "error", duration: 5000 }),
+    },
   )
   const boundaries = createMemo(() => messageBoundaryIDs(rows, messages()))
   const anchors = createTimelineAnchors()
@@ -500,6 +519,7 @@ export function Session(props: {
           if (!info)
             return confirm("Couldn't load this session; its tab stays open and reloads when the connection returns.")
           editor.reconnect(info.location.directory)
+          void data.job.sync(data.session.root(sessionID)).catch(() => undefined)
           setSynced(true)
         })
         .catch((error) => {
@@ -534,6 +554,7 @@ export function Session(props: {
                   const info = data.session.get(sessionID)
                   if (!info) return keep(fallback)
                   editor.reconnect(info.location.directory)
+                  void data.job.sync(data.session.root(sessionID)).catch(() => undefined)
                   setSynced(true)
                 },
                 () => {
@@ -553,7 +574,6 @@ export function Session(props: {
             if (!controller.signal.aborted && route.sessionID === sessionID) keep(fallback)
           })
       }
-
       function keep(message: string) {
         toast.show({ message, variant: "error", duration: 5000 })
       }
@@ -591,6 +611,7 @@ export function Session(props: {
     place = undefined
     if (!scroll || scroll.isDestroyed) return
     scroll.verticalScrollBar.off("change", updateAwayFromBottom)
+    scroll.content.off("resize", contentResized)
     saveScrollAnchor(true)
   })
   const [prompt, setPrompt] = createSignal<PromptRef>()
@@ -634,12 +655,16 @@ export function Session(props: {
     sessionID: () => route.sessionID,
     more: (id) => data.session.message.more(id),
     loadMore: async (id) => {
-      await data.session.message.loadMore(id)
+      const beforePublish = () => {
+        // ACF: use the reader's existing hold, not a second native anchor that would replace it.
+        if (route.sessionID === id) place?.reselect()
+      }
+      await data.session.message.loadMore(id, { beforePublish })
       await completeGroupBoundary({
         rows,
         messages: () => data.session.message.list(id).length,
         more: () => data.session.message.more(id),
-        loadMore: () => data.session.message.loadMore(id),
+        loadMore: () => data.session.message.loadMore(id, { beforePublish }),
         active: () => route.sessionID === id,
       })
     },
@@ -725,6 +750,11 @@ export function Session(props: {
       return true
     if (visibleEnd() < rows.length) return true
     return scroll.scrollTop < Math.max(0, scroll.scrollHeight - scroll.viewport.height)
+  }
+  // Content that shrinks under a reader at the top, like a collapsed group, scrolls nothing, so no scroll event
+  // clears "Jump to latest".
+  function contentResized() {
+    if (awayFromBottom()) updateAwayFromBottom()
   }
   function updateAwayFromBottom() {
     const preserveWindow = revealingOlderRows || revealingNewerRows || !!ensureAllRowsPending || !!firstJump()
@@ -1241,24 +1271,43 @@ export function Session(props: {
 
   // ACF CP-ocp-121 C18: a route carrying a message (a User Task's "go to message", or a plugin's navigation) pages older
   // history until it can land, then aligns it as the timeline's jump does: on the User Task's own call when the route
-  // names one (§14.11), otherwise on the message. The message leaves the route at once, so a repeat navigates again; a
-  // newer navigation supersedes an older one's paging and alignment. A failed page is reported by the history loader as
-  // an error, not as a missing message.
+  // names one (§14.11), otherwise on the message. A newer navigation supersedes an older one's paging and alignment.
+  // A failed page is reported by the history loader as an error, not as a missing message.
   let messageRoute = 0
+  const [landingRequest, setLandingRequest] = createSignal<{
+    token: number
+    sessionID: string
+    messageID: string
+    partID?: string
+  }>()
   createEffect(
-    on([() => route.messageID, synced, rowsSynced], ([messageID, ready, rowsReady]) => {
-      if (!messageID || !ready || !rowsReady) return
+    on([() => route.messageID, () => route.partID, () => route.reply], ([messageID, partID, reply]) => {
+      if (!messageID) return
       const token = ++messageRoute
       const routed = route.sessionID
-      const partID = route.partID
-      // ACF CP-ocp-123 4.12b: read with the message and cleared by the same replacement, so neither clears the other.
-      // A message route without a listed task to answer ends any reply mode.
-      const reply = route.reply
-      const task = reply === undefined ? undefined : userTasks().find((item) => item.id === reply && !item.waiting)
-      setReplying(task ? { taskID: task.id, subject: task.subject, token: ++replyToken } : undefined)
-      // The initial position is this message's, not the session's saved place.
+      // ACF CP-ocp-123 4.12b: consume the choice before paging, so Enter never sees an ordinary composer just because
+      // rows are not ready. Clearing the route also lets a repeat of the same choice arm a new reply after Esc.
+      const task =
+        reply === undefined
+          ? undefined
+          : userTasks().find(
+              (item) => item.id === reply && item.sessionID === routed && item.messageID === messageID && !item.waiting,
+            )
       restored = true
-      navigate({ type: "session", sessionID: routed, ...(route.prompt ? { prompt: route.prompt } : {}) })
+      batch(() => {
+        setReplying(task ? { taskID: task.id, subject: task.subject, token: ++replyToken } : undefined)
+        // A message route takes over from Find, which otherwise hides the reply composer and can move the view.
+        if (findOpen()) closeFind()
+        setLandingRequest({ token, sessionID: routed, messageID, partID })
+        navigate({ type: "session", sessionID: routed, ...(route.prompt ? { prompt: route.prompt } : {}) })
+      })
+    }),
+  )
+  createEffect(
+    on([landingRequest, synced, rowsSynced], ([request, ready, rowsReady]) => {
+      if (!request || !ready || !rowsReady) return
+      setLandingRequest(undefined)
+      const { token, sessionID: routed, messageID, partID } = request
       const current = () => token === messageRoute && route.sessionID === routed && !!scroll && !scroll.isDestroyed
       const land = () => {
         if (!current()) return
@@ -1275,6 +1324,109 @@ export function Session(props: {
         landCall({ messageID: landing.messageID, partID }, current)
       }
       land()
+    }),
+  )
+
+  // Find, like the web app's: plain case-insensitive text over the loaded prompts and assistant
+  // text. A new query selects the first match; a selected match that goes away falls back to it.
+  const findEnabled = useSessionFindExperiment()
+  const [findOpen, setFindOpen] = createSignal(false)
+  const [findFocus, setFindFocus] = createSignal(0)
+  const [findQuery, setFindQuery] = createSignal("")
+  const [findSelected, setFindSelected] = createSignal<FindMatch>()
+  const findActivePattern = createMemo(() => (findOpen() ? findPattern(findQuery()) : undefined), undefined, {
+    equals: (previous, next) => previous?.source === next?.source,
+  })
+  // How many matches each rendered part shows, which can differ from its source.
+  const [findShown, setFindShown] = createStore<Record<string, { source: string; text: string; count: number }>>({})
+  const findList = createMemo(() => {
+    const pattern = findActivePattern()
+    if (!pattern) return []
+    return findMatches(
+      findParts(rows, (messageID) => data.session.message.get(route.sessionID, messageID)),
+      pattern,
+      (part) => {
+        const shown = findShown[`${part.messageID}:${part.partID}`]
+        return shown?.source === pattern.source && shown.text === part.text ? shown.count : undefined
+      },
+    )
+  })
+  const findIndex = createMemo(() => Math.max(0, findList().findIndex((match) => sameFindMatch(match, findSelected()))))
+  const findCurrent = () => findList()[findIndex()]
+  // The match a reveal is waiting for, and where a part last rendered the current match.
+  let findSeek: FindMatch | undefined
+  let findSpot: { match: FindMatch; pattern: RegExp; row: () => number | undefined } | undefined
+
+  // Every row mounts, so each part counts what it shows, even when no source has a match.
+  const revealFind = (match: FindMatch | undefined) => {
+    findSeek = match
+    if (findActivePattern()) ensureAllRows(() => match && locateFind(match))
+  }
+  const locateFind = (match: FindMatch) => {
+    if (findSeek !== match || !scroll || scroll.isDestroyed) return
+    const spot = findSpot
+    const row =
+      spot && sameFindMatch(spot.match, match) && spot.pattern === findActivePattern() ? spot.row() : undefined
+    if (row !== undefined) {
+      findSeek = undefined
+      centerFind(match.messageID, row)
+      return
+    }
+    // Until the match's block paints and reports its row, bring the part on screen.
+    const anchor = anchors.get({ type: "part", ref: { messageID: match.messageID, partID: match.partID } })
+    if (!anchor) return
+    const viewport = scroll.viewport
+    if (anchor.node.y + anchor.node.height > viewport.y && anchor.node.y < viewport.y + viewport.height) return
+    centerFind(match.messageID, anchor.node.y)
+  }
+  const centerFind = (messageID: string, y: number) => {
+    const slack = scroll.getRenderable(NAVIGATION_SLACK_ID)?.height ?? 0
+    const top = scroll.scrollTop + y - scroll.viewport.y - Math.floor(scroll.viewport.height / 2)
+    alignMessage(messageID, Math.max(0, Math.min(top, scroll.scrollHeight - slack - scroll.viewport.height)))
+  }
+  const searchFind = (value: string) => {
+    const previous = findActivePattern()
+    batch(() => {
+      setFindQuery(value)
+      // Whitespace or case changes keep the current match.
+      if (findActivePattern() === previous) return
+      setFindSelected(undefined)
+      revealFind(findCurrent())
+    })
+  }
+  const moveFind = (delta: 1 | -1) => {
+    const list = findList()
+    if (list.length === 0) return
+    const next = list[(findIndex() + delta + list.length) % list.length]
+    batch(() => {
+      setFindSelected(next)
+      revealFind(next)
+    })
+  }
+  // Parts recount once they render, which can change the current match without a key press.
+  createEffect(
+    on(
+      findCurrent,
+      (match, previous) => {
+        if (!sameFindMatch(match, previous) && !sameFindMatch(match, findSeek)) revealFind(match)
+      },
+      { defer: true },
+    ),
+  )
+  // The prompt refocuses itself once it is visible again.
+  const closeFind = () => {
+    findSeek = undefined
+    batch(() => {
+      setFindOpen(false)
+      setFindQuery("")
+      setFindSelected(undefined)
+      setFindShown(reconcile({}))
+    })
+  }
+  // A permission or form that replaces the prompt also closes Find; the Session Tree is a separate dialog.
+  createEffect(
+    on(prompt, (ref) => {
+      if (!ref && findOpen()) closeFind()
     }),
   )
 
@@ -1460,6 +1612,20 @@ export function Session(props: {
       slash: { name: "timeline" },
       run: () => {
         dialog.replace(() => <DialogTimeline sessionID={route.sessionID} onMove={jumpToMessage} />)
+      },
+    },
+    {
+      title: "Find in session",
+      id: "session.find",
+      group: "Session",
+      enabled: findEnabled() && !!prompt(),
+      slash: { name: "find" },
+      run: () => {
+        dialog.clear()
+        batch(() => {
+          setFindOpen(true)
+          setFindFocus((count) => count + 1)
+        })
       },
     },
     {
@@ -1792,7 +1958,7 @@ export function Session(props: {
           }
 
           const filepath = path.join(
-            tmpdir(),
+            options.location === "temp" ? tmpdir() : paths.cwd,
             `session-${crypto.randomUUID()}.${options.format === "markdown" ? "md" : "json"}`,
           )
           await writeExport(filepath, content)
@@ -1814,7 +1980,7 @@ export function Session(props: {
       },
     },
     {
-      title: "Toggle subagent picker",
+      title: "Open the Session Tree",
       id: "session.child.first",
       group: "Session",
       run: () => {
@@ -1878,6 +2044,7 @@ export function Session(props: {
   }))
 
   Keymap.createLayer(() => ({
+    mode: "composer",
     enabled: () => renderer.currentFocusedEditor === null,
     bindings: baseAndUnfocusedCommands.map((command) => command.id),
   }))
@@ -1915,6 +2082,11 @@ export function Session(props: {
   // dispatches stop its branch at once. Esc navigates here; the shared classifier retains the root prompt's Esc guard.
   // The route is keyed by session, so a first press never carries over to another session.
   const [stopArmedAt, setStopArmedAt] = createSignal(0)
+  const interrupt = usePreparedInterrupt({
+    sessions: data.session,
+    selected: () => route.sessionID,
+    connected: () => client.connection.status() === "connected",
+  })
   const interruptTitle = () =>
     interruptStep(data.session, route.sessionID) === "subagents" ? "Interrupt subagents" : "Interrupt session"
   const stopSubagent = (_input: string | undefined, event?: KeyEvent) => {
@@ -1924,11 +2096,12 @@ export function Session(props: {
       setStopArmedAt(0)
       // ACF CP-ocp-122: the subagent alone while subagents that would outlast it run under it; else its branch.
       const input = { sessionID: route.sessionID, resume: true }
-      void (
-        interruptStep(data.session, route.sessionID) === "session"
+      void interrupt(input.sessionID, (step) =>
+        (step === "session"
           ? client.api.experimental.session.interruptOwn(input)
           : client.api.session.interrupt(input)
-      ).catch((error) => toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" }))
+        ).catch((error) => toast.show({ title: "Interrupt failed", message: errorMessage(error), variant: "error" })),
+      )
       return
     }
     setStopArmedAt(now)
@@ -2024,6 +2197,23 @@ export function Session(props: {
         mutatePending,
         pendingDelivery: (inboxID) => pendingDeliveries().get(inboxID),
         userTaskListed,
+        find: {
+          pattern: findActivePattern,
+          current: findCurrent,
+          counted: (part, pattern, count) => {
+            const key = `${part.messageID}:${part.partID}`
+            const shown = findShown[key]
+            if (shown?.source === pattern.source && shown.text === part.text && shown.count === count) return
+            setFindShown(key, { source: pattern.source, text: part.text, count })
+          },
+          located: (match, row) => {
+            const pattern = findActivePattern()
+            if (!pattern) return
+            findSpot = { match, pattern, row }
+            const seek = findSeek
+            if (seek && sameFindMatch(seek, match)) afterLayout(() => locateFind(seek))
+          },
+        },
       }}
     >
       <box flexDirection="row" flexGrow={1} minHeight={0}>
@@ -2055,6 +2245,7 @@ export function Session(props: {
                   place?.release()
                   // A disclosure hold owns the position while its group lays out.
                   place = anchorScroll(r, { paused: () => held !== undefined })
+                  scroll.content.on("resize", contentResized)
                 }}
                 viewportOptions={{
                   paddingRight: showScrollbar() ? 1 : 0,
@@ -2069,6 +2260,8 @@ export function Session(props: {
                 }}
                 stickyScroll={!navigationMessage() && !navigationSlack()}
                 stickyStart="bottom"
+                // Rows never grow or shrink, so a change to one row lays out only that row.
+                contentOptions={{ layoutMode: "list" }}
                 flexGrow={1}
                 scrollAcceleration={scrollAcceleration()}
                 onMouseScroll={(event) => {
@@ -2165,9 +2358,9 @@ export function Session(props: {
                   </Show>
                 </Match>
                 <Match when={promptedPermissions().length > 0}>
-                  <Show when={promptedPermissions()[0]?.id} keyed>
+                  <Show when={promptedPermission()?.id} keyed>
                     {(_) => {
-                      const request = promptedPermissions()[0]
+                      const request = promptedPermission()
                       return request ? (
                         <PermissionPrompt request={request} directory={session()?.location.directory} />
                       ) : null
@@ -2210,12 +2403,24 @@ export function Session(props: {
                   />
                 </Match>
                 <Match when={!disabled()}>
+                  <Show when={findOpen()}>
+                    <FindBar
+                      query={findQuery()}
+                      index={findIndex()}
+                      count={findList().length}
+                      focus={findFocus()}
+                      onInput={searchFind}
+                      onMove={moveFind}
+                      onClose={closeFind}
+                    />
+                  </Show>
+                  {/* Hidden rather than unmounted, so the draft, cursor and undo history survive Find. */}
                   <Prompt
-                    visible={true}
+                    visible={!findOpen()}
                     ref={bind}
                     muted={props.promptMuted}
                     onSubmit={() => {
-                      toBottom()
+                      if (config.session?.submit_scroll !== "keep") toBottom()
                     }}
                     onEmptySubmit={async () => {
                       const next = queuedPrompts()[0]
@@ -2482,6 +2687,7 @@ function BackgroundToolHint(props: { messages: SessionMessageInfo[] }) {
     )
     const part = current?.content.find((part): part is SessionMessageAssistantTool => {
       if (part.type !== "tool" || part.state.status !== "running") return false
+      // ACF V2-17: unlike upstream's always-background subagents, a blocking subagent can be made async here.
       const name = canonicalToolName(part.name)
       return name === "shell" || name === "subagent"
     })
@@ -2574,6 +2780,7 @@ function SessionPartView(props: {
           <Match when={item().type === "text"}>
             <TextPart
               part={item() as SessionMessageAssistantText}
+              partID={props.partRef.partID}
               message={message() as SessionMessageAssistant}
               last={false}
             />
@@ -2723,16 +2930,23 @@ function SessionNoticeMessageV2(props: { message: SessionMessageInfo }) {
   const [hover, setHover] = createSignal(false)
   const metadata = () => (props.message.type === "synthetic" ? props.message.metadata : undefined)
   const source = () => stringValue(metadata()?.source)
-  const completion = () => source() === "subagent" || source() === "shell"
+  const completion = () => source() === "subagent" || source() === "shell" || source() === "codemode"
   const childID = () => (source() === "subagent" ? stringValue(metadata()?.childID) : undefined)
   const state = () => stringValue(metadata()?.state)
-  const actor = () => (source() === "shell" ? "Shell" : Locale.titlecase(stringValue(metadata()?.agent) ?? "Subagent"))
+  const actor = () => {
+    if (source() === "shell") return "Shell"
+    if (source() === "codemode") return "Script"
+    return Locale.titlecase(stringValue(metadata()?.agent) ?? "Subagent")
+  }
   const text = () => {
     if (props.message.type === "system") return props.message.description ?? "Instructions updated"
     if (props.message.type === "synthetic") return props.message.description ?? ""
     return ""
   }
-  const description = () => (source() === "shell" ? text().replace(/\s+/g, " ").trim() : text())
+  const description = () => {
+    if (source() === "codemode") return stringValue(metadata()?.jobID) ?? ""
+    return source() === "shell" ? text().replace(/\s+/g, " ").trim() : text()
+  }
   // A described synthetic whose text says more than its description is one line that opens to that text (CP-ocp-093);
   // session.notices "show" opens every one. Completion rows keep their own click.
   const body = () => (props.message.type === "synthetic" ? props.message.text.trimEnd() : "")
@@ -2839,6 +3053,11 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
   const text = () =>
     props.message.status === "failed" ? (cancelled() ? "" : props.message.error.message) : props.message.summary
   const content = createMemo(() => text().trim())
+  const rendered = () => ctx.markdownMode() === "rendered"
+  const streaming = () => status() === "running"
+  const markdown = createWindowsPathContent(content, streaming, useRenderer().clock, rendered)
+  const links = useSessionLinks()
+  const find = useFindHighlight(() => ({ messageID: props.message.id, partID: "message", text: content() }))
   const color = () => (status() === "failed" && !cancelled() ? theme.text.feedback.error.base : theme.text.muted)
   // Usage of the compaction request itself; the resulting context size only shows on the next assistant step.
   const usage = () => {
@@ -2882,13 +3101,16 @@ function CompactionMessage(props: { message: Extract<SessionMessageInfo, { type:
       <Show when={content()}>
         <box paddingTop={1} paddingLeft={3}>
           <markdown
+            ref={(renderable) => {
+              links(renderable)
+              find(renderable)
+            }}
             syntaxStyle={syntax()}
-            renderNode={plugins.markdown()}
-            streaming={true}
-            internalBlockMode="top-level"
-            content={content()}
-            tableOptions={{ style: "grid", cellPaddingX: 1 }}
-            conceal={ctx.markdownMode() === "rendered"}
+            renderBlock={plugins.markdown()}
+            content={markdown()}
+            streaming={streaming()}
+            tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
+            conceal={rendered()}
             fg={theme.markdown.text}
             bg={theme.background.base}
           />
@@ -2960,6 +3182,7 @@ function RevertMessage(props: {
         paddingTop={1}
         paddingBottom={1}
         paddingLeft={2}
+        paddingRight={2}
         backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
       >
         <text fg={theme.text.muted}>
@@ -2987,7 +3210,7 @@ function RevertMessage(props: {
                     maxWidth={Math.max(
                       2,
                       ctx.width -
-                        5 -
+                        7 -
                         (file.additions > 0 ? stringWidth(`+${file.additions}`) + 1 : 0) -
                         (file.deletions > 0 ? stringWidth(`-${file.deletions}`) + 1 : 0),
                     )}
@@ -3077,8 +3300,10 @@ function UserMessage(props: { message: SessionMessageUser }) {
           onMouseOut={() => {
             setHover(false)
           }}
-          onMouseUp={() => {
+          onMouseUp={(event) => {
             if (renderer.getSelection()?.getSelectedText()) return
+            // The app opens the clicked link.
+            if (clickedLink(renderer, event)) return
             if (delivery() === "steer") {
               dialog.replace(() => (
                 <DialogSelect
@@ -3102,10 +3327,14 @@ function UserMessage(props: { message: SessionMessageUser }) {
           paddingTop={1}
           paddingBottom={1}
           paddingLeft={2}
+          paddingRight={2}
           backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
           flexShrink={0}
         >
-          <text fg={theme.text.base}>{props.message.text}</text>
+          <FindText
+            part={{ messageID: props.message.id, partID: "message", text: props.message.text }}
+            fg={theme.text.base}
+          />
           <Show when={skills().length}>
             <box flexDirection="row" paddingTop={1} gap={1} flexWrap="wrap">
               <For each={skills()}>
@@ -3188,7 +3417,7 @@ function QueuedPromptDock(props: { prompts: { id: string; text: string }[]; onOp
         paddingTop={1}
         paddingBottom={1}
         paddingLeft={2}
-        paddingRight={1}
+        paddingRight={2}
         backgroundColor={hover() ? theme.decrease(theme.background.raised.base) : theme.background.raised.base}
         flexDirection="row"
       >
@@ -3415,7 +3644,8 @@ function inlineToolImages(part: SessionMessageAssistantTool) {
   return toolDisplayContent(part.state).flatMap((content) =>
     content.type === "file" &&
     content.mime.startsWith("image/") &&
-    (content.uri.startsWith("data:image/") || mediaHashFromUri(content.uri))
+    // An emptied `data:` URI is a payload the store dropped while previews were off.
+    ((content.uri.startsWith("data:image/") && !content.uri.endsWith(",")) || mediaHashFromUri(content.uri))
       ? [{ uri: content.uri }]
       : [],
   )
@@ -3707,6 +3937,7 @@ function BlockTool(props: BlockToolProps) {
       paddingTop={1}
       paddingBottom={1}
       paddingLeft={2}
+      paddingRight={2}
       gap={1}
       backgroundColor={hover() ? theme.decrease(background()) : background()}
       customBorderChars={SplitBorder.customBorderChars}
@@ -3758,7 +3989,7 @@ function BlockTool(props: BlockToolProps) {
             </Show>
             <FilePath
               value={path().value}
-              maxWidth={Math.max(2, ctx.width - 4 - stringWidth(path().label) - (props.spinner ? 2 : 0))}
+              maxWidth={Math.max(2, ctx.width - 6 - stringWidth(path().label) - (props.spinner ? 2 : 0))}
               fg={permission() ? theme.text.feedback.warning.base : (props.headerColor ?? theme.text.muted)}
             />
           </box>
@@ -3775,6 +4006,7 @@ function BlockTool(props: BlockToolProps) {
 const SHELL_DISPLAY_LIMIT = 1024 * 1024
 
 function Shell(props: ToolProps) {
+  const stopped = createMemo(() => stoppedShell(props.part, props.metadata))
   return (
     <ShellDisplay
       part={props.part}
@@ -3783,9 +4015,20 @@ function Shell(props: ToolProps) {
       workdir={stringValue(props.input.workdir)}
       status={props.part.state.status}
       background={props.part.state.status === "completed" && props.metadata.status === "running"}
-      output={stringValue(props.metadata.shellID) ? undefined : props.output}
+      output={stopped()?.output ?? (stringValue(props.metadata.shellID) ? undefined : props.output)}
+      error={stopped()?.notice}
     />
   )
+}
+
+// A call the user stopped fails with its output followed by a notice, which its metadata names. Its output shows like
+// a finished call's and only the notice as the error. A plugin that rewrote the error gets it shown as is.
+function stoppedShell(part: SessionMessageAssistantTool, metadata: Record<string, unknown>) {
+  if (part.state.status !== "error" || metadata.interrupted !== true) return
+  const notice = stringValue(metadata.notice)
+  const message = part.state.error.message
+  if (!notice || !message.endsWith(notice)) return
+  return { output: message.slice(0, -notice.length).replace(/\n+$/, ""), notice }
 }
 
 function ShellDisplay(props: {
@@ -3844,7 +4087,7 @@ function ShellDisplay(props: {
           const next = stripAnsi(output + response.data.output)
           if (next.length <= SHELL_DISPLAY_LIMIT) return next
           setOutputTruncated(true)
-          return next.slice(-SHELL_DISPLAY_LIMIT)
+          return TextBoundary.tail(next, SHELL_DISPLAY_LIMIT)
         })
       if (response.data.cursor <= cursor) break
       cursor = response.data.cursor
@@ -3885,7 +4128,7 @@ function ShellDisplay(props: {
     return stripAnsi(props.output?.trim() ?? "")
   })
   const maxLines = 10
-  const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 6 - (isRunning() ? 2 : 0)))
+  const maxChars = createMemo(() => maxLines * Math.max(20, ctx.width - 8 - (isRunning() ? 2 : 0)))
   const prefix = createMemo(() => (workdir() && workdir() !== "." ? `cd ${workdir()} && ` : ""))
   const input = createMemo(() => (props.command ? `${isRunning() ? "" : "$ "}${prefix()}${props.command}` : ""))
   const collapsed = createMemo(() => collapseShellOutput(input(), output(), maxLines, maxChars()))
@@ -4023,7 +4266,7 @@ function Read(props: ToolProps) {
       <For each={loaded()}>
         {(filepath) => (
           <box paddingLeft={3}>
-            <text paddingLeft={3} fg={theme.text.muted}>
+            <text fg={theme.text.muted}>
               ↳ Loaded {pathFormatter.format(filepath)}
             </text>
           </box>
@@ -4387,6 +4630,8 @@ function Execute(props: ToolProps) {
   const dialog = useDialog()
   const isLoading = createMemo(() => props.part.state.status === "streaming" || props.part.state.status === "running")
   const calls = createMemo(() => executeCalls(props.metadata.toolCalls))
+  // One block per change a script made, in order; a change past the size cap or to a binary file has no patch.
+  const files = createMemo(() => parseScriptChanges(props.metadata.files))
   const output = createMemo(() => stripAnsi(props.output?.trim() ?? ""))
   const hasRuntimeError = createMemo(() => props.metadata.error === true || props.part.state.status === "error")
   const outputPreview = createMemo(() => collapseToolOutput(output(), 4, 4 * Math.max(20, ctx.width - 6)).output)
@@ -4416,12 +4661,17 @@ function Execute(props: ToolProps) {
         <box paddingLeft={3}>
           <For each={outputPreview().split("\n")}>
             {(line, index) => (
-              <text paddingLeft={3} fg={theme.text.feedback.error.base}>
+              <text fg={theme.text.feedback.error.base}>
                 {index() === 0 ? "↳ " : "  "}
                 {line}
               </text>
             )}
           </For>
+        </box>
+      </Show>
+      <Show when={files().length > 0}>
+        <box marginTop={1}>
+          <PatchedFiles files={files()} />
         </box>
       </Show>
     </>
@@ -4450,7 +4700,7 @@ function Edit(props: ToolProps) {
       <Match when={file()}>
         {(item) => (
           <BlockTool path={{ label: "← Edit", value: pathFormatter.format(path()) }} part={props.part}>
-            <box paddingLeft={1} paddingRight={3}>
+            <box paddingLeft={1} paddingRight={1}>
               <PatchDiff
                 diff={item().patch}
                 hunkFg={theme.diff.text.hunkHeader}
@@ -4495,7 +4745,6 @@ function Edit(props: ToolProps) {
 function ApplyPatch(props: ToolProps) {
   const ctx = use()
   const theme = useTheme()
-  const { currentSyntax: syntax } = useThemes()
   const pathFormatter = usePathFormatter()
   const files = createMemo(() => parseApplyPatchFiles(props.metadata.files))
   const targets = createMemo(() => {
@@ -4513,60 +4762,10 @@ function ApplyPatch(props: ToolProps) {
       return type && resource ? [{ type, resource }] : []
     })
   })
-  const view = createMemo(() => {
-    if (ctx.config.diffs?.view === "unified") return "unified"
-    if (ctx.config.diffs?.view === "split") return "split"
-    return ctx.width > 120 ? "split" : "unified"
-  })
-
   return (
     <Switch>
       <Match when={files().length > 0}>
-        <box flexDirection="column" gap={1}>
-          <For each={files()}>
-            {(file) => (
-              <BlockTool
-                path={{
-                  label: file.type === "add" ? "# Created" : file.type === "delete" ? "# Deleted" : "← Patched",
-                  value: pathFormatter.format(file.relativePath),
-                }}
-                part={props.part}
-              >
-                <Show
-                  when={file.type !== "delete"}
-                  fallback={
-                    <text fg={theme.diff.text.removed}>
-                      -{file.deletions} line{file.deletions !== 1 ? "s" : ""}
-                    </text>
-                  }
-                >
-                  <box paddingLeft={1} paddingRight={3}>
-                    <PatchDiff
-                      diff={file.patch}
-                      hunkFg={theme.diff.text.hunkHeader}
-                      view={view()}
-                      filetype={filetype(file.relativePath)}
-                      syntaxStyle={syntax()}
-                      showLineNumbers={true}
-                      width="100%"
-                      wrapMode={ctx.diffWrapMode()}
-                      fg={theme.text.base}
-                      addedBg={theme.diff.background.added}
-                      removedBg={theme.diff.background.removed}
-                      contextBg={theme.diff.background.context}
-                      addedSignColor={theme.diff.highlight.added}
-                      removedSignColor={theme.diff.highlight.removed}
-                      lineNumberFg={theme.diff.lineNumber.text}
-                      lineNumberBg={theme.diff.background.context}
-                      addedLineNumberBg={theme.diff.lineNumber.background.added}
-                      removedLineNumberBg={theme.diff.lineNumber.background.removed}
-                    />
-                  </box>
-                </Show>
-              </BlockTool>
-            )}
-          </For>
-        </box>
+        <PatchedFiles files={files()} part={props.part} />
       </Match>
       <Match when={applied().length > 0}>
         <box flexDirection="column" gap={1}>
@@ -4581,7 +4780,7 @@ function ApplyPatch(props: ToolProps) {
               >
                 <FilePath
                   value={file.resource}
-                  maxWidth={Math.max(2, ctx.width - 3)}
+                  maxWidth={Math.max(2, ctx.width - 5)}
                   fg={file.type === "delete" ? theme.diff.text.removed : theme.text.muted}
                 />
               </BlockTool>
@@ -4751,6 +4950,121 @@ export function formatSessionTranscript(
     return [`## Assistant${at(message.time.completed)}\n\n${content.join("\n\n")}`]
   })
   return `# ${withTimestampedFallback(session)}\n\n**Session ID:** ${session.id}\n**Created:** ${new Date(session.time.created).toLocaleString(undefined, Locale.clockOptions())}\n**Updated:** ${new Date(session.time.updated).toLocaleString(undefined, Locale.clockOptions())}\n\n---\n\n${body.join("\n\n---\n\n")}\n`
+}
+
+// Files a patch, or a Code Mode script, changed: one block per change with its diff, or its counts when the diff is
+// missing (a deleted file, or a script's change past the size cap). A change without counts shows only its path.
+// Blocks are kept by position, so a running script's stay put as its changes arrive.
+// A script's error and permission request stay on its own row, so its changes take no part.
+function PatchedFiles(props: { files: ReturnType<typeof parseScriptChanges>; part?: ToolProps["part"] }) {
+  const ctx = use()
+  const theme = useTheme()
+  const { currentSyntax: syntax } = useThemes()
+  const pathFormatter = usePathFormatter()
+  const view = createMemo(() => {
+    if (ctx.config.diffs?.view === "unified") return "unified"
+    if (ctx.config.diffs?.view === "split") return "split"
+    return ctx.width > 120 ? "split" : "unified"
+  })
+
+  return (
+    <box flexDirection="column" gap={1}>
+      <Index each={props.files}>
+        {(file) => (
+          <BlockTool
+            path={{
+              label: file().type === "add" ? "# Created" : file().type === "delete" ? "# Deleted" : "← Patched",
+              value: pathFormatter.format(file().relativePath),
+            }}
+            part={props.part}
+          >
+            <Show
+              when={file().type !== "delete" && file().patch.includes("@@")}
+              fallback={
+                <Show when={changeCounts(file())}>
+                  {(counts) => (
+                    <text>
+                      <Show when={counts().additions}>
+                        {(text) => <span style={{ fg: theme.diff.text.added }}>{text()}</span>}
+                      </Show>
+                      <Show when={counts().additions && counts().deletions}> </Show>
+                      <Show when={counts().deletions}>
+                        {(text) => <span style={{ fg: theme.diff.text.removed }}>{text()}</span>}
+                      </Show>
+                      {counts().unit}
+                    </text>
+                  )}
+                </Show>
+              }
+            >
+              <box paddingLeft={1} paddingRight={1}>
+                <PatchDiff
+                  diff={file().patch}
+                  hunkFg={theme.diff.text.hunkHeader}
+                  view={view()}
+                  filetype={filetype(file().relativePath)}
+                  syntaxStyle={syntax()}
+                  showLineNumbers={true}
+                  width="100%"
+                  wrapMode={ctx.diffWrapMode()}
+                  fg={theme.text.base}
+                  addedBg={theme.diff.background.added}
+                  removedBg={theme.diff.background.removed}
+                  contextBg={theme.diff.background.context}
+                  addedSignColor={theme.diff.highlight.added}
+                  removedSignColor={theme.diff.highlight.removed}
+                  lineNumberFg={theme.diff.lineNumber.text}
+                  lineNumberBg={theme.diff.background.context}
+                  addedLineNumberBg={theme.diff.lineNumber.background.added}
+                  removedLineNumberBg={theme.diff.lineNumber.background.removed}
+                />
+              </box>
+            </Show>
+          </BlockTool>
+        )}
+      </Index>
+    </box>
+  )
+}
+
+/**
+ * The line counts a change shows without its diff: "+2 lines", "-40 lines", "+5 -1 lines". Nothing where they are
+ * unknown or zero, so a change without counts shows only its path.
+ */
+export function changeCounts(file: { additions?: number; deletions?: number }) {
+  const additions = file.additions ?? 0
+  const deletions = file.deletions ?? 0
+  if (additions === 0 && deletions === 0) return undefined
+  return {
+    additions: additions > 0 ? `+${additions}` : "",
+    deletions: deletions > 0 ? `-${deletions}` : "",
+    unit: additions + deletions === 1 ? " line" : " lines",
+  }
+}
+
+// A script's changes, like a patch's files, but a change may have no patch and, where nothing could be derived
+// without reading the file, no counts.
+export function parseScriptChanges(value: unknown) {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item) => {
+    const file = recordValue(item)
+    const status = stringValue(file?.status)
+    const type =
+      status === "added" ? "add" : status === "deleted" ? "delete" : status === "modified" ? "update" : undefined
+    const relativePath = stringValue(file?.file)
+    if (!file || !type || !relativePath) return []
+    return [
+      {
+        type,
+        relativePath,
+        filePath: relativePath,
+        patch: stringValue(file.patch) ?? "",
+        additions: finiteNumber(file.additions),
+        deletions: finiteNumber(file.deletions),
+        movePath: undefined as string | undefined,
+      },
+    ]
+  })
 }
 
 export function parseApplyPatchFiles(value: unknown) {

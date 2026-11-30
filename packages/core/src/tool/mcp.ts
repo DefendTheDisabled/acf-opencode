@@ -13,22 +13,25 @@ import { Permission } from "../permission.js"
 import { Tool } from "../tool.js"
 import { ToolOutput } from "../tool-output.js"
 import { ReadToolFileSystem } from "./read-filesystem.js"
+import { effectiveName, normalizedName } from "./runtime.js"
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 
 /**
  * Registry namespace and permission action names for MCP tools.
  */
-export const namespace = (server: string) => server.replace(/[^a-zA-Z0-9_-]/g, "_")
-export const name = (server: string, tool: string) => `${namespace(server)}_${tool.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+export const namespace = (server: string) => normalizedName({ name: server })
+export const name = (server: string, tool: string) =>
+  effectiveName({ name: tool, options: { namespace: namespace(server) } })
 
 export interface Interface {
   /**
    * Wait for the initial MCP tool registration, give servers still connecting a bounded chance to
    * finish, then bring the registry up to date without waiting for the debounced reload.
-   * ACF: Only eligible model requests pass `extendBootWait`; other callers keep the normal grace.
    */
-  readonly flush: (extendBootWait?: boolean) => Effect.Effect<void>
+  readonly flush: Effect.Effect<void>
+  /** ACF: Only eligible model requests use the longer window, and only for initial server attempts. */
+  readonly flushWithBootGrace: Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpTool") {}
@@ -55,7 +58,7 @@ export const layer = Layer.effect(
                 name: tool.name,
                 options: { namespace: namespace(tool.server), codemode: tool.codemode !== false },
                 description: tool.description ?? "",
-                input: (tool.inputSchema ?? { type: "object", properties: {} }) as JsonSchema.JsonSchema,
+                input: tool.inputSchema as JsonSchema.JsonSchema,
                 output: (tool.outputSchema ?? {}) as JsonSchema.JsonSchema,
                 execute: (input, context) =>
                   Effect.gen(function* () {
@@ -64,13 +67,7 @@ export const layer = Layer.effect(
                       resources: ["*"],
                       save: ["*"],
                       metadata: { input: input ?? {} },
-                      sessionID: context.sessionID,
-                      agent: context.agent,
-                      source: {
-                        type: "tool",
-                        messageID: context.messageID,
-                        id: context.id,
-                      },
+                      ...Permission.invocation(context),
                     })
                     const result = yield* mcp
                       .callTool({
@@ -144,16 +141,15 @@ export const layer = Layer.effect(
       Stream.runForEach(() => reconcile),
       Effect.forkScoped({ startImmediately: true }),
     )
-    return Service.of({
-      flush: Effect.fnUntraced(function* (extendBootWait = false) {
-        yield* Fiber.await(initial)
-        yield* mcp.awaitStartup(extendBootWait)
-        // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
-        const current = yield* mcp.tools()
-        if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))
-          yield* reconcile
-      }),
+    const flush = Effect.fnUntraced(function* (extendBootWait: boolean) {
+      yield* Fiber.await(initial)
+      yield* mcp.awaitStartup(extendBootWait)
+      // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
+      const current = yield* mcp.tools()
+      if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))
+        yield* reconcile
     })
+    return Service.of({ flush: flush(false), flushWithBootGrace: flush(true) })
   }),
 )
 

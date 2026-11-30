@@ -2,8 +2,11 @@
 // goes on only when the failure left that transaction intact; anything that may have rolled it back is raised, so a
 // native event is never written in part.
 import { beforeEach, describe, expect, test } from "bun:test"
+import { Database as NativeDatabase, SQLiteError } from "bun:sqlite"
 import { sql } from "drizzle-orm"
+import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import { Cause, Effect, Exit } from "effect"
+import { SqlError, classifySqliteError } from "effect/sql/SqlError"
 import { InterlinkProjectors } from "@opencode/core/acf/interlink/projectors"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -29,6 +32,82 @@ describe("which failures are isolated", () => {
     // A trigger's RAISE(ROLLBACK) reports a constraint code, and rolls the whole transaction back.
     expect(InterlinkProjectors.intact(Cause.die(code("SQLITE_CONSTRAINT_TRIGGER")))).toBe(false)
     expect(InterlinkProjectors.intact(Cause.die(code(undefined)))).toBe(false)
+  })
+})
+
+describe("which driver causes leave the transaction intact", () => {
+  // Use the native error and Effect's SQLite classifier, then build the same wrappers as the driver and Drizzle.
+  const native = (statement: string, setup: readonly string[]) => {
+    using db = new NativeDatabase(":memory:")
+    for (const sql of setup) db.run(sql)
+    try {
+      db.run(statement)
+    } catch (error) {
+      if (error instanceof SQLiteError) return error
+      throw error
+    }
+    throw new Error("expected the native statement to fail")
+  }
+  const table = "CREATE TABLE t (id TEXT)"
+  const missing = native("UPDATE t SET read_seq = 1", [table])
+  const other = native("UPDATE t SET time_read = 1", [table])
+  const trigger = (action: "ABORT" | "ROLLBACK") =>
+    native("INSERT INTO t VALUES ('x')", [
+      table,
+      `CREATE TRIGGER g BEFORE INSERT ON t BEGIN SELECT RAISE(${action}, 'forced'); END`,
+    ])
+  const driver = (error: SQLiteError) => new SqlError({ reason: classifySqliteError(error, { operation: "execute" }) })
+  const query = (cause: Cause.Cause<unknown>) => new EffectDrizzleQueryError({ query: "fixture", params: [], cause })
+  const intact = InterlinkProjectors.intact
+
+  for (const kind of ["fail", "die"] as const) {
+    test(`isolates a single SQLITE_ERROR as ${kind}, with or without Drizzle`, () => {
+      expect([missing.code, missing.errno]).toEqual(["SQLITE_ERROR", 1])
+      const cause = kind === "fail" ? Cause.fail : Cause.die
+      const error = driver(missing)
+      expect(intact(cause(missing))).toBe(true)
+      expect(intact(cause(error))).toBe(true)
+      expect(intact(cause(query(Cause.fail(error))))).toBe(true)
+      expect(intact(cause(query(Cause.die(error))))).toBe(true)
+    })
+  }
+
+  for (const action of ["ABORT", "ROLLBACK"] as const) {
+    test(`propagates a native trigger's ${action}`, () => {
+      const error = trigger(action)
+      expect([error.code, error.errno & 0xff]).toEqual(["SQLITE_CONSTRAINT_TRIGGER", 19])
+      expect(intact(Cause.die(query(Cause.fail(driver(error)))))).toBe(false)
+    })
+  }
+
+  for (const order of ["first", "last"] as const) {
+    const combine = <E>(cause: Cause.Cause<E>) =>
+      order === "first" ? Cause.combine(Cause.interrupt(1), cause) : Cause.combine(cause, Cause.interrupt(1))
+    test(`propagates an outer cause with an interrupt ${order}`, () => {
+      const error = Cause.die(query(Cause.fail(driver(missing))))
+      expect(intact(combine(error))).toBe(false)
+    })
+    test(`propagates a nested cause with an interrupt ${order}`, () => {
+      expect(intact(Cause.die(query(combine(Cause.fail(driver(missing))))))).toBe(false)
+    })
+  }
+
+  test("propagates two distinct outer or nested failures, even when both codes are SQLITE_ERROR", () => {
+    const first = Cause.fail(driver(missing))
+    const second = Cause.fail(driver(other))
+    const outer = Cause.combine(Cause.die(query(first)), Cause.die(query(second)))
+    const inner = Cause.combine(first, second)
+    // Effect deduplicates equal reasons; make sure these witnesses really contain two.
+    expect(outer.reasons).toHaveLength(2)
+    expect(inner.reasons).toHaveLength(2)
+    expect(intact(outer)).toBe(false)
+    expect(intact(Cause.die(query(inner)))).toBe(false)
+  })
+
+  test("propagates an interrupt-only cause, bare or wrapped by Drizzle", () => {
+    const cause = Cause.interrupt(1)
+    expect(intact(cause)).toBe(false)
+    expect(intact(Cause.die(query(cause)))).toBe(false)
   })
 })
 

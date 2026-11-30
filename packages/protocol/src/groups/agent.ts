@@ -10,6 +10,7 @@ export const AgentGroup = HttpApiGroup.make("server.agent")
     HttpApiEndpoint.get("agent.list", "/api/agent", {
       query: LocationQuery,
       success: Location.response(Schema.Array(Agent.Info)),
+      // ACF: agent.list waits for plugin activation and answers 503 when it times out (e2 keeps server-side waits).
       error: ServiceUnavailableError,
     })
       .annotateMerge(locationQueryOpenApi)

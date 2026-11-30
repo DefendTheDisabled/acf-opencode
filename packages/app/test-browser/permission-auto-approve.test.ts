@@ -4,6 +4,7 @@
 import { expect, mock, test } from "bun:test"
 import { createRoot, createSignal } from "solid-js"
 import type { PermissionRequest } from "@opencode/client/promise"
+import { INITIAL_AUTO_APPROVE_STATE, type AutoApproveState } from "@/session/requests/auto-approve-machine"
 
 mock.module("@/settings/model", () => ({
   projectSettingsKey: (scope: string, projectID?: string) => `${scope}:${projectID ?? ""}`,
@@ -18,7 +19,8 @@ const request = (id: string, action: string, sessionID = "ses_a"): PermissionReq
 
 function fixture(input: { pending: PermissionRequest[]; stored: PermissionRequest[] }) {
   const replies: string[] = []
-  const handlers: ((event: { data: PermissionRequest }) => void)[] = []
+  const handlers = new Map<string, (event: { data: PermissionRequest }) => void>()
+  const waiters = new Map<string, () => void>()
   const [status, setStatus] = createSignal("disconnected")
   const session = { id: "ses_a", projectID: "prj", location: { directory: "/project" } }
 
@@ -26,20 +28,17 @@ function fixture(input: { pending: PermissionRequest[]; stored: PermissionReques
     scope: "local",
     connection: { status },
     event: {
-      on: (_name: string, handler: (event: { data: PermissionRequest }) => void) => {
-        handlers.push(handler)
+      on: (name: string, handler: (event: { data: PermissionRequest }) => void) => {
+        handlers.set(name, handler)
 
-        return () => undefined
+        return () => {
+          handlers.delete(name)
+        }
       },
     },
     api: {
       session: { active: async () => ({ ses_a: {} }), get: async () => session },
-      permission: {
-        request: { list: async () => ({ data: input.pending }) },
-        reply: async (value: { requestID: string }) => {
-          replies.push(value.requestID)
-        },
-      },
+      permission: { request: { list: async () => ({ data: input.pending }) } },
     },
   }
 
@@ -49,7 +48,13 @@ function fixture(input: { pending: PermissionRequest[]; stored: PermissionReques
       get: () => session,
       invalidate: () => undefined,
       sync: async () => undefined,
-      permission: { list: () => input.stored },
+      permission: {
+        list: () => input.stored,
+        reply: async (value: { requestID: string }) => {
+          replies.push(value.requestID)
+          waiters.get(value.requestID)?.()
+        },
+      },
     },
   }
 
@@ -64,12 +69,18 @@ function fixture(input: { pending: PermissionRequest[]; stored: PermissionReques
   return {
     replies,
     connect: () => setStatus("connected"),
-    emit: (value: PermissionRequest) => handlers.forEach((handler) => handler({ data: value })),
+    emit: (value: PermissionRequest) => handlers.get("permission.asked")?.({ data: value }),
+    replied: (id: string) => {
+      if (replies.includes(id)) return Promise.resolve()
+
+      const waiter = Promise.withResolvers<void>()
+      waiters.set(id, waiter.resolve)
+
+      return waiter.promise.finally(() => waiters.delete(id))
+    },
     dispose,
   }
 }
-
-const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
 
 test("each path answers ordinary requests and leaves the exchange-limit question pending", async () => {
   const setup = fixture({
@@ -78,17 +89,17 @@ test("each path answers ordinary requests and leaves the exchange-limit question
   })
 
   try {
-    await settle()
+    await setup.replied("per_store")
     // Store sweep (at creation).
     expect(setup.replies).toEqual(["per_store"])
     // Connect sweep.
     setup.connect()
-    await settle()
+    await setup.replied("per_sweep")
     expect(setup.replies).toContain("per_sweep")
     // Event.
     setup.emit(request("per_event", "interlink"))
     setup.emit(request("per_event_reset", "interlink_reset"))
-    await settle()
+    await setup.replied("per_event")
     expect(setup.replies).toContain("per_event")
     expect(setup.replies.filter((id) => id.endsWith("_reset"))).toEqual([])
   } finally {
@@ -108,20 +119,26 @@ test("auto-approve hides the requests it answers from the attention state, not t
   const { sessionRequests } = await import("@/shell/layout/project-avatar-state")
   const session = { id: "ses_a", projectID: "prj", location: { directory: "/project" } }
 
-  // SAFETY: a fake of only the session reads sessionRequests makes: get, family, list and the permission and form lists.
-  const data = (pending: PermissionRequest[]) =>
+  // SAFETY: the request selection only reads the session catalogue, its forms/permissions, and auto-approval state.
+  const ctx = (pending: PermissionRequest, state: AutoApproveState = INITIAL_AUTO_APPROVE_STATE) =>
     ({
-      session: {
-        get: () => session,
-        family: () => [],
-        list: () => [session],
-        permission: { list: () => pending },
-        form: { list: () => [] },
+      data: {
+        session: {
+          get: () => session,
+          family: () => [],
+          list: () => [session],
+          permission: { list: () => [pending] },
+          form: { list: () => [] },
+        },
       },
+      autoApprove: { state: () => state },
     }) as never
 
-  expect(sessionRequests(data([request("per_1", "shell")]), "ses_a", true, false).permission).toBe(true)
-  expect(sessionRequests(data([request("per_1", "shell")]), "ses_a", true, true).permission).toBe(false)
-  expect(sessionRequests(data([request("per_1", "interlink_reset")]), "ses_a", true, true).permission).toBe(true)
-  expect(sessionRequests(data([request("per_1", "interlink_reset")]), "ses_a", false, true).permission).toBe(true)
+  const shell = request("per_1", "shell")
+  const limit = request("per_2", "interlink_reset")
+  expect(sessionRequests(ctx(shell), "ses_a", true, false).permission).toBe(shell)
+  expect(sessionRequests(ctx(shell), "ses_a", true, true).permission).toBeUndefined()
+  expect(sessionRequests(ctx(shell, { status: "gave-up", projectID: "prj" }), "ses_a", true, true).permission).toBe(shell)
+  expect(sessionRequests(ctx(limit), "ses_a", true, true).permission).toBe(limit)
+  expect(sessionRequests(ctx(limit), "ses_a", false, true).permission).toBe(limit)
 })

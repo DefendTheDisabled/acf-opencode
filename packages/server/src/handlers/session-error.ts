@@ -1,8 +1,11 @@
 import { Session } from "@opencode/core/session"
 import type { Snapshot } from "@opencode/core/snapshot"
+import { Skill } from "@opencode/core/skill"
 import {
   MessageNotFoundError,
   SessionNotFoundError,
+  SkillLoadError,
+  // ACF: V2-5 (CP-ocp-056). A refused undo or redo reaches the client as a 409 with its reason (failedRestore below).
   SnapshotRefusalError,
   UnknownError,
 } from "@opencode/protocol/errors"
@@ -14,6 +17,10 @@ export function missingSession(error: Session.NotFoundError) {
     sessionID: error.sessionID,
     message: `Session not found: ${error.sessionID}`,
   })
+}
+
+export function skillLoadFailed(error: Skill.LoadError) {
+  return new SkillLoadError({ skill: Skill.ID.make(error.skill), message: error.message })
 }
 
 export function missingMessage(error: Session.MessageNotFoundError) {

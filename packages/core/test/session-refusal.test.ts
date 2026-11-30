@@ -473,7 +473,8 @@ describe("SessionRefusal declaration barrier", () => {
         expect(f.reports).toEqual([])
         expect(
           f.event.messages
-            .flatMap((message) => message.content)
+            // Upstream v2.4 splits `Message` by role, so `content` is a union of arrays; spread it for one element type.
+            .flatMap((message) => [...message.content])
             .filter((part) => part.type === "text" && part.text === "equal skill/typed text"),
         ).toHaveLength(2)
         expect(f.event.messages.map(text)).toContain("answer [tag 2]")

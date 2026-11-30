@@ -17,6 +17,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
+import { noToolCalls } from "../../lib/tool"
 import {
   allow,
   call,
@@ -97,6 +98,7 @@ const owingReadCancel = (a: Party, b: Party) =>
         agent: Agent.ID.make("principal"),
         id: Tool.CallID.make("fault"),
         progress: () => Effect.void,
+        tool: noToolCalls,
       }),
     }
     const base = Clock.Clock.defaultValue()

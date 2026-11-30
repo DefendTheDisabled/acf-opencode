@@ -2,14 +2,15 @@ import { describe, expect, test } from "bun:test"
 import path from "path"
 import { sql } from "drizzle-orm"
 import { Cause, Clock, Deferred, Duration, Effect, Exit, Fiber, Logger, Option, Scheduler } from "effect"
+import { BeginTransaction } from "effect/sql/SqlClient"
 import { SqlError, UniqueViolation, LockTimeoutError } from "effect/sql/SqlError"
 import { Database } from "@opencode/core/database/database"
 import { EffectDrizzleSqlite } from "@opencode/core/database/drizzle"
+import { Database as BunDatabase } from "bun:sqlite"
 import { LockWait } from "@opencode/core/database/lock-wait"
-import { Sqlite } from "@opencode/core/database/sqlite"
 import { sqliteLayer } from "@opencode/core/database/sqlite.bun"
 import { Global } from "@opencode/util/global"
-import { connect, type Native } from "./fixture/lock-connection"
+import { connect } from "./fixture/lock-connection"
 import { tmpdir } from "./fixture/tmpdir"
 
 // These tests hold Core's database lock from a real second connection: a lock is a property of the
@@ -107,19 +108,27 @@ async function core<A, E>(
   return { exit, waits: logs.waits() }
 }
 
-// The same session and driver as Core's, built here so a test can reach its native connection.
+// Whether Core's one connection has a transaction open, read synchronously at any moment.
+interface Connection {
+  readonly inTransaction: () => boolean
+}
+
+// The same session and driver as Core's, built here so a test can reach its connection.
+// ACF: the official driver keeps its native database to itself. Its client shares one connection, which reports
+// whether a transaction is open (`isTransaction`, the driver's own check before a rollback).
 async function driver<A, E>(
   file: string,
-  program: (db: Db, native: Native) => Effect.Effect<A, E>,
+  program: (db: Db, connection: Connection) => Effect.Effect<A, E>,
   options: { readonly scheduler?: Scheduler.Scheduler } = {},
 ) {
   const logs = collector()
   const run = Effect.gen(function* () {
     const db = yield* EffectDrizzleSqlite.makeWithDefaults()
-    const native = (yield* Sqlite.Native) as Native
+    const shared = (yield* Effect.scoped(db.$client.reserve)) as unknown as { readonly isTransaction: () => boolean }
+    if (typeof shared.isTransaction !== "function") throw new Error("the connection no longer reports its transaction")
     yield* db.run(`PRAGMA busy_timeout = ${LockWait.ATTEMPT_MS}`)
     LockWait.enable(db.$client)
-    return yield* program(db, native)
+    return yield* program(db, { inTransaction: () => shared.isTransaction() })
   }).pipe(Effect.provide(sqliteLayer({ filename: file })), Effect.provide(logs.layer))
   const exit = await Effect.runPromiseExit(
     options.scheduler === undefined ? run : run.pipe(Effect.provideService(Scheduler.Scheduler, options.scheduler)),
@@ -222,7 +231,7 @@ describe("database lock waits", () => {
     expect(result.waits).toHaveLength(1)
     expect(result.waits[0]).toMatchObject([
       "sqlite lock wait",
-      { database: "opencode.db", outcome: "acquired", sql: "begin immediate" },
+      { database: "opencode.db", outcome: "acquired", sql: "BEGIN IMMEDIATE" },
     ])
     const fields = (result.waits[0] as [string, { waitedMs: number; attempts: number }])[1]
     expect(fields.waitedMs).toBeGreaterThanOrEqual(5000)
@@ -284,7 +293,7 @@ describe("database lock waits", () => {
     expect(lockError(outcome.first)?.reason).toBeInstanceOf(LockTimeoutError)
     expect(outcome.rows).toBe(1)
     expect(result.waits).toHaveLength(1)
-    expect(result.waits[0]).toMatchObject(["sqlite lock wait", { outcome: "gave up", sql: "begin immediate" }])
+    expect(result.waits[0]).toMatchObject(["sqlite lock wait", { outcome: "gave up", sql: "BEGIN IMMEDIATE" }])
   })
 
   test("with nothing holding the lock a write takes one attempt and logs no wait", async () => {
@@ -307,10 +316,27 @@ describe("database lock waits", () => {
     {
       name: "a write outside a transaction",
       write: (db: Db) => insert(db, "core"),
+      sql: "insert into",
     },
     {
       name: "the first write of a deferred transaction",
+      write: (db: Db) => db.transaction(() => insert(db, "core"), { behavior: "deferred" }),
+      sql: "insert into",
+    },
+    // ACF: upstream's transaction without a behavior is the client's BEGIN IMMEDIATE (#66473), so it meets the
+    // lock at BEGIN, not at its first write. The warning names the control statement the client actually ran.
+    {
+      name: "a transaction without a behavior",
       write: (db: Db) => db.transaction(() => insert(db, "core")),
+      sql: "BEGIN IMMEDIATE",
+      exact: true,
+    },
+    {
+      name: "a transaction under a caller's BeginTransaction",
+      write: (db: Db) =>
+        db.transaction(() => insert(db, "core")).pipe(Effect.provideService(BeginTransaction, "BEGIN EXCLUSIVE")),
+      sql: "BEGIN EXCLUSIVE",
+      exact: true,
     },
   ])("$name waits out the lock", async (scenario) => {
     await using tmp = await tmpdir()
@@ -335,7 +361,38 @@ describe("database lock waits", () => {
     expect(result.exit.value.ticks).toBeGreaterThan(40)
     expect(result.waits).toHaveLength(1)
     expect(result.waits[0]).toMatchObject(["sqlite lock wait", { outcome: "acquired" }])
-    expect((result.waits[0] as [string, { sql: string }])[1].sql).toStartWith("insert into")
+    const reported = (result.waits[0] as [string, { sql: string }])[1].sql
+    if ("exact" in scenario) expect(reported).toBe(scenario.sql)
+    else expect(reported).toStartWith(scenario.sql)
+  })
+
+  // ACF: CP-ocp-120 on upstream's default. A transaction without a behavior begins immediate and so needs the write
+  // lock even to read; a pure read is tagged deferred, which reads WAL's committed snapshot as an autocommit read does.
+  test("while another connection holds the write lock, deferred and autocommit reads go on and an untagged one waits", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "opencode.db")
+    const holder = connect(file)
+    const result = await core(
+      file,
+      (db) =>
+        Effect.gen(function* () {
+          yield* setup(db)
+          yield* insert(db, "committed")
+          holder.run("begin immediate")
+          holder.run("insert into lock_probe (note) values ('uncommitted')")
+          const autocommit = yield* count(db)
+          const deferred = yield* db.transaction(() => count(db), { behavior: "deferred" })
+          const untagged = yield* Effect.exit(db.transaction(() => count(db)))
+          holder.run("commit")
+          const after = yield* db.transaction(() => count(db))
+          return { autocommit, deferred, untagged: LockWait.busy(lockError(untagged)), after }
+        }),
+      { budget: Duration.millis(300) },
+    )
+    holder.close(true)
+
+    expect(result.exit).toEqual(Exit.succeed({ autocommit: 1, deferred: 1, untagged: true, after: 2 }))
+    expect(result.waits).toMatchObject([["sqlite lock wait", { outcome: "gave up", sql: "BEGIN IMMEDIATE" }]])
   })
 
   test("a write from a stale read snapshot fails at once instead of waiting", async () => {
@@ -346,13 +403,16 @@ describe("database lock waits", () => {
       (db) =>
         Effect.gen(function* () {
           yield* setup(db)
+          // ACF: only a deferred transaction reads before it writes; upstream's default now begins immediate.
           return yield* Effect.exit(
-            db.transaction(() =>
-              Effect.gen(function* () {
-                yield* count(db)
-                yield* Effect.promise(() => commitFromAnotherProcess(file))
-                yield* insert(db, "core")
-              }),
+            db.transaction(
+              () =>
+                Effect.gen(function* () {
+                  yield* count(db)
+                  yield* Effect.promise(() => commitFromAnotherProcess(file))
+                  yield* insert(db, "core")
+                }),
+              { behavior: "deferred" },
             ),
           )
         }),
@@ -399,7 +459,7 @@ describe("database lock waits", () => {
     await using tmp = await tmpdir()
     const file = path.join(tmp.path, "opencode.db")
     const holder = connect(file)
-    const result = await driver(file, (db, native) =>
+    const result = await driver(file, (db, core) =>
       Effect.gen(function* () {
         yield* setup(db)
         holder.run("begin immediate")
@@ -413,7 +473,7 @@ describe("database lock waits", () => {
         yield* Effect.promise(() => until(() => stepped.state.pauses > 0, "the write to pause"))
         const stopped = yield* Fiber.interrupt(write).pipe(Effect.timeoutOption(Duration.seconds(1)))
         holder.run("rollback")
-        return { stopped: Option.isSome(stopped), openAfter: native.inTransaction, rows: yield* count(db) }
+        return { stopped: Option.isSome(stopped), openAfter: core.inTransaction(), rows: yield* count(db) }
       }),
     )
     holder.close(true)
@@ -431,7 +491,7 @@ describe("database lock waits", () => {
     // source that the window is gone. The sweep stops at the first stranded read; later ones are fallout.
     const pad = <A, E, R>(steps: number, effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
       steps === 0 ? effect : Effect.suspend(() => pad(steps - 1, effect))
-    const result = await driver(":memory:", (db, native) =>
+    const result = await driver(":memory:", (db, core) =>
       Effect.gen(function* () {
         const report = { stopped: 0, stranded: [] as number[] }
         for (const steps of Array.from({ length: 128 }, (_, index) => index)) {
@@ -452,7 +512,7 @@ describe("database lock waits", () => {
             break
           }
         }
-        return { ...report, open: native.inTransaction }
+        return { ...report, open: core.inTransaction() }
       }).pipe(Effect.provideService(Scheduler.MaxOpsBeforeYield, 128)),
     )
 
@@ -468,7 +528,7 @@ describe("database lock waits", () => {
     const file = path.join(tmp.path, "opencode.db")
     const holder = connect(file)
     const state = { bodyRan: false, faults: 0 }
-    const result = await driver(file, (db, native) =>
+    const result = await driver(file, (db, core) =>
       Effect.gen(function* () {
         yield* setup(db)
         holder.run("begin immediate")
@@ -479,7 +539,7 @@ describe("database lock waits", () => {
         Object.defineProperty(db.$client, "config", {
           configurable: true,
           get: () => {
-            if (!native.inTransaction) return config
+            if (!core.inTransaction()) return config
             state.faults += 1
             throw new Error("controlled report fault")
           },
@@ -493,7 +553,7 @@ describe("database lock waits", () => {
             .pipe(Effect.provideService(Clock.Clock, stepped.clock)),
         )
         Object.defineProperty(db.$client, "config", { configurable: true, value: config })
-        const openAfter = native.inTransaction
+        const openAfter = core.inTransaction()
         const next = yield* Effect.exit(db.transaction(() => insert(db, "next"), { behavior: "immediate" }))
         return { first: first._tag, openAfter, next: next._tag, pauses: stepped.state.pauses, rows: yield* count(db) }
       }),
@@ -504,6 +564,134 @@ describe("database lock waits", () => {
       Exit.succeed({ first: "Success", openAfter: false, next: "Success", pauses: 1, rows: 2 }),
     )
     expect(state).toEqual({ bodyRan: true, faults: 1 })
+  })
+
+  // ACF: CP-ocp-120. Naming the client's default BEGIN reads the client's metadata; that read is part of the
+  // diagnostic, so it happens only while a wait is reported and a fault in it cannot fail the transaction.
+  test("a client whose metadata cannot be read still runs transactions, with or without a wait", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "opencode.db")
+    const holder = connect(file)
+    const state = { reads: 0 }
+    const result = await driver(file, (db) =>
+      Effect.gen(function* () {
+        yield* setup(db)
+        const config = (db.$client as unknown as { readonly config: unknown }).config
+        Object.defineProperty(db.$client, "config", {
+          configurable: true,
+          get: () => {
+            state.reads += 1
+            throw new Error("controlled metadata fault")
+          },
+        })
+        const plain = yield* Effect.exit(db.transaction(() => insert(db, "no wait")))
+        const readsWithoutWait = state.reads
+        holder.run("begin immediate")
+        const stepped = steppedClock(yield* Clock.Clock, { extra: 1100, onPause: () => holder.run("commit") })
+        const waited = yield* Effect.exit(
+          db.transaction(() => insert(db, "after a wait")).pipe(Effect.provideService(Clock.Clock, stepped.clock)),
+        )
+        Object.defineProperty(db.$client, "config", { configurable: true, value: config })
+        return { plain: plain._tag, readsWithoutWait, waited: waited._tag, rows: yield* count(db) }
+      }),
+    )
+    holder.close(true)
+
+    expect(result.exit).toEqual(Exit.succeed({ plain: "Success", readsWithoutWait: 0, waited: "Success", rows: 2 }))
+    // The wait was long enough to report, so the report read the metadata and its fault was dropped.
+    expect(state.reads).toBeGreaterThan(0)
+    expect(result.waits).toEqual([])
+  })
+
+  // ACF: CP-ocp-120 on upstream's transactions. The session starts the client's own transaction again only
+  // while it fails before its body; a lock error from the body, here after a first BEGIN that waited, must
+  // come back as it is, or the body's work would run twice.
+  test.each([
+    { name: "on the first attempt", waits: false },
+    { name: "after BEGIN waited for the lock", waits: true },
+  ])("a lock error from a transaction's body is not retried ($name)", async (scenario) => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "opencode.db")
+    const holder = connect(file)
+    const state = { runs: 0 }
+    const result = await driver(file, (db, core) =>
+      Effect.gen(function* () {
+        yield* setup(db)
+        if (scenario.waits) holder.run("begin immediate")
+        const stepped = steppedClock(yield* Clock.Clock, { onPause: () => holder.inTransaction && holder.run("commit") })
+        const exit = yield* Effect.exit(
+          db
+            .transaction(() =>
+              insert(db, "body").pipe(
+                Effect.andThen(
+                  Effect.suspend(() => {
+                    state.runs += 1
+                    return Effect.fail(busyError(5))
+                  }),
+                ),
+              ),
+            )
+            .pipe(Effect.provideService(Clock.Clock, stepped.clock)),
+        )
+        return {
+          busy: Exit.isFailure(exit) && LockWait.busy(Cause.squash(exit.cause)),
+          pauses: stepped.state.pauses,
+          open: core.inTransaction(),
+          rows: yield* count(db),
+        }
+      }),
+    )
+    holder.close(true)
+
+    expect(result.exit).toEqual(
+      Exit.succeed({ busy: true, pauses: scenario.waits ? 1 : 0, open: false, rows: 0 }),
+    )
+    expect(state.runs).toBe(1)
+  })
+
+  // ACF: CP-ocp-120 waits only at a top-level start. A nested transaction's SAVEPOINT runs on the connection the
+  // outer transaction holds, so a lock refusal there returns at once, without a pause or a second SAVEPOINT.
+  test("a nested transaction's SAVEPOINT is never retried", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "opencode.db")
+    const original = BunDatabase.prototype.query
+    const state = { savepoints: 0, nestedRuns: 0 }
+    const result = await driver(file, (db) =>
+      Effect.gen(function* () {
+        yield* setup(db)
+        BunDatabase.prototype.query = function (this: BunDatabase, query: string) {
+          if (query.startsWith("SAVEPOINT")) {
+            state.savepoints += 1
+            if (state.savepoints === 1) throw busyError(5)
+          }
+          return original.call(this, query)
+        } as typeof original
+        const stepped = steppedClock(yield* Clock.Clock)
+        const nested = yield* db
+          .transaction(() =>
+            Effect.gen(function* () {
+              yield* insert(db, "outer")
+              return yield* Effect.exit(
+                db.transaction(() =>
+                  Effect.suspend(() => {
+                    state.nestedRuns += 1
+                    return insert(db, "nested")
+                  }),
+                ),
+              )
+            }),
+          )
+          .pipe(Effect.provideService(Clock.Clock, stepped.clock))
+        BunDatabase.prototype.query = original
+        return { busy: LockWait.busy(lockError(nested)), pauses: stepped.state.pauses, rows: yield* count(db) }
+      }),
+    ).finally(() => {
+      BunDatabase.prototype.query = original
+    })
+
+    expect(result.exit).toEqual(Exit.succeed({ busy: true, pauses: 0, rows: 1 }))
+    expect(state).toEqual({ savepoints: 1, nestedRuns: 0 })
+    expect(result.waits).toEqual([])
   })
 
   test("an autocommit write never lands inside another fiber's transaction", async () => {
@@ -601,37 +789,45 @@ describe("database lock waits", () => {
   test("a statement that meets the lock while it is being prepared waits like one refused when run", async () => {
     await using tmp = await tmpdir()
     const file = path.join(tmp.path, "opencode.db")
-    const result = await driver(file, (db, native) =>
+    // ACF: the official driver keeps its native database to itself and prepares through `query`, so the
+    // refusal is arranged on bun:sqlite's Database for the length of the test. Nothing else here prepares.
+    const original = BunDatabase.prototype.query
+    const fail = { busy: 1, other: 0, broken: 0 }
+    const result = await driver(file, (db) =>
       Effect.gen(function* () {
         yield* setup(db)
         // Preparing reads the schema, and can be refused for a lock like any read. A real refusal at
         // that moment cannot be arranged from outside, so the native call fails the way SQLite does.
-        const original = native.query.bind(native)
-        const fail = { busy: 1, other: 0 }
-        native.query = ((query: string) => {
+        BunDatabase.prototype.query = function (this: BunDatabase, query: string) {
           if (query.startsWith("insert") && fail.busy > 0) {
             fail.busy -= 1
             throw busyError(5)
           }
           if (query.startsWith("insert") && fail.other > 0) {
             fail.other -= 1
+            fail.broken += 1
             throw Object.assign(new Error('near "x": syntax error'), { code: "SQLITE_ERROR", errno: 1 })
           }
-          return original(query)
-        }) as unknown as typeof native.query
+          return original.call(this, query)
+        } as typeof original
         const waited = yield* Effect.exit(insert(db, "after a refused prepare"))
         fail.other = 1
         const broken = yield* Effect.exit(insert(db, "after a broken prepare"))
-        native.query = original
+        BunDatabase.prototype.query = original
         return {
           waited: waited._tag,
-          brokenDies: Exit.isFailure(broken) && Cause.hasDies(broken.cause),
+          // ACF: upstream's driver reports any failed prepare as the statement's SqlError, where ACF's own
+          // driver let one that was not a lock throw. Either way it is not waited for.
+          broken: Exit.isFailure(broken) && !Cause.hasDies(broken.cause) && lockError(broken) !== undefined,
           rows: yield* count(db),
         }
       }),
-    )
+    ).finally(() => {
+      BunDatabase.prototype.query = original
+    })
 
-    expect(result.exit).toEqual(Exit.succeed({ waited: "Success", brokenDies: true, rows: 1 }))
+    expect(result.exit).toEqual(Exit.succeed({ waited: "Success", broken: true, rows: 1 }))
+    expect(fail).toEqual({ busy: 0, other: 0, broken: 1 })
   })
 
   test("a database outside WAL mode keeps SQLite's own 5 s wait and is not retried", async () => {

@@ -14,7 +14,7 @@ export type FooterStatuslineGroup = {
     | "escape"
     | "queued"
     | "subagents"
-    | "background"
+    | "background" // ACF: V2-17 blocking-to-async action
     | "agent"
     | "model"
     | "context"

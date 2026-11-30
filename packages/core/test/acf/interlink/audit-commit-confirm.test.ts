@@ -10,7 +10,7 @@
 // first (2.4), and the row's existence is not what that schedule now decides.
 import { beforeEach, expect } from "bun:test"
 import path from "node:path"
-import { Deferred, Effect, Exit, Fiber, Layer } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import { Info } from "@opencode/schema/config"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
@@ -54,7 +54,7 @@ import {
 } from "./harness"
 
 // The standing harness graph, with FSUtil also exposed at the root so this test can wrap the shared native I/O port.
-// Not a replacement Config/Location map or a wait inserted into Interlink; the only replacement is standing execution.
+// Both graphs use the real Config and Location map, with no wait inserted into Interlink itself.
 const executor = makeGlobalNode({
   service: SessionExecution.Service,
   deps: [],
@@ -75,30 +75,27 @@ const executor = makeGlobalNode({
     }),
   ),
 })
-const checked = testEffect(
-  AppNodeBuilder.build(
-    LayerNode.group([
-      Database.node,
-      Bus.node,
-      Job.node,
-      KV.node,
-      Session.node,
-      SessionExecution.node,
-      LocationServiceMap.node,
-      SdkPlugins.node,
-      Project.node,
-      SubagentJob.node,
-      AcfInterlink.node,
-      FSUtil.node,
-    ]),
-    [
-      SessionExecution.node.replace(executor),
-      Global.node.replace(tempGlobalLayer),
-      offlineModels,
-      AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true })),
-    ],
-  ),
-)
+const graph = LayerNode.group([
+  Database.node,
+  Bus.node,
+  Job.node,
+  KV.node,
+  Session.node,
+  SessionExecution.node,
+  LocationServiceMap.node,
+  SdkPlugins.node,
+  Project.node,
+  SubagentJob.node,
+  AcfInterlink.node,
+  FSUtil.node,
+])
+const bindings = [
+  SessionExecution.node.replace(executor),
+  Global.node.replace(tempGlobalLayer),
+  offlineModels,
+  AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true })),
+] satisfies LayerNode.Replacements
+const checked = testEffect(AppNodeBuilder.build(graph, bindings))
 
 beforeEach(() => {
   execution.running.clear()
@@ -120,7 +117,7 @@ const setting = {
 }
 const revision = { value: 0 }
 const names = (a: Party) =>
-  a.registry.snapshot([]).pipe(Effect.map((value) => value.definitions.map((item) => item.name)))
+  a.registry.snapshot().pipe(Effect.map((value) => value.definitions.map((item) => item.name)))
 const wait = <E, R>(check: Effect.Effect<boolean, E, R>) =>
   Effect.gen(function* () {
     const deadline = Date.now() + 10_000
@@ -297,6 +294,11 @@ for (const route of ["followup", "converted-return"] as const)
     ),
   )
 
+// Carry the first task's prompt context into its Location build, without tagging earlier catalog work.
+const replacementPromptRead = Context.Reference<boolean>("test/interlink/J3/replacementPromptRead", {
+  defaultValue: () => false,
+})
+
 for (const off of [false, true])
   checked.live(
     `J3 start target released during real activation: ${off ? "sender off during rebuild, completes (convention)" : "on control"}`,
@@ -335,18 +337,25 @@ for (const off of [false, true])
             const before = (yield* sessions.list({ limit: 100 })).data.length
             const fs = yield* FSUtil.Service
             const original = fs.readFileString
+            const prompt = sessions.prompt
+            const markPrompt: typeof prompt = (...args) =>
+              prompt(...args).pipe(Effect.provideService(replacementPromptRead, true))
             const replacement: typeof original = (...args) =>
               original(...args).pipe(
                 Effect.tap(() => {
                   if (!state.armed || !same(args[0], path.join(bDir, "opencode.json"))) return Effect.void
-                  state.reads++
-                  return state.reads === 1
-                    ? Deferred.succeed(io, undefined).pipe(Effect.andThen(Deferred.await(release)))
-                    : Effect.void
+                  return Effect.gen(function* () {
+                    // A detached catalog's rescans still run. Only the first task's boot can release this latch.
+                    // Do not filter on liveness: that is what the test is about to assert.
+                    if (!(yield* replacementPromptRead) || state.reads++ !== 0) return
+                    yield* Deferred.succeed(io, undefined)
+                    yield* Deferred.await(release)
+                  })
                 }),
               )
             yield* Effect.gen(function* () {
               Object.assign(fs, { readFileString: replacement })
+              Object.assign(sessions, { prompt: markPrompt })
               const sending = yield* call(a, "interlink", {
                 kind: "task",
                 target_project: bDir,
@@ -386,7 +395,12 @@ for (const off of [false, true])
               Effect.ensuring(
                 Deferred.succeed(activation, undefined).pipe(
                   Effect.andThen(Deferred.succeed(release, undefined)),
-                  Effect.andThen(Effect.sync(() => Object.assign(fs, { readFileString: original }))),
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      Object.assign(fs, { readFileString: original })
+                      Object.assign(sessions, { prompt })
+                    }),
+                  ),
                 ),
               ),
             )

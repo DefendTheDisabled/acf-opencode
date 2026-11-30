@@ -7,7 +7,12 @@ import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { Agent } from "../../agent.js"
 import { Model } from "../../model.js"
+import { CodeModeAgents } from "../../codemode/agents.js"
+import { Environment } from "../../environment/index.js"
+import { Flag } from "../../flag.js"
 import { LocationLifecycle } from "../../location-lifecycle.js"
+import { Environments } from "../../environment/environments.js"
+import { SessionCwd } from "../cwd.js"
 import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
 import { SessionContext } from "../context.js"
@@ -26,7 +31,7 @@ import { SessionStore } from "../store.js"
 import { SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, Service, type Interface } from "./index.js"
+import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { llmClient } from "../../effect/app-node-platform.js"
@@ -35,6 +40,7 @@ import { SessionRunnerModel } from "./model.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionRetrySettings } from "../retry-settings.js"
 import { SessionStep } from "./step.js"
+import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
@@ -57,16 +63,19 @@ import { ContextFigure } from "../../acf/context/figure.js"
 import { ContextCompactionGate } from "../../acf/context/gate.js"
 import type { FloorOutcome } from "@opencode/plugin/effect/acf-context"
 
+const CONTINUE_AFTER_OUTPUT_LIMIT =
+  "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+// ACF (CP-ocp-054): a retry after output starts continues the interrupted answer on a fresh assistant row.
 const CONTINUE_AFTER_INCOMPLETE_STREAM =
   "The previous response was interrupted. Continue from where you left off without repeating completed content."
 
-const CONTINUE_AFTER_OUTPUT_LIMIT =
-  "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+type DrainInput = Parameters<Interface["drain"]>[0]
 
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const flags = yield* Flag.Service
     const lifecycle = yield* LocationLifecycle.Service
     const store = yield* SessionStore.Service
     const context = yield* SessionContext.Service
@@ -75,6 +84,7 @@ const layer = Layer.effect(
     const modelTransport = yield* SessionModelTransport.Service
     const database = yield* Database.Service
     const db = database.db
+    const inbox = yield* SessionInbox.Service
     const compaction = yield* SessionCompaction.Service
     const plugins = yield* Plugin.Service
     const hooks = yield* PluginHooks.Service
@@ -107,23 +117,24 @@ const layer = Layer.effect(
           Effect.provideService(ContextFigure.Service, figures),
         ),
     })
+    const cwd = yield* SessionCwd.make
+    const pty = yield* PersistentPty.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
-    const drain = Effect.fn("SessionRunner.drain")(function* (input: Parameters<Interface["drain"]>[0]) {
+    // Each drain is one turn and starts its own trace, whatever fiber woke it.
+    const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
-      let force = input.force
-      let continuing = input.continuation !== undefined
-      let step = input.continuation?.step ?? 1
-      const turn: { first?: SessionMessage.ID } = { first: input.continuation?.first }
-      let entering = true
-      let stepped = input.stepped ?? false
       const promotable = input.promotable ?? "input"
-      if (!force && !continuing && !stepped) {
-        const pending = yield* SessionInbox.nextPromotable(db, sessionID, "input")
-        if (!pending) return DrainResult.Complete()
-        const control = pending.type === "compaction" || pending.type === "move"
-        if (promotable === "steer" && pending.delivery === "queue" && !control) return DrainResult.Complete()
+      let at: Position = input.at ?? { _tag: "Fresh", forced: false }
+      // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
+      // that step, which records the next position, before the next handoff can happen.
+      let step = at._tag === "Continue" ? at.step : 1
+      const turn: { first?: SessionMessage.ID } = { first: at._tag === "Continue" ? at.first : undefined }
+      let entering = true
+      if (at._tag === "Fresh" && !at.forced) {
+        const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+        if (pending._tag === "Empty" || pending._tag === "Parked") return DrainResult.Complete()
       }
       yield* plugins.awaitActivation
       yield* settleStaleCompactions(sessionID)
@@ -135,23 +146,18 @@ const layer = Layer.effect(
             while (true) {
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
-                return DrainResult.Reloaded({
-                  force,
-                  continuation: continuing ? { step, first: turn.first } : undefined,
-                  stepped: !continuing && stepped ? true : undefined,
-                })
+                return DrainResult.Reloaded({ at })
               }
               // Location entry and idle boundaries allow queued controls, not necessarily queued prompts.
-              const pending = yield* SessionInbox.serialized(
+              const pending = yield* inbox.serialized(
                 sessionID,
                 Effect.gen(function* () {
+                  // ACF: do not admit a control or start a step on a staged revert.
                   if ((yield* store.get(sessionID))?.revert) return "staged" as const
-                  const next = yield* SessionInbox.nextPromotable(
-                    db,
-                    sessionID,
-                    entering || !continuing ? "input" : "steer",
-                  )
-                  if (next?.type === "compaction") {
+                  const next = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                  if (next._tag !== "Control") return next
+                  const item = next.item
+                  if (item.type === "compaction") {
                     const resolution = yield* restore(
                       Effect.gen(function* () {
                         yield* plugins.awaitActivation
@@ -167,18 +173,18 @@ const layer = Layer.effect(
                       }),
                     ).pipe(Effect.exit)
                     yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
-                      [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: next.id }],
+                      [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
+                      [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
                     ])
                     return { ...next, contextResolution: resolution }
                   }
-                  if (next?.type === "move")
+                  if (item.type === "move")
                     yield* restore(
                       Effect.gen(function* () {
                         yield* modelTransport.close(sessionID)
                         yield* bus.publishAll([
-                          [SessionEvent.InboxDelivered, { sessionID, inboxID: next.id }],
-                          [SessionEvent.Moved, { sessionID, ...next.payload }],
+                          [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
+                          [SessionEvent.Moved, { sessionID, ...item.payload }],
                         ])
                       }),
                     )
@@ -186,17 +192,22 @@ const layer = Layer.effect(
                 }),
               )
               if (pending === "staged") return DrainResult.Complete()
-              if (!continuing && pending?.delivery !== "steer") {
+              // Anything but a steer outside a turn starts a fresh one, with a fresh step allowance.
+              const steered =
+                pending._tag === "Control"
+                  ? pending.item.delivery === "steer"
+                  : pending._tag === "Promote" &&
+                    pending.items.some((item) => item.notice === undefined && item.delivery === "steer")
+              if (at._tag !== "Continue" && !steered) {
                 entering = true
                 step = 1
                 turn.first = undefined
               }
-              if (pending?.type === "move")
-                return DrainResult.Moved({
-                  continuation: continuing ? { step, first: turn.first } : undefined,
-                  stepped: !continuing && stepped ? true : undefined,
-                })
-              if (pending?.type === "compaction") {
+              // The destination drain picks up unforced: the move itself was this boundary's work.
+              if (pending._tag === "Control" && pending.item.type === "move")
+                return DrainResult.Moved({ at: at._tag === "Fresh" ? { _tag: "Fresh", forced: false } : at })
+              if (pending._tag === "Control") {
+                const inputID = pending.item.id
                 const compacted = yield* restore(
                   Effect.gen(function* () {
                     // Resolve before the marker, but settle its failure through the ordinary admitted-control path.
@@ -204,21 +215,22 @@ const layer = Layer.effect(
                       if (Exit.isFailure(pending.contextResolution))
                         return yield* Effect.failCause(pending.contextResolution.cause)
                       if (pending.contextResolution.value === "managed")
-                        return yield* compaction.refuse({ sessionID, inputID: pending.id })
+                        return yield* compaction.refuse({ sessionID, inputID })
                     }
                     yield* plugins.awaitActivation
                     const selected = yield* context.select(sessionID)
-                    // While a content-filter fallback serves, the compaction sizes and writes on it (CP-ocp-053 DD-1).
-                    const model = yield* context.resolveServing(selected.session)
+                    // ACF (CP-ocp-053 DD-1): keep the active fallback, with upstream's compaction-kind resolution.
+                    const model = yield* context.resolveCompaction(selected.session, selected.agent.id)
                     // Preview updates without admitting them after the already-delivered compaction marker.
                     const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model.ref)
                     return yield* compaction.compact({
                       reason: "manual",
-                      inputID: pending.id,
+                      inputID,
                       context: {
                         session: selected.session,
                         agent: selected.agent,
                         tools: selected.tools,
+                        toolsFor: selected.toolsFor,
                         model,
                         initial: history.initial,
                         messages: history.messages,
@@ -230,7 +242,7 @@ const layer = Layer.effect(
                       bus.publish(SessionEvent.Compaction.Failed, {
                         sessionID,
                         reason: "manual",
-                        inputID: pending.id,
+                        inputID,
                         error: toSessionError(error),
                       }),
                     ),
@@ -243,16 +255,16 @@ const layer = Layer.effect(
                     error: Cause.hasInterruptsOnly(compacted.cause)
                       ? { type: "aborted", message: "Compaction cancelled" }
                       : { type: "compaction.failed", message: Cause.pretty(compacted.cause) },
-                    inputID: pending.id,
+                    inputID,
                   })
                   return yield* Effect.failCause(compacted.cause)
                 }
-                force = false
+                if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
               }
-              if (!force && !continuing && (!pending || (pending.delivery === "queue" && promotable === "steer"))) {
+              if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
-                if (pending || !stepped) return DrainResult.Complete()
+                if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
                 // The Session would go idle; a plugin may admit input to keep this execution working.
                 yield* restore(
                   SessionBackground.outstanding(jobs, store, sessionID).pipe(
@@ -261,28 +273,30 @@ const layer = Layer.effect(
                     ),
                   ),
                 )
-                if ((yield* SessionInbox.nextPromotable(db, sessionID, "input")) === undefined)
-                  return DrainResult.Complete()
+                const admitted = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                if (admitted._tag === "Empty" || admitted._tag === "Parked") return DrainResult.Complete()
                 continue
               }
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const attempt = yield* ContextHold.acquire(holds, sessionID)
                   const selected = yield* prepareContext(sessionID)
-                  const promotion = yield* SessionInbox.promotion(
-                    db,
-                    bus,
+                  const earned = at._tag === "Continue" || (at._tag === "Fresh" && at.forced)
+                  // Delivery re-plans after preparation. A raced revert or a control can still own this boundary.
+                  const promotion = yield* inbox.serialized(
                     sessionID,
-                    entering && !continuing ? promotable : "steer",
+                    Effect.gen(function* () {
+                      if ((yield* store.get(sessionID))?.revert) return undefined
+                      return yield* SessionInbox.promoteUnlocked(
+                        db,
+                        bus,
+                        sessionID,
+                        entering && at._tag !== "Continue" ? promotable : "steer",
+                      )
+                    }),
                   )
-                  // A control admitted during context preparation owns this boundary.
-                  if (promotion === undefined) {
-                    if (attempt.attempt) yield* attempt.attempt.close
-                    return undefined
-                  }
-                  // Stored notices are never a turn (CP-ocp-060): a boundary that delivered only notices earns no
-                  // request unless a forced resume or a continuing turn already has one. Recheck it for real input.
-                  if (promotion.counted === 0 && promotion.notices > 0 && !force && !continuing) {
+                  // ACF (CP-ocp-060): a stored-notice-only batch earns no model step of its own.
+                  if (promotion === undefined || (promotion.counted === 0 && promotion.notices > 0 && !earned)) {
                     if (attempt.attempt) yield* attempt.attempt.close
                     return undefined
                   }
@@ -305,15 +319,15 @@ const layer = Layer.effect(
       )
 
       while (true) {
+        // ACF: the step owns its attempt scope; a moved/reloaded Location acquires its own hold.
         const result = yield* Effect.gen(function* () {
           const next = yield* advanceToStep()
           if (next._tag !== "Ready") return next
-          continuing = yield* runStep(next.context, step, turn, next.attempt)
+          return yield* runStep(next.context, step, turn, next.attempt, input.interruption)
         }).pipe(Effect.scoped)
-        if (result) return result
-        stepped = true
+        if (typeof result !== "boolean") return result
         step++
-        force = false
+        at = result ? { _tag: "Continue", step, first: turn.first } : { _tag: "BetweenTurns" }
         entering = false
       }
     })
@@ -428,6 +442,7 @@ const layer = Layer.effect(
       step: number,
       turn: { first?: SessionMessage.ID },
       firstAttempt: Effect.Success<ReturnType<typeof ContextHold.acquire>>,
+      interruption: DrainInput["interruption"],
     ) {
       const sessionID = first.loaded.session.id
       let assistantMessageID = SessionMessage.ID.create()
@@ -439,6 +454,7 @@ const layer = Layer.effect(
       let recoverContinuation = true
       let attempt = 0
       let lateFloor: FloorOutcome | undefined
+      let retryAttempt: number | undefined
       while (true) {
         const index = attempt++
         // Reuse boundary preparation once; retries refresh context without delivering more input, except stored
@@ -605,6 +621,12 @@ const layer = Layer.effect(
         }).pipe(Effect.ensuring(Effect.sync(() => ContextCommit.closeFloor(sessionID))))
         lateFloor = undefined
         const prepared = rendered.prepared
+        const activeCwd = yield* cwd.current(sessionID)
+        const endsTurnTool =
+          (yield* flags.enabled("codemode_agents")) &&
+          CodeModeAgents.sessionMarker(loaded.session.id, loaded.session.metadata)?.structured === true
+            ? CodeModeAgents.OUTPUT_TOOL
+            : undefined
         const recovery = Effect.suspend(() =>
           recoverOverflow
             ? compaction
@@ -613,74 +635,81 @@ const layer = Layer.effect(
             : Effect.succeed(false),
         )
         let refused: SessionContentFilter.Decision | undefined
-        const outcome = yield* steps.attempt({
-          isLocationClosed: lifecycle.isClosed,
-          sessionID,
-          assistantMessageID,
-          previous: loaded.messages.find(
-            (message): message is SessionMessage.Assistant =>
-              message.type === "assistant" && message.id === assistantMessageID,
-          ),
-          agent: loaded.agent.id,
-          model: loaded.model,
-          prepared: {
-            ...prepared,
-            // A tool call can arrive during a reload; its permission check reads the session's agent.
-            executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
-          },
-          retry: (cause, error, proposed, started) =>
-            retry.decide({
-              cause,
-              error,
-              agent: loaded.agent.id,
-              model: loaded.model.ref,
-              hook: prepared.retry,
-              retry: proposed,
-              started,
-            }),
-          recoverContinuation,
-          // CP-ocp-053 §3.2: the recovery decision for a content-filter refusal, from the session's stored history.
-          refusal: (finish) =>
-            Effect.gen(function* () {
-              const selected = loaded.selected ?? loaded.model
-              const decision = yield* SessionContentFilter.refusal({
-                db,
-                sessionID,
-                child: loaded.session.parentID !== undefined,
+        const outcome = yield* steps
+          .attempt({
+            isLocationClosed: lifecycle.isClosed,
+            interruption,
+            handoffPrepared: pty.handoffPrepared,
+            sessionID,
+            assistantMessageID,
+            previous: loaded.messages.find(
+              (message): message is SessionMessage.Assistant =>
+                message.type === "assistant" && message.id === assistantMessageID,
+            ),
+            agent: loaded.agent.id,
+            model: loaded.model,
+            prepared: {
+              ...prepared,
+              // A tool call can arrive during a reload; its permission check reads the session's agent.
+              executeTool: (call) => plugins.awaitActivation.pipe(Effect.andThen(prepared.executeTool(call))),
+            },
+            ...(endsTurnTool === undefined ? {} : { endsTurnTool }),
+            retryAttempt,
+            retry: (cause, error, proposed, started) =>
+              retry.decide({
+                cause,
+                error,
                 agent: loaded.agent.id,
-                selected: { ref: plainRef(selected.ref), apiID: selected.model.id },
-                served: { ref: plainRef(loaded.model.ref), apiID: loaded.model.model.id },
-                plan: loaded.plan && {
-                  ...loaded.plan,
-                  resolved: loaded.plan.resolved && {
-                    ref: plainRef(loaded.plan.resolved.ref),
-                    apiID: loaded.plan.resolved.model.id,
+                model: loaded.model.ref,
+                hook: prepared.retry,
+                retry: proposed,
+                started,
+              }),
+            recoverContinuation,
+            // CP-ocp-053 §3.2: the recovery decision for a content-filter refusal, from the session's stored history.
+            refusal: (finish) =>
+              Effect.gen(function* () {
+                const selected = loaded.selected ?? loaded.model
+                const decision = yield* SessionContentFilter.refusal({
+                  db,
+                  sessionID,
+                  child: loaded.session.parentID !== undefined,
+                  agent: loaded.agent.id,
+                  selected: { ref: plainRef(selected.ref), apiID: selected.model.id },
+                  served: { ref: plainRef(loaded.model.ref), apiID: loaded.model.model.id },
+                  plan: loaded.plan && {
+                    ...loaded.plan,
+                    resolved: loaded.plan.resolved && {
+                      ref: plainRef(loaded.plan.resolved.ref),
+                      apiID: loaded.plan.resolved.model.id,
+                    },
                   },
-                },
-                watermark: loaded.watermark ?? 0,
-                refused: assistantMessageID,
-                upstream: finish.error,
-                category: finish.category,
-                explanation: finish.explanation,
-                now: yield* Clock.currentTimeMillis,
-              })
-              refused = decision
-              return { error: decision.error, action: decision.action }
-            }),
-          recoverOverflow: recovery,
-          recoverOverflowWith: (rejected) =>
-            Effect.gen(function* () {
-              if (!recoverOverflow) return false
-              if (rendered.management) {
-                const floor = yield* managedContext.late(rendered.management, rejected)
-                if (floor && floor.accepted !== "none") {
-                  lateFloor = floor
-                  return true
+                  watermark: loaded.watermark ?? 0,
+                  refused: assistantMessageID,
+                  upstream: finish.error,
+                  category: finish.category,
+                  explanation: finish.explanation,
+                  now: yield* Clock.currentTimeMillis,
+                })
+                refused = decision
+                return { error: decision.error, action: decision.action }
+              }),
+            recoverOverflow: recovery,
+            recoverOverflowWith: (rejected) =>
+              Effect.gen(function* () {
+                if (!recoverOverflow) return false
+                if (rendered.management) {
+                  const floor = yield* managedContext.late(rendered.management, rejected)
+                  if (floor && floor.accepted !== "none") {
+                    lateFloor = floor
+                    return true
+                  }
                 }
-              }
-              return yield* recovery
-            }),
-        })
+                return yield* recovery
+              }),
+          })
+          .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd))
+        retryAttempt = undefined
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Completed: Effect.fnUntraced(function* (outcome) {
             // The Session is about to go idle, which leaves the background summary time to finish.
@@ -692,23 +721,23 @@ const layer = Layer.effect(
                     messages,
                   })),
                 ),
+                undefined,
+                // ACF: check managed ownership before the lazy end-of-turn history read.
+                { sessionID, state: loaded.presentation?.state },
               )
             return outcome.needsContinuation
           }),
-          Retry: (outcome) =>
-            retry.wait({
-              decision: outcome.decision,
-              error: outcome.error,
-              assistantMessageID,
-            }),
-          Continue: Effect.fnUntraced(function* (outcome) {
+          Retry: Effect.fnUntraced(function* (outcome) {
+            retryAttempt = outcome.decision.attempt
             yield* retry.wait({
               decision: outcome.decision,
               error: outcome.error,
               assistantMessageID,
             })
-            yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_INCOMPLETE_STREAM })
-            assistantMessageID = SessionMessage.ID.create()
+            if (outcome.freshAssistant) {
+              yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_INCOMPLETE_STREAM })
+              assistantMessageID = SessionMessage.ID.create()
+            }
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
             // The current response is included. User input or any other finish breaks the streak.
@@ -803,7 +832,13 @@ const layer = Layer.effect(
 
     const settleStaleToolCalls = (sessionID: SessionSchema.ID) => settleStaleTools(store, bus, sessionID)
 
-    return Service.of({ drain: (input) => drain(input).pipe(Effect.ensuring(holds.endTurn(input.sessionID))) })
+    return Service.of({
+      drain: (input) =>
+        drain(input).pipe(
+          Effect.ensuring(holds.endTurn(input.sessionID)),
+          Effect.annotateSpans("session.id", input.sessionID),
+        ),
+    })
   }),
 )
 
@@ -886,17 +921,22 @@ export const node = makeLocationNode({
     Bus.node,
     Agent.node,
     Model.node,
+    Environment.node,
+    Flag.node,
     LocationLifecycle.node,
+    Environments.node,
     llmClient,
     SessionContext.node,
     SessionModelTransport.node,
     SessionStore.node,
+    SessionInbox.node,
     SessionCompaction.node,
     SessionRetrySettings.node,
     Plugin.node,
     PluginHooks.node,
     SessionTitle.node,
     Snapshot.node,
+    PersistentPty.node,
     ToolOutput.node,
     Database.node,
     Job.node,

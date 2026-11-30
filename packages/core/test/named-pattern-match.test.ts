@@ -2,26 +2,28 @@ import { describe, expect, test } from "bun:test"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { Permission } from "@opencode/core/permission"
 
+// ACF: the declared-pattern query is Wildcard.match's fourth argument (its literal prefix length); the third is
+// upstream's ignoreCase.
 describe("named directory query matching", () => {
   test("a narrow question-mark Allow cannot consume a broader star query", () => {
     expect(Wildcard.match("C:/outside/a*", "C:/outside/a?")).toBe(true)
-    expect(Wildcard.match("C:/outside/a*", "C:/outside/a?", true)).toBe(false)
-    expect(Wildcard.match("C:/outside/a?", "C:/outside/a?", true)).toBe(true)
-    expect(Wildcard.match("C:/outside/a?", "C:/outside/a*", true)).toBe(true)
-    expect(Wildcard.match("C:/outside/a*", "C:/outside/*", true)).toBe(true)
+    expect(Wildcard.match("C:/outside/a*", "C:/outside/a?", false, 0)).toBe(false)
+    expect(Wildcard.match("C:/outside/a?", "C:/outside/a?", false, 0)).toBe(true)
+    expect(Wildcard.match("C:/outside/a?", "C:/outside/a*", false, 0)).toBe(true)
+    expect(Wildcard.match("C:/outside/a*", "C:/outside/*", false, 0)).toBe(true)
   })
 
   test("class spelling cannot satisfy a rule's literal characters; input remains unchanged", () => {
     const expression = "C:/outside/a[12]"
     expect(Wildcard.match(expression, "C:/outside/*1*")).toBe(true)
-    expect(Wildcard.match(expression, "C:/outside/*1*", true)).toBe(false)
-    expect(Wildcard.match(expression, "C:/outside/a[12]", true)).toBe(false)
-    expect(Wildcard.match(expression, "C:/outside/a?", true)).toBe(false)
-    expect(Wildcard.match(expression, "C:/outside/*", true)).toBe(true)
-    expect(Wildcard.match("C:/outside/[]a]", "C:/outside/*]", true)).toBe(false)
-    expect(Wildcard.match("C:/outside/a[1]/*", "C:/outside/a?/*", true)).toBe(false)
+    expect(Wildcard.match(expression, "C:/outside/*1*", false, 0)).toBe(false)
+    expect(Wildcard.match(expression, "C:/outside/a[12]", false, 0)).toBe(false)
+    expect(Wildcard.match(expression, "C:/outside/a?", false, 0)).toBe(false)
+    expect(Wildcard.match(expression, "C:/outside/*", false, 0)).toBe(true)
+    expect(Wildcard.match("C:/outside/[]a]", "C:/outside/*]", false, 0)).toBe(false)
+    expect(Wildcard.match("C:/outside/a[1]/*", "C:/outside/a?/*", false, 0)).toBe(false)
     const cmd = "C:/outside/a[1]/*.txt"
-    expect(Wildcard.match(cmd, cmd, true, cmd.length)).toBe(true)
+    expect(Wildcard.match(cmd, cmd, false, cmd.length)).toBe(true)
     expect(expression).toBe("C:/outside/a[12]")
   })
 

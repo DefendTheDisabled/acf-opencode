@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { describe, expect, spyOn } from "bun:test"
-import { Effect, Equal, Exit, Option, RcMap } from "effect"
+import { Effect, Equal, Exit, Option } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -26,6 +26,7 @@ import { tmpdirScoped } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { testEffect } from "./lib/effect"
+import { noToolCalls } from "./lib/tool"
 
 const it = testEffect(
   AppNodeBuilder.build(
@@ -92,6 +93,7 @@ const issuer = Effect.fn("ProfileIdentityTest.issuer")(function* (
     messageID,
     id: Tool.CallID.make("call_identity"),
     progress: () => Effect.void,
+    tool: noToolCalls,
   } satisfies Tool.Context
 })
 
@@ -184,7 +186,7 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
     Effect.gen(function* () {
       const fixture = yield* project()
       const locations = yield* LocationServiceMap.Service
-      expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(fixture.location))).toBe(false)
+      expect(yield* locations.has(fixture.location)).toBe(false)
       const before = yield* ProfileIdentity.read(fixture.session.id)
       expect(before.selectedModel).toEqual(fixture.session.model)
       expect(before.projectLabel).not.toBe("")
@@ -193,7 +195,7 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
         state: "unavailable",
         reason: "catalog-unavailable",
       })
-      expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(fixture.location))).toBe(false)
+      expect(yield* locations.has(fixture.location)).toBe(false)
       expect(Object.hasOwn(before, "root")).toBe(false)
     }),
   )
@@ -236,7 +238,7 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
         expect(snapshot.agentLabel).toBeUndefined()
         expect(snapshot.served).toMatchObject({ state: "known", model: ref("test/one#high") })
       }).pipe(Effect.provide(locations.get(caller.location)))
-      expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(target.location))).toBe(false)
+      expect(yield* locations.has(target.location)).toBe(false)
     }),
   )
 
@@ -300,7 +302,7 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
         const plugins = yield* Plugin.Service
         // Readiness has completed, but the real config-source scan cannot establish loss-free evidence.
         yield* plugins.awaitActivation
-        expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(fixture.location))).toBe(true)
+        expect(yield* locations.has(fixture.location)).toBe(true)
         expect(plugins.contextInventory?.().complete).toBe(false)
         expect(plugins.contextInventory?.().reason).toBe("Configured plugin target is empty")
         const agents = yield* Agent.Service
@@ -476,12 +478,12 @@ describe("ProfileIdentity read-only P foundation through the real AppNodeBuilder
       const location = Location.Ref.make({ directory: AbsolutePath.make(directory.path) })
       const locations = yield* LocationServiceMap.Service
       const sessions = yield* SessionStore.Service
-      expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(location))).toBe(false)
+      expect(yield* locations.has(location)).toBe(false)
       expect(yield* sessions.list({ directory: location.directory })).toEqual([])
       const result = yield* ProfileIdentity.catalog(id, { location, activate: true, profile: "two" })
       expect(result.state).toBe("ready")
       expect(result.state === "ready" ? result.selection : undefined).toEqual(ref("test/two#max"))
-      expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(location))).toBe(true)
+      expect(yield* locations.has(location)).toBe(true)
       const passive = yield* ProfileIdentity.catalog(id, { location })
       expect(passive.state).toBe("ready")
       expect(passive.state === "ready" ? passive.profiles.map((item) => item.alias) : []).toEqual(["one", "two"])

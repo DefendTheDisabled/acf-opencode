@@ -1,6 +1,6 @@
 export * as SubagentJob from "./subagent-job.js"
 
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Semaphore, Stream } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, PubSub, Schema, Scope, Semaphore, Stream } from "effect"
 import { Node } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "../bus.js"
@@ -61,10 +61,25 @@ export type DeliverInput = Pick<Job.Info, "status" | "output" | "error"> & {
   readonly recovery: Recovery
   readonly notificationID?: SessionMessage.ID
   readonly resume?: boolean
+  /**
+   * Read with the disposition: true while the parent is held (restart, review B5) and must not be woken. The notice is
+   * then a stored notice, as under an `abandoned` mark, whether or not that mark could be written.
+   */
+  readonly held?: Effect.Effect<boolean>
   readonly generation?: number
   readonly cause?: string
   /** Record marks, for a record with no entry in this process. */
   readonly marks?: Job.Marks
+}
+
+export type ObserveOptions = {
+  /**
+   * Read at each delivery: false while the parent must not be woken (restart's accounting); the notice is then
+   * admitted for the parent's next run.
+   */
+  readonly resume?: () => boolean | undefined
+  /** As `DeliverInput.held`, for the generation's early answers and its final one. */
+  readonly held?: Effect.Effect<boolean>
 }
 
 export interface Interface {
@@ -81,7 +96,7 @@ export interface Interface {
   readonly observe: (
     recovery: Recovery,
     accepted: Pick<Accepted, "generation" | "outcome">,
-    options?: { readonly resume?: () => boolean | undefined },
+    options?: ObserveOptions,
   ) => Effect.Effect<void>
   /** Restarts a recovered running child's generation in the background; the caller observes it. */
   readonly recover: (background: Job.Background, recovery: Recovery) => Effect.Effect<Accepted | undefined>
@@ -96,8 +111,21 @@ export interface Interface {
     readonly notice: (info: Job.Info) => Effect.Effect<CommandNotice>
   }) => Effect.Effect<boolean>
   readonly recoverCommand: (background: Job.Background, notice: CommandNotice) => Effect.Effect<void>
-  /** A stop request (server Stop endpoint): interrupt natively and stop the live branch. */
-  readonly stop: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
+  /**
+   * A stop request (server Stop endpoint): interrupt natively and stop the live branch. With `generation`, the stop is
+   * of that run of the session only: when the session's running job is no longer that generation, nothing is stopped
+   * and it returns false.
+   */
+  readonly stop: (
+    sessionID: SessionSchema.ID,
+    options?: { readonly resume?: boolean; readonly generation?: number },
+  ) => Effect.Effect<boolean>
+  /**
+   * A client's cancel of one job (`experimental.job.cancel`, upstream #60698). A running subagent's job is the
+   * subagent's branch, so it is stopped as `stop` stops it, bound to the run the cancel looked up; any other job is
+   * cancelled.
+   */
+  readonly cancel: (id: string) => Effect.Effect<void>
   /**
    * CP-ocp-122: interrupts only the session's own execution, natively. The subagents under it keep running and their
    * results are delivered and wake it as usual. A later `stop` closes the branch.
@@ -113,6 +141,12 @@ export interface Interface {
   readonly stopped: (sessionID: SessionSchema.ID) => Effect.Effect<boolean>
   /** CP-ocp-103: runs the effect under the delivery lock native deliveries and stop intents take. */
   readonly withDeliveryLock: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>
+  /**
+   * The parents a subagent's result was admitted to without a wake (`deliver`): a stored notice, a stop or a staged
+   * revert that blocked the wake, or a caller that asked for none. No turn of the parent follows from that result, so
+   * the phone push watcher reads this to send a finished turn it held for the result (V2-17, review CR-03).
+   */
+  readonly unwoken: Stream.Stream<SessionSchema.ID>
 }
 
 /**
@@ -153,6 +187,8 @@ type Intent = {
   readonly epoch: number
   /** Notice ids of the durable records outstanding when the stop began. */
   readonly records: ReadonlySet<string>
+  /** Done when the stop has finished: a successor run of the stopped session starts only then (review B1). */
+  readonly done: Deferred.Deferred<void>
 }
 type Target = {
   readonly session: SessionSchema.ID
@@ -191,6 +227,8 @@ const make = (options?: Options) =>
     const lock = Semaphore.makeUnsafe(1)
     // CP-ocp-103: the one Stop extension, registered once by ACF native Interlink when it is enabled.
     let extension: Extension | undefined
+    // Parents a result was admitted to without a wake (`Interface.unwoken`).
+    const unwoken = yield* PubSub.unbounded<SessionSchema.ID>()
     const key = (child: SessionSchema.ID, generation: number) => `${child}:${generation}`
     // Async launches the child still awaits as its run begins, by notice id (F2).
     const debtOf = (child: SessionSchema.ID) =>
@@ -301,12 +339,14 @@ const make = (options?: Options) =>
     // Wakes an admitted notice's receiver unless, read again under the stop lock, it must stay passive: a notice
     // committed just before a stop is input the stop found, never a wake after it. Mirrors the native admission
     // wake, which a reverted session skips.
+    // Whether it woke the receiver.
     const wake = (receiver: SessionSchema.ID, passive: Effect.Effect<boolean>) =>
       lock.withPermit(
         Effect.gen(function* () {
-          if (yield* passive) return
-          if ((yield* store.get(receiver))?.revert) return
+          if (yield* passive) return false
+          if ((yield* store.get(receiver))?.revert) return false
           yield* execution.wake(receiver)
+          return true
         }),
       )
 
@@ -326,7 +366,9 @@ const make = (options?: Options) =>
         if (yield* stopped(parent, input.generation)) return true
         const current = (id === undefined ? undefined : yield* jobs.marks({ notificationID: id })) ?? input.marks
         if (current?.evidence === true) return true
-        return current?.abandoned === true && (yield* jobs.get(parent))?.status !== "running"
+        // Review B5: only an admitted continuation of the parent lifts the hold, not a slot reserved for one.
+        if (current?.abandoned === true && !(yield* jobs.admitted(parent))) return true
+        return input.held === undefined ? false : yield* input.held
       })
       const admitted = yield* admit({
         id,
@@ -338,7 +380,10 @@ const make = (options?: Options) =>
       })
       if (admitted.outcome === "admitted") {
         yield* jobs.bump
-        if (input.resume !== false && !admitted.evidence) yield* wake(parent, passive)
+        const woke = input.resume !== false && !admitted.evidence ? yield* wake(parent, passive) : false
+        // Review CR-03: a result parked without a wake (a stored notice, a stop or a staged revert that came first, or
+        // a caller that asked for none) starts no turn of the parent; the push watcher sends what it held for it.
+        if (!woke) yield* PubSub.publish(unwoken, parent)
       }
       if (admitted.outcome !== "failed") return id === undefined ? undefined : yield* ack(id)
       yield* Effect.logError("Subagent result could not be delivered", {
@@ -408,7 +453,12 @@ const make = (options?: Options) =>
       deliverCommand(background, notice, undefined, false)
 
     // DD-2 B: a follow-up was promoted into the child; send the answer finished just before it, once, in order.
-    const early = Effect.fnUntraced(function* (recovery: Recovery, generation: number, inboxID: SessionMessage.ID) {
+    const early = Effect.fnUntraced(function* (
+      recovery: Recovery,
+      generation: number,
+      inboxID: SessionMessage.ID,
+      options?: ObserveOptions,
+    ) {
       const run = runs.get(key(recovery.childSessionID, generation))
       if (run?.since === undefined || run.blocked) return
       const messages = yield* store.messages({ sessionID: recovery.childSessionID, order: "asc", afterSeq: run.since })
@@ -425,10 +475,14 @@ const make = (options?: Options) =>
       if (SubagentCompletion.eligibility(messages, run.debt, run.recovered).get(reply.id) !== true) return
       const id = SubagentCompletion.earlyID(reply.id)
       if (yield* AttachedReturn.admitted(db, recovery.parentSessionID, id)) return
-      // Passive under a stop covering the parent, or once this generation is marked by one (confirmation F6).
+      // Passive under a stop covering the parent, or once this generation is marked by one (confirmation F6); or, as
+      // for the final answer (C-6, review B5), when the parent is held after a restart and nothing runs it.
       const passive = Effect.gen(function* () {
         if (yield* stopped(recovery.parentSessionID, generation)) return true
-        return (yield* jobs.marks({ id: recovery.childSessionID, generation }))?.evidence === true
+        const current = yield* jobs.marks({ id: recovery.childSessionID, generation })
+        if (current?.evidence === true) return true
+        if (current?.abandoned === true && !(yield* jobs.admitted(recovery.parentSessionID))) return true
+        return options?.held === undefined ? false : yield* options.held
       })
       const admitted = yield* admit({
         id,
@@ -450,7 +504,9 @@ const make = (options?: Options) =>
       })
       if (admitted.outcome === "admitted") {
         yield* jobs.bump
-        if (!admitted.evidence) yield* wake(recovery.parentSessionID, passive)
+        // Restart's wake rule applies to early answers as to the final one (#63367): while the parent's restart
+        // attempt is uncounted, or its budget is spent, the answer waits in its inbox for the parent's next run.
+        if (!admitted.evidence && options?.resume?.() !== false) yield* wake(recovery.parentSessionID, passive)
         return
       }
       if (admitted.outcome !== "failed") return
@@ -459,7 +515,11 @@ const make = (options?: Options) =>
       yield* Effect.logError("Early subagent answer could not be delivered", { id })
     })
 
-    const watch = Effect.fnUntraced(function* (recovery: Recovery, generation: number) {
+    const watch = Effect.fnUntraced(function* (
+      recovery: Recovery,
+      generation: number,
+      options?: ObserveOptions,
+    ) {
       const id = key(recovery.childSessionID, generation)
       // Nothing between this check and registration: a run that already ended is never watched, and its exit always
       // finds the watcher it must stop.
@@ -470,7 +530,7 @@ const make = (options?: Options) =>
         // The check-and-send is uninterruptible: the run's final selection interrupts and awaits this watcher, so an
         // answer is either already sent (and left out of the bundle) or bundled, never both.
         Stream.runForEach((event) =>
-          Effect.uninterruptible(early(recovery, generation, event.data.inboxID)).pipe(
+          Effect.uninterruptible(early(recovery, generation, event.data.inboxID, options)).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.interrupt
@@ -589,6 +649,10 @@ const make = (options?: Options) =>
       Effect.gen(function* () {
         const child = recovery.childSessionID
         yield* admitted
+        // Review B1: a successor admitted while a stop of this session is in progress starts once that stop has
+        // finished, so the stop's native interrupt, which is session-wide, cannot reach it.
+        const stopping = intents.get(child)
+        if (stopping !== undefined && generation.value > stopping.epoch) yield* Deferred.await(stopping.done)
         // A run is sealed before its result is chosen, and joiners admitted before the seal are drained into it.
         const settle = jobs.seal(child, generation.value).pipe(Effect.andThen(quiesce(child)))
         // C-5: a failed drain is reported with its cause and the run's evidence; an interrupt stays a cancellation.
@@ -681,6 +745,14 @@ const make = (options?: Options) =>
               continue
             }
             if (attached.type === "joined") {
+              // Review B1: a follow-up never joins a run that a stop of this session is ending, since that run's
+              // answers would never come. It waits for the stop to finish, then joins or starts the successor.
+              const ending = intents.get(child)
+              if (ending !== undefined && attached.generation <= ending.epoch) {
+                yield* jobs.release(child, attached.generation)
+                yield* restore(Deferred.await(ending.done))
+                continue
+              }
               // Every exit releases the reservation exactly once, including a failed fence read (confirmation N1);
               // only a successful admission wakes the child, before the release, so a seal that waits for the
               // release also covers the wake.
@@ -690,7 +762,11 @@ const make = (options?: Options) =>
                   return yield* restore(input.admit)
                 }),
               )
-              if (Exit.isSuccess(exit)) yield* execution.wake(child)
+              // Review B1: a successor admitted during a stop of this session has not started: it starts once the stop
+              // has finished (`runOf`) and its first drain takes this input, so the follow-up wakes nothing now.
+              const stopping = intents.get(child)
+              const waiting = stopping !== undefined && attached.generation > stopping.epoch
+              if (Exit.isSuccess(exit) && !waiting) yield* execution.wake(child)
               yield* jobs.release(child, attached.generation)
               if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause)
               return {
@@ -758,12 +834,20 @@ const make = (options?: Options) =>
       yield* fork(
         accepted.outcome.pipe(
           Effect.flatMap((info) =>
-            deliver({ ...info, recovery, generation: accepted.generation, resume: options?.resume?.() }),
+            deliver({
+              ...info,
+              recovery,
+              generation: accepted.generation,
+              resume: options?.resume?.(),
+              held: options?.held,
+            }),
           ),
           Effect.ensuring(Effect.sync(() => observed.delete(id))),
+          // The global context drops the caller's span annotations; delivery is the parent session's work (#62806).
+          Effect.annotateSpans("session.id", recovery.parentSessionID),
         ),
       )
-      yield* watch(recovery, accepted.generation).pipe(
+      yield* watch(recovery, accepted.generation, options).pipe(
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.interrupt
@@ -806,6 +890,9 @@ const make = (options?: Options) =>
       const prepared = yield* recorded(recovery)
       const run = prepared.run
       const generation = { value: 0 }
+      // Review B5: the record's marks as they stand now, not as the caller read them: a restart may have marked the
+      // record since (`abandoned` for a held owner), and re-registration rewrites the durable record with these.
+      const marks = (yield* jobs.marks({ notificationID: background.notificationID })) ?? Job.recordMarks(background)
       const attached = yield* jobs
         .attach({
           id: background.id,
@@ -814,7 +901,7 @@ const make = (options?: Options) =>
           notificationID: background.notificationID,
           recovery: prepared.found.length === 0 ? recovery : { ...recovery, recovered: prepared.ids },
           background: true,
-          marks: Job.recordMarks(background),
+          marks,
           run: runOf(recovery, run, generation, Effect.void),
         })
         .pipe(Effect.setContext(context), Effect.uninterruptible)
@@ -1037,20 +1124,32 @@ const make = (options?: Options) =>
       // so nothing wakes the stopped owner during or after the walk.
       const intent = yield* lock.withPermit(
         Effect.gen(function* () {
+          // Review B1: a stop bound to one run does nothing once that run has ended, also when a successor now holds
+          // the session's slot.
+          if (input?.generation !== undefined) {
+            const current = yield* jobs.get(sessionID)
+            if (current?.type !== "subagent" || current.status !== "running" || current.generation !== input.generation)
+              return undefined
+          }
           const intent: Intent = {
             id: SessionMessage.ID.create(),
             cause: `stopped by a stop request to ${sessionID}`,
             epoch: yield* jobs.generations,
             records,
+            done: Deferred.makeUnsafe<void>(),
           }
           intents.set(sessionID, intent)
           return intent
         }),
       )
+      if (intent === undefined) return false
       return yield* Effect.gen(function* () {
         const own = yield* jobs.get(sessionID)
         const selected =
-          own?.status === "running" && own.type === "subagent" && (own.generation ?? 0) <= intent.epoch
+          own?.status === "running" &&
+          own.type === "subagent" &&
+          (own.generation ?? 0) <= intent.epoch &&
+          (input?.generation === undefined || own.generation === input.generation)
             ? own.generation
             : undefined
         if (selected !== undefined) yield* jobs.mark({ id: sessionID, generation: selected }, { cause: intent.cause })
@@ -1058,7 +1157,11 @@ const make = (options?: Options) =>
         // Audit F8: the stopped session's own execution is part of the closure the request waits for. It is captured
         // before the interrupt, so the wait never extends to a successor (second confirmation R2).
         const settles = yield* execution.closing(sessionID)
-        const interrupted = yield* execution.interrupt(sessionID, resume ? { resume: true } : undefined)
+        // A stop bound to a run that has meanwhile ended interrupts nothing natively (review B1).
+        const interrupted =
+          input?.generation !== undefined && selected === undefined
+            ? false
+            : yield* execution.interrupt(sessionID, resume ? { resume: true } : undefined)
         // The stopped session's own invocation ends with the stop, as the interrupt's settled hook already ends it when
         // the interrupt is accepted, also when its execution was already settling and the interrupt was not: its run
         // must not go on to drain input admitted before the stop (second confirmation R2). Queued input stays for a
@@ -1091,9 +1194,28 @@ const make = (options?: Options) =>
         Effect.ensuring(
           Effect.sync(() => {
             if (intents.get(sessionID) === intent) intents.delete(sessionID)
+            Deferred.doneUnsafe(intent.done, Exit.void)
           }),
         ),
       )
+    })
+
+    // ACF: CP-ocp-065 C-3. Upstream's job endpoint cancels a job by closing its scope. A subagent's job only awaits
+    // the child's execution, which the coordinator runs, so a plain cancel would report the helper cancelled while it
+    // goes on, and could settle its work before a stop's marks. The job is the helper's branch: it is stopped as the
+    // Stop endpoint stops it (its execution, the subagents and attached commands under it, the caller's notice).
+    const cancel: Interface["cancel"] = Effect.fn("SubagentJob.cancel")(function* (id) {
+      const job = yield* jobs.get(id)
+      // Review B1: one lookup decides. Nothing running under the id is a no-op, also when a helper starts there
+      // meanwhile: a later run is never cancelled by a request that did not see it.
+      if (job === undefined || job.status !== "running") return
+      if (job.type === "subagent" && Schema.is(SessionSchema.ID)(id)) {
+        // Bound to the run looked up here, so a successor that took the slot meanwhile runs on.
+        yield* stop(id, { generation: job.generation })
+        return
+      }
+      // Any other job, bound to the generation looked up here.
+      yield* jobs.cancel(id, job.generation === undefined ? undefined : { generation: job.generation })
     })
 
     // ACF: CP-ocp-122. The plain interrupt CP-ocp-117 Update 1 removed from `stop`, as a request of its own: no stop
@@ -1151,6 +1273,7 @@ const make = (options?: Options) =>
       command,
       recoverCommand,
       stop,
+      cancel,
       interrupt,
       zero,
       exhausted,
@@ -1160,6 +1283,7 @@ const make = (options?: Options) =>
         }),
       stopped: (sessionID) => stopped(sessionID),
       withDeliveryLock: (effect) => lock.withPermit(effect),
+      unwoken: Stream.fromPubSub(unwoken),
     })
   })
 

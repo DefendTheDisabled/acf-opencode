@@ -1,6 +1,6 @@
 export * as SessionRefusal from "./refusal.js"
 
-import { Media, Message } from "@opencode/ai"
+import { AssistantMessage, Media, type Message, SystemMessage, ToolMessage, UserMessage } from "@opencode/ai"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Effect, Schema } from "effect"
 import { isDeepStrictEqual, types } from "node:util"
@@ -38,6 +38,13 @@ export function undone(counts: Counts) {
     .join(", ")
 }
 
+// v2.4.3 split `Message` into one class per role; `Message` is now a schema value, not a class (ACF: CP-ocp-075).
+const roleMessage = (value: object) =>
+  value instanceof SystemMessage ||
+  value instanceof UserMessage ||
+  value instanceof AssistantMessage ||
+  value instanceof ToolMessage
+
 /** Defined copy domain, not Schema.make (which retains Message instances) or structuredClone (which loses them). */
 export function copy<T>(value: T, active = new Set<object>()): T {
   if (value === null || value === undefined || ["string", "number", "boolean"].includes(typeof value)) return value
@@ -56,7 +63,7 @@ export function copy<T>(value: T, active = new Set<object>()): T {
       }) as T
     if (Array.isArray(value)) return value.map((item) => copy(item, active)) as T
     const prototype = Object.getPrototypeOf(value)
-    if (!(value instanceof Message) && prototype !== Object.prototype && prototype !== null)
+    if (!roleMessage(value) && prototype !== Object.prototype && prototype !== null)
       throw new CopyError({ message: "Unsupported class in request content" })
     return Object.assign(
       Object.create(prototype),

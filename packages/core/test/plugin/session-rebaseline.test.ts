@@ -47,7 +47,7 @@ it.live("CP-ocp-094 Effect and Promise refreshInstructions: missing/not-ready, u
     calls.wake = 0
     calls.resume = 0
     const plugins = yield* Plugin.Service
-    const context = yield* PluginHost.make(plugins)
+    const context = yield* PluginHost.make(plugins, "test")
     const bus = yield* Bus.Service
     const database = yield* Database.Service
     const session = yield* context.session.create({ title: "Refresh API" })
@@ -99,7 +99,7 @@ it.live("CP-ocp-094 Effect and Promise refreshInstructions: missing/not-ready, u
 
 it.live("Promise cache invalidation is optional, forwards decoded input and awaits the host", () =>
   Effect.gen(function* () {
-    const context = yield* PluginHost.make(yield* Plugin.Service)
+    const context = yield* PluginHost.make(yield* Plugin.Service, "test")
     const started = yield* Deferred.make<void>()
     const released = yield* Deferred.make<void>()
     const seen: Array<{ sessionID: Session.ID; reason: string }> = []
@@ -144,7 +144,7 @@ it.live("Promise cache invalidation is optional, forwards decoded input and awai
 it.live("T14.11 S14 Effect decoded / Promise encoded snapshots and malformed-cursor reset", () =>
   Effect.gen(function* () {
     const plugins = yield* Plugin.Service
-    const context = yield* PluginHost.make(plugins)
+    const context = yield* PluginHost.make(plugins, "test")
     const bus = yield* Bus.Service
     const session = yield* context.session.create({ title: "S14 API" })
     yield* bus.publish(SessionEvent.Step.Started, {

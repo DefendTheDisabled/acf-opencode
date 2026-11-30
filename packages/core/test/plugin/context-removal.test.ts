@@ -1,7 +1,7 @@
 // CP-ocp-097 audit S-1: real configuration scan, supervisor, registry, resolver and handover writer.
 import { expect, setDefaultTimeout } from "bun:test"
 import path from "node:path"
-import { Deferred, Duration, Effect, Layer, LayerMap } from "effect"
+import { Deferred, Duration, Effect, Layer } from "effect"
 import { AcfContextEvent } from "@opencode/schema/acf-context-event"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -58,6 +58,8 @@ const npm = Layer.succeed(
     },
     check: () => Effect.succeed(false),
     update: (name) => Effect.succeed({ directory: "", name }),
+    follows: () => Effect.succeed(false),
+    reject: () => Effect.succeed(false),
     which: () => Effect.undefined,
   }),
 )
@@ -65,7 +67,7 @@ const instances = Layer.effect(
   LocationServiceMap.Service,
   Effect.gen(function* () {
     const watcher = yield* Watcher.Test
-    const map = yield* LayerMap.make((ref: Location.Ref) => Instance.layer(ref, { replacements: bindings }), {
+    const map = yield* LocationServiceMap.make((ref: Location.Ref) => Instance.layer(ref, { replacements: bindings }), {
       idleTimeToLive: Duration.infinity,
     })
     const bindings: LayerNode.Replacements = [

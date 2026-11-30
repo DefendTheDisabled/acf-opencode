@@ -2,7 +2,7 @@
 // after an ask, cold targets (sent to after a load; listed without one) and a target whose activation is held.
 import { beforeEach, describe, expect, test } from "bun:test"
 import path from "node:path"
-import { Deferred, Effect, Fiber, RcMap } from "effect"
+import { Deferred, Effect, Fiber } from "effect"
 import { InterlinkIdentity } from "@opencode/core/acf/interlink/identity"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
@@ -536,7 +536,7 @@ describe("native Interlink, permissions and targets", () => {
             })
             // The map itself, not the service's own probe, is the instrument here.
             const locations = yield* LocationServiceMap.Service
-            const built = RcMap.has(locations.rcMap, LocationServiceMap.canonical(coldWhere))
+            const built = locations.has(coldWhere)
             expect(yield* built).toBe(false)
             const listed = text(yield* call(a, "session_status", { mode: "active" }))
             expect(listed).toContain(`${target.id} · idle`)
@@ -576,7 +576,7 @@ describe("native Interlink, permissions and targets", () => {
           const refused = yield* call(a, "interlink", { sessionID: target.id, prompt: "no" })
           expect(text(refused)).toContain("Permission denied")
           const locations = yield* LocationServiceMap.Service
-          expect(yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(target.location))).toBe(false)
+          expect(yield* locations.has(target.location)).toBe(false)
         }),
       ),
     ),

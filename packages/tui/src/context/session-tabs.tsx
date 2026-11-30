@@ -229,6 +229,16 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
     ])
     const pending = (sessions: ReadonlySet<string>, session: string) =>
       sessions.size > 0 && family(session).some((id) => sessions.has(id))
+
+    // Where the viewed session's tab last sat. Another TUI sharing the tab list can close it while
+    // this one keeps showing the session; closing it here then still moves to a neighbour.
+    const currentTab = createMemo<{ sessionID: string; index: number } | undefined>((previous) => {
+      const sessionID = current()
+      if (!sessionID) return
+      const index = state().tabs.findIndex((tab) => tab.sessionID === sessionID)
+      if (index !== -1) return { sessionID, index }
+      if (previous?.sessionID === sessionID) return previous
+    })
     const status = (sessionID: string) => {
       if (plugin(sessionID))
         return {
@@ -434,7 +444,8 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
         scrollAnchors.delete(id)
         setExpandedGroups(id, undefined)
       })
-      const closed = closeSessionTab(state().tabs, target)
+      const known = currentTab()
+      const closed = closeSessionTab(state().tabs, target, known?.sessionID === target ? known.index : undefined)
       const selected = navigate && current() === target
       if (closed.tabs === state().tabs && !selected) return
       const previous = selected

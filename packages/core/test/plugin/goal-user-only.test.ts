@@ -10,7 +10,7 @@
  */
 import { describe, expect } from "bun:test"
 import { Effect, Layer, Option, Schema } from "effect"
-import { LanguageModel, type LLMRequest } from "@opencode/ai/effect"
+import { GENERATION_KEYS, LanguageModel, type GenerationOptionsFields, type LLMRequest } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -53,6 +53,7 @@ const it = testEffect(
       LayerNodePlatform.llmClient.replace(llmLayer),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
           resolve: () =>
             Effect.succeed(
               SessionRunnerModel.resolved(
@@ -89,7 +90,7 @@ describe("Q-AT user-only notes", () => {
       yield* sessions.wait(session.id)
       const generate = Effect.gen(function* () {
         const before = (yield* llm.requests()).length
-        expect(yield* sessions.generate({ sessionID: session.id, prompt: PROBE })).toBe("probe answer")
+        expect((yield* sessions.generate({ sessionID: session.id, prompt: PROBE })).text).toBe("probe answer")
         const requests = (yield* llm.requests()).slice(before)
         expect(requests).toHaveLength(1)
         return requests[0]!
@@ -150,13 +151,18 @@ const userOnly = (sessionID: Session.ID) => ({
 
 const content = (request: LLMRequest) => JSON.stringify({ system: request.system, messages: request.messages })
 
-/** The send-relevant request; headers and cache key are the same session's in every compared request. */
+/**
+ * The send-relevant request; headers and cache key are the same session's in every compared request. Upstream v2.4
+ * moved the sampling knobs from `request.generation` to the top level of the request; `generation` gathers them again.
+ */
 const sent = (request: LLMRequest) =>
   JSON.stringify({
     system: request.system,
     tools: request.tools,
     toolChoice: request.toolChoice,
-    generation: request.generation,
+    generation: Object.fromEntries(
+      [...GENERATION_KEYS].map((key) => [key, request[key as keyof GenerationOptionsFields]]),
+    ),
     providerOptions: request.providerOptions,
     messages: request.messages,
   })

@@ -224,6 +224,47 @@ describe("command output", () => {
   })
 })
 
+// The options of OpenCode's root command that take a value, read from the text of its commands.ts: those of the global
+// settings, which every command takes, and those the root command's head reaches, through its own params and the
+// helpers it names (a spread group of params, a function that builds an option) and theirs in turn. A helper that
+// Root does not name declares options for another command (a login, a server URL), wherever it sits in the file.
+function rootOptions(source: string) {
+  const declared = new Map<string, string>()
+  for (const part of source.split(/^(?=(?:export |declare )*(?:const|function) )/m)) {
+    const name = /^(?:export |declare )*(?:const|function) (\w+)/.exec(part)?.[1]
+    if (name) declared.set(name, part)
+  }
+  const root = declared.get("Root") ?? ""
+  const end = root.indexOf("commands: [")
+  if (end < 0) throw new Error("commands.ts has no top-level `const Root` with a `commands: [` list: read it again")
+  declared.delete("Root")
+  const settings = [...declared.values()].filter((part) => part.includes("GlobalFlag.Setting("))
+  const texts = [root.slice(0, end), ...settings]
+  for (const text of texts) {
+    // A name inside a string is not a reference to a helper.
+    for (const name of text.replace(/"(?:[^"\\]|\\.)*"/g, "").match(/[A-Za-z_]\w*/g) ?? []) {
+      const part = declared.get(name)
+      if (part && !texts.includes(part)) texts.push(part)
+    }
+  }
+  const long = new Set<string>()
+  const short = new Set<string>()
+  for (const text of texts) {
+    // Every option that is not Boolean takes a value, and a one-letter alias belongs to the option just before it.
+    // `Flag` must stand alone: GlobalFlag.Setting("print-logs") names a setting, not the option's type.
+    let takes = false
+    for (const match of text.matchAll(/(?<!\w)Flag\.withAlias\("(\w)"\)|(?<!\w)Flag\.([A-Z]\w*)\("([\w-]+)"/g)) {
+      if (match[1] !== undefined) {
+        if (takes) short.add(match[1])
+        continue
+      }
+      takes = match[2] !== "Boolean"
+      if (takes) long.add(match[3])
+    }
+  }
+  return { long: [...long].sort(), short: [...short].sort() }
+}
+
 describe("the command OpenCode reads from acf's arguments", () => {
   test("the first positional argument, after options and the values of OpenCode's root options that take one", () => {
     const cases: [string[], string | undefined][] = [
@@ -252,27 +293,70 @@ describe("the command OpenCode reads from acf's arguments", () => {
   // value, an `acf --that-option <value> upgrade` would otherwise get past the refusal.
   test("the root options that take a value are the ones OpenCode's command definitions give the root command", () => {
     const source = fs.readFileSync(path.join(import.meta.dir, "..", "..", "..", "packages", "cli", "src", "commands", "commands.ts"), "utf8")
-    const start = source.indexOf("const Root = Spec.make(")
-    const root = source.slice(start, source.indexOf("commands: [", start))
-    expect(start, "commands.ts defines Root").toBeGreaterThan(-1)
-    const long: string[] = []
-    const short: string[] = []
-    // Every flag that is not Boolean takes a value. The global settings are declared before Root, which uses them.
-    // `Flag` must stand alone: GlobalFlag.Setting("print-logs") names a setting, not the flag's type.
-    for (const text of [source.slice(0, start), root]) {
-      let valued = false
-      for (const match of text.matchAll(/(?<!\w)Flag\.withAlias\("(\w)"\)|(?<!\w)Flag\.([A-Z]\w*)\("([\w-]+)"/g)) {
-        if (match[1] !== undefined) {
-          if (valued) short.push(match[1])
-          continue
-        }
-        valued = match[2] !== "Boolean"
-        if (valued) long.push(match[3])
-      }
-    }
+    const found = rootOptions(source)
     const builtIn = ["log-level", "completions"]
-    expect([...new Set(long)].sort()).toEqual(internal.VALUED_LONG.filter((name) => !builtIn.includes(name)).sort())
-    expect([...new Set(short)].sort()).toEqual([...internal.VALUED_SHORT].sort())
+    expect(found.long).toEqual(internal.VALUED_LONG.filter((name) => !builtIn.includes(name)).sort())
+    expect(found.short).toEqual([...internal.VALUED_SHORT].sort())
+  })
+
+  // Declarations start at column 0 in this text, as they do in commands.ts: the scan splits the file there.
+  test("calibration: the scan reads the root command's options, wherever the helpers sit, and only those", () => {
+    const text = (above: string, inRoot: string, below: string) => `
+export const Server = GlobalFlag.Setting("server")({
+  flag: Flag.String("server").pipe(Flag.withDescription("Connect to a (remote) server"), Flag.optional),
+})
+${above}
+const Root = Spec.make("root", {
+  description: "A Root command that is not OtherParams",
+  params: {
+    ...RootParams,
+    directory: Argument.String("directory"),
+    continue: Flag.Boolean("continue").pipe(Flag.withAlias("c")),
+    session: Flag.String("session").pipe(Flag.withAlias("s"), Flag.optional),
+    ${inRoot}
+  },
+  commands: [
+    Spec.make("other", {
+      params: { ...OtherParams, method: Flag.String("method").pipe(Flag.withAlias("m")), url: urlFlag("A URL") },
+    }),
+  ],
+})
+${below}
+export const Commands = Root
+`
+    const helpers = `
+const RootParams = {
+  auto: Flag.Boolean("auto"),
+}
+const OtherParams = {
+  answer: Flag.String("answer"),
+}
+const urlFlag = (description: string) => Flag.String("url").pipe(Flag.withDescription(description))
+`
+    const cases: [string, string, string[], string[]][] = [
+      ["the root command's options", text(helpers, "", ""), ["server", "session"], ["s"]],
+      ["helpers below Root", text("", "", helpers), ["server", "session"], ["s"]],
+      [
+        "an option added to Root",
+        text(helpers, 'prompt: Flag.String("prompt"),', ""),
+        ["prompt", "server", "session"],
+        ["s"],
+      ],
+      [
+        "an option from a helper function",
+        text(helpers, 'url: urlFlag("x"),', ""),
+        ["server", "session", "url"],
+        ["s"],
+      ],
+      [
+        "an option added to a spread group",
+        text(helpers.replace('Boolean("auto")', 'String("mode")'), "", ""),
+        ["mode", "server", "session"],
+        ["s"],
+      ],
+      ["an option dropped from Root", text(helpers, "", "").replace(/^ {4}session: .*\n/m, ""), ["server"], []],
+    ]
+    for (const [name, source, long, short] of cases) expect(rootOptions(source), name).toEqual({ long, short })
   })
 })
 

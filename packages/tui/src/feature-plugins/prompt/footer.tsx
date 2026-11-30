@@ -34,7 +34,7 @@ export function PromptFooter(props: {
   const dimensions = useTerminalDimensions()
   const [liveHovered, setLiveHovered] = createSignal(false)
   const subagents = createMemo(() => {
-    if (!props.sessionID) return 0
+    if (!props.sessionID) return
     const count = props.context.data.session
       .family(props.sessionID)
       .filter((id) => id !== props.sessionID && props.context.data.session.status(id) === "running").length
@@ -64,8 +64,9 @@ export function PromptFooter(props: {
       cost > 0 ? money.format(cost) : undefined,
     ].filter((item): item is string => Boolean(item))
   })
+  const plainLive = createMemo(() => [subagents(), shells()].filter(Boolean).join(" · "))
   const live = createMemo(() =>
-    props.tree ? Boolean(subagents() || props.tree.shells || props.tree.terminals) : Boolean(subagents() || shells()),
+    props.tree ? Boolean(subagents() || props.tree.shells || props.tree.terminals) : Boolean(plainLive()),
   )
   const goal = createGoal(props.context, () => props.sessionID)
   // Prompt hints read as disabled while the session does not own input, e.g. while a side panel is focused.
@@ -109,9 +110,7 @@ export function PromptFooter(props: {
                     <Show when={shortcut("session.child.first")}>
                       {(value) => <span style={{ fg: props.context.theme.text.base }}>{value()} </span>}
                     </Show>
-                    <Show when={subagents()}>{(value) => <>{value()}</>}</Show>
-                    <Show when={subagents() && shells()}> · </Show>
-                    <Show when={shells()}>{(value) => <>{value()}</>}</Show>
+                    {plainLive()}
                   </text>
                 </box>
               </Show>

@@ -20,7 +20,17 @@ const full = { context: 1_050_000, input: 922_000, output: 128_000 }
 const setup = Effect.fn(function* (value: Credential.Value) {
   const catalog = yield* Provider.Service
   yield* catalog.transform((catalog) => {
-    for (const id of ["gpt-5.5", "gpt-5.6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-7"])
+    // ACF: gpt-6-astra backs the explicit-limit override tests below.
+    for (const id of [
+      "gpt-5.5",
+      "gpt-5.6-sol",
+      "gpt-6-luna",
+      "gpt-6-astra",
+      "gpt-6.1-sol",
+      "gpt-6.2-astra",
+      "gpt-7",
+      "gpt-7-astra",
+    ])
       catalog.models.update(Provider.ID.openai, Model.ID.make(id), (model) => {
         model.limit = full
       })
@@ -35,7 +45,7 @@ const setup = Effect.fn(function* (value: Credential.Value) {
   const credentials = yield* Credential.Service
   yield* credentials.create({ integrationID: Integration.ID.make("openai"), value })
   const plugin = yield* Plugin.Service
-  yield* OpenAIContextCapsPlugin.effect(yield* PluginHost.make(plugin))
+  yield* OpenAIContextCapsPlugin.effect(yield* PluginHost.make(plugin, "test"))
 })
 
 const limit = Effect.fn(function* (id: string) {
@@ -67,6 +77,8 @@ describe("OpenAIContextCapsPlugin", () => {
         expect(yield* limit("gpt-6.1-sol")).toEqual(current)
         expect(yield* limit("gpt-6.1-sol-fast")).toEqual(current)
         expect(yield* limit("gpt-7")).toEqual(current)
+        expect(yield* limit("gpt-6.2-astra")).toEqual(legacy)
+        expect(yield* limit("gpt-7-astra")).toEqual(legacy)
         expect(yield* limit("gpt-6.2-mini")).toEqual(legacy)
       }),
     )
@@ -80,7 +92,7 @@ describe("OpenAIContextCapsPlugin", () => {
         // Positive and confusable negative traverse the same active cap, before the real late config transform.
         expect(yield* limit("gpt-6-astra")).toEqual(legacy)
         const plugin = yield* Plugin.Service
-        yield* ConfigProviderPlugin.Plugin.effect(yield* PluginHost.make(plugin)).pipe(
+        yield* ConfigProviderPlugin.Plugin.effect(yield* PluginHost.make(plugin, "test")).pipe(
           Effect.provide(
             Config.testLayer([
               new Document({

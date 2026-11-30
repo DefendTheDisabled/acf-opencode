@@ -3,7 +3,7 @@
 // incremental path, and OpenAI Chat under an Anthropic cache format. Nothing leaves the process.
 import { describe, expect } from "bun:test"
 import { Effect, Layer, Stream } from "effect"
-import { ai, LLMRequest, Message } from "../../src/effect.js"
+import { ai, AssistantMessage, Message, UserMessage, type LLMRequest } from "../../src/effect.js"
 import {
   Auth,
   LLMClient,
@@ -27,7 +27,9 @@ const CODEX = "https://chatgpt.com/backend-api/codex"
 const codex = OpenAI.configure({ apiKey: "test", baseURL: CODEX }).responses("gpt-5.5")
 
 const row = (id: string, role: "user" | "assistant", text: string) =>
-  new Message({ id, role, content: [Message.text(text)] })
+  role === "user"
+    ? new UserMessage({ id, role, content: [Message.text(text)] })
+    : new AssistantMessage({ id, role, content: [Message.text(text)] })
 
 // The same history and request TTL in every arm. On the native Anthropic route `msg_a0` would be a movable endpoint.
 const first = ai.request({
@@ -149,9 +151,10 @@ const twoTurns = (keys?: ReadonlyArray<Key>) =>
     const options = (turn: number): StreamOptions =>
       keys === undefined ? { webSocket: socket.executor } : { webSocket: socket.executor, cacheAnchor: keys[turn] }
     const one = yield* LLMClient.generate(first, options(0)).pipe(Effect.provide(noHttp))
-    const second = LLMRequest.update(first, {
+    const second = {
+      ...first,
       messages: [...first.messages, one.message, row("msg_u2", "user", "Second")],
-    })
+    }
     yield* LLMClient.generate(second, options(1)).pipe(Effect.provide(noHttp))
     return { socket, second }
   })

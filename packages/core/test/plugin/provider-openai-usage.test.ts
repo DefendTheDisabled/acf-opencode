@@ -384,7 +384,7 @@ describe("CP-ocp-109 OpenAI usage", () => {
     Effect.gen(function* () {
       const fake = yield* serve(() => Response.json(reply()))
       const plugin = yield* Plugin.Service
-      const host = yield* PluginHost.make(plugin)
+      const host = yield* PluginHost.make(plugin, "test")
       const refreshed: string[] = []
       yield* host.integration.transform((editor) => {
         for (const id of ["chatgpt-headless", "chatgpt-token-sharing"])

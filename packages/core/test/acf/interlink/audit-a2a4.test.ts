@@ -17,6 +17,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
+import { noToolCalls } from "../../lib/tool"
 import {
   allow,
   asked,
@@ -59,6 +60,7 @@ const context = (sessionID: Session.ID, messageID: SessionMessage.ID, id: string
   agent: Agent.ID.make("principal"),
   id: Tool.CallID.make(id),
   progress: () => Effect.void,
+  tool: noToolCalls,
 })
 const clock = (base: Clock.Clock, millis: Effect.Effect<number>): Clock.Clock => ({
   currentTimeMillisUnsafe: () => base.currentTimeMillisUnsafe(),

@@ -681,6 +681,9 @@ describe("migrations", () => {
       expect(back.code).toBe(1)
       expect(back.out).toContain(`acf-rollback cannot return to v1.0.0-acf.1 (${commits.A.slice(0, 10)})`)
       expect(back.out).toContain("in the update to v1.1.0-acf.1")
+      // The older build is refused because it does not know the migrations, not because it could not start on them.
+      expect(back.out).toContain("and v1.0.0-acf.1 does not know them.")
+      expect(back.out).not.toContain("cannot open")
       expect(back.out).toContain("does not restore databases")
       expect(registration(h).pid).toBe(pidBefore)
       expect(h.records_("service-stop").length).toBe(stopsBefore)
@@ -701,6 +704,8 @@ describe("migrations", () => {
       const failed = await h.run(["apply", "--migrate", "--yes"])
       expect(failed.code, failed.out).toBe(3)
       expect(failed.out).toContain("fix forward")
+      expect(failed.out).toContain("and the build you had does not know them; fix forward")
+      expect(failed.out).not.toContain("cannot open")
       expect(serves(h, "A").length).toBe(servesOfA)
       expect(h.state().pending.phase).toBe("stopped-held")
       expect(h.ledger()).toEqual(MORE)
@@ -1662,7 +1667,7 @@ describe("review fixes", () => {
       expect(failed.code, failed.out).toBe(3)
       expect(failed.out).toContain("fix forward")
       expect(h.ledger()).toEqual(MORE)
-      // A build that cannot open the migrated database is refused at prepare; the held record keeps C.
+      // A build that does not know the migrations the database gained is refused at prepare; the held record keeps C.
       const other = await h.run(["prepare", "v1.0.0-acf.2", "--yes"])
       expect(other.code, other.out).toBe(1)
       expect(other.out).toContain("preparing a replacement in slot b")

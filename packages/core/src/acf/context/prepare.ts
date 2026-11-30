@@ -1,7 +1,7 @@
 export * as ContextPrepare from "./prepare.js"
 
 import { Context, Effect, Exit, Layer, Option } from "effect"
-import type { GenerationOptions, LLMRequest } from "@opencode/ai/effect"
+import type { LLMRequest } from "@opencode/ai/effect"
 import type { Boundary, FloorOutcome, PreRenderFacts, Reading, Sources } from "@opencode/plugin/effect/acf-context"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { makeLocationNode, tags } from "@opencode/util/effect/app-node"
@@ -175,25 +175,19 @@ export const make = Effect.fn("ContextPrepare.make")(function* (
         const cacheAnchor = Option.isSome(projected)
           ? resolveCacheAnchor(projected.value.cacheAnchor, request.messages, sources)
           : undefined
-        const current = request.generation
+        const current = request.maxTokens
         const separate = Option.isSome(projected) && projected.value.outputBudget === "separate"
         // A later fix of ignored agent.request.body must bind caps via model.limit.output or a wire override,
         // so they remain binding over this refit (CP-097 §17.38).
         const limit =
-          refit && figure > 0 && current?.maxTokens !== undefined
-            ? !carried && current.maxTokens === initial
+          refit && figure > 0 && current !== undefined
+            ? !carried && current === initial
               ? refit(figure, separate)
-              : Math.min(current.maxTokens, refit(figure, separate))
-            : current?.maxTokens
-        // These values are already validated; schema constructors would rebuild their request/stop arrays.
-        const fitted =
-          limit !== current?.maxTokens
-            ? Object.assign(Object.create(Object.getPrototypeOf(request)) as LLMRequest, request, {
-                generation: Object.assign(Object.create(Object.getPrototypeOf(current)) as GenerationOptions, current, {
-                  maxTokens: limit,
-                }),
-              })
-            : request
+              : Math.min(current, refit(figure, separate))
+            : current
+        // v2.4.3: `maxTokens` is a top-level request field. The spread keeps the messages array `project` saw, which
+        // owners use to match their captures at `prepared`.
+        const fitted: LLMRequest = limit !== current ? { ...request, maxTokens: limit } : request
         yield* input.refresh
         yield* ContextReadings.bind(db, {
           sessionID: facts.sessionID,

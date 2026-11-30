@@ -110,7 +110,10 @@ const layer = Layer.unwrap(
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(selected) }),
+        Layer.succeed(SessionRunnerModel.Service, {
+          select: () => Effect.succeed({ info: info(selected), variant: selected.ref.variant }),
+          resolve: () => Effect.succeed(selected),
+        }),
       ),
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([info(selected)]) })),
       ModelResolver.node.replace(Layer.mock(ModelResolver.Service, { resolveModel: () => Effect.succeed(selected) })),
@@ -244,7 +247,7 @@ testEffect(layer).effect(
         invalidations.length = 0
         const id = trial.session.id
         yield* sessions.prompt({ sessionID: id, text: "Apply the context edit", resume: false })
-        yield* runner.drain({ sessionID: id, force: false })
+        yield* runner.drain({ sessionID: id })
         expect(wire.primaries).toBe(2)
         expect(wire.sent).toHaveLength(3)
         expect(invalidations).toEqual([AcfContextEvent.Committed.type])

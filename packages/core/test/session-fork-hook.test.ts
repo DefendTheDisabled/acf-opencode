@@ -12,7 +12,7 @@
 
 import { describe, expect } from "bun:test"
 import { eq } from "drizzle-orm"
-import { Cause, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Logger, Scope } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Logger, Scope } from "effect"
 import type { SessionFork } from "@opencode/plugin/effect/session"
 import { Document, Info } from "@opencode/schema/config"
 import { ConfigExperimental } from "@opencode/schema/config/experimental"
@@ -20,7 +20,7 @@ import { Money } from "@opencode/schema/money"
 import { Shell } from "@opencode/schema/shell"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
-import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { EventTable } from "@opencode/core/event/sql"
@@ -30,6 +30,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import type { LocationServices } from "@opencode/core/location-services"
 import { Model } from "@opencode/core/model"
 import { Plugin } from "@opencode/core/plugin"
+import { ForkNoticePlugin } from "@opencode/core/plugin/fork-notice"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Project } from "@opencode/core/project"
 import { Provider } from "@opencode/core/provider"
@@ -40,7 +41,13 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionBlob } from "@opencode/core/session/blob"
 import { SessionProjector } from "@opencode/core/session/projector"
-import { BlobRefTable, BlobTable, SessionMessageTable, SessionPartTable, SessionTable } from "@opencode/core/session/sql"
+import {
+  BlobRefTable,
+  BlobTable,
+  SessionMessageTable,
+  SessionPartTable,
+  SessionTable,
+} from "@opencode/core/session/sql"
 import { SessionStored } from "@opencode/core/session/stored"
 import { SessionStore } from "@opencode/core/session/store"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -157,10 +164,14 @@ const boot = (ref: Location.Ref): LocationLayer =>
           ),
         ) as unknown as LocationLayer
       return Layer.mergeAll(
-        Config.testLayer([
+        // Upstream v2.4.3 reads media_blob through the flag registry (SessionBlob.enabledFor), which needs Flag
+        // as well as the Location's Config; Flag.testLayer provides both.
+        Flag.testLayer([
           new Document({
             type: "document",
-            info: new Info({ experimental: new ConfigExperimental.Info({ media_blob: probe.media.has(ref.directory) }) }),
+            info: new Info({
+              experimental: new ConfigExperimental.Info({ media_blob: probe.media.has(ref.directory) }),
+            }),
           }),
         ]),
         LayerNode.compile(LayerNode.group([PluginHooks.node, activation(ref)])),
@@ -184,7 +195,7 @@ const it = testEffect(
       LocationServiceMap.node.replace(
         Layer.effect(
           LocationServiceMap.Service,
-          LayerMap.make((ref: Location.Ref) => boot(ref)),
+          LocationServiceMap.make((ref: Location.Ref) => boot(ref)),
         ),
       ),
       SessionExecution.node.replace(SessionExecution.noopLayer),
@@ -419,7 +430,11 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
           .run()
           .pipe(Effect.orDie)
         // Real native events derive additional settled rows; the receipt must include them, not just the old three.
-        yield* bus.publish(SessionEvent.InstructionsUpdated, { sessionID: parent.id, delta: {}, text: "derived update" })
+        yield* bus.publish(SessionEvent.InstructionsUpdated, {
+          sessionID: parent.id,
+          delta: {},
+          text: "derived update",
+        })
         yield* bus.publish(SessionEvent.Execution.Succeeded, { sessionID: parent.id })
         const before = yield* messagesOf(session, parent.id)
         expect(before.map(label)).toEqual([...history.rows.map(label), "system", "idle"])
@@ -445,16 +460,22 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
           type: "assistant",
           content: [{ type: "tool", id: "fork_shot", state: { content: [{ type: "file", uri, mime: "image/png" }] } }],
         })
+        // v2.4.3: the fork copies a split parent's session_part rows itself (upstream's projectFork), rather than
+        // folding them into the copied row as ACF's earlier fork did, so the copy has its parts once, in its own rows.
         const stored = yield* db
           .select()
-          .from(SessionMessageTable)
-          .where(eq(SessionMessageTable.id, copied[1].id))
-          .get()
+          .from(SessionPartTable)
+          .where(eq(SessionPartTable.message_id, copied[1].id))
+          .all()
           .pipe(Effect.orDie)
         const hash = SessionBlob.hashBytes(bytes)
-        expect(stored?.data).toMatchObject({
-          content: [{ type: "tool", state: { content: [{ type: "file", uri: media ? SessionStored.ref(hash) : uri }] } }],
-        })
+        expect(stored).toMatchObject([
+          {
+            session_id: child.id,
+            ordinal: 0,
+            data: { type: "tool", state: { content: [{ type: "file", uri: media ? SessionStored.ref(hash) : uri }] } },
+          },
+        ])
         expect(yield* db.select({ hash: BlobTable.hash }).from(BlobTable).all().pipe(Effect.orDie)).toEqual(
           media ? [{ hash }] : [],
         )
@@ -465,7 +486,15 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
             .all()
             .pipe(Effect.orDie),
         ).toEqual(media ? [{ session: child.id, message: copied[1].id, hash }] : [])
-        expect(yield* db.select().from(SessionPartTable).all().pipe(Effect.orDie)).toEqual(parts)
+        // The parent's rows are never rewritten.
+        expect(
+          yield* db
+            .select()
+            .from(SessionPartTable)
+            .where(eq(SessionPartTable.session_id, parent.id))
+            .all()
+            .pipe(Effect.orDie),
+        ).toEqual(parts)
         expect(
           yield* db
             .select()
@@ -845,4 +874,44 @@ describe("Session.fork hook (CP-ocp-074 S11)", () => {
       expect((yield* messagesOf(session, child.id)).map(label)).toEqual(history.settled.map(label))
     }).pipe(Effect.provide(logs.layer))
   })
+  // ACF CP-ocp-060 on v2.4.3: upstream's internal fork notice runs on this hook in every session, as a stored event
+  // notice, so it is never the input of a turn nobody started (no wake that finds only it pending runs the model).
+  it.effect("ACF: the fork notice is a stored event notice, one per fork, keyed by the fork", () =>
+    Effect.gen(function* () {
+      const p = begin()
+      const session = yield* Session.Service
+      // The plugin's own body, on a host stand-in that forwards only what it uses.
+      const host = (hooks: PluginHooks.Interface) =>
+        ({
+          session: {
+            hook: (name: "fork", callback: (event: SessionFork) => Effect.Effect<void>) =>
+              hooks.register("session", name, callback),
+            synthetic: (input: Parameters<Session.Interface["synthetic"]>[0]) => session.synthetic(input),
+          },
+        }) as unknown as Parameters<typeof ForkNoticePlugin.Plugin.effect>[0]
+      p.plugin = (_, hooks) => ForkNoticePlugin.Plugin.effect(host(hooks)).pipe(Effect.asVoid, Effect.orDie)
+      const parent = yield* session.create({ location: A, title: "parent" })
+      yield* seed(session, parent.id)
+      const first = yield* session.fork({ sessionID: parent.id })
+      const second = yield* session.fork({ sessionID: parent.id })
+      const marker = (sessionID: Session.ID) => ({
+        producer: "opencode.fork-notice",
+        key: `fork:${sessionID}`,
+        kind: "event",
+      })
+      for (const fork of [first, second])
+        expect(yield* session.inbox(fork.id)).toMatchObject([
+          {
+            id: `msg_fork_notice_${fork.id}`,
+            type: "synthetic",
+            delivery: "steer",
+            payload: { description: "Fork notice", metadata: { stored_notice: marker(fork.id) } },
+          },
+        ])
+      // The parent gets none, and a repeated notice for the same fork is the waiting copy, not a second item.
+      expect(yield* session.inbox(parent.id)).toEqual([])
+      yield* session.synthetic({ sessionID: first.id, text: "again", metadata: { stored_notice: marker(first.id) } })
+      expect(yield* session.inbox(first.id)).toHaveLength(1)
+    }),
+  )
 })

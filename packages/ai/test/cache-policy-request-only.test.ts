@@ -20,7 +20,8 @@ const system = [
   { type: "text" as const, text: "Base agent" },
   { type: "text" as const, text: "Project instructions" },
 ]
-const only = (role: "user" | "assistant", text: string) => Message.make({ role, content: text, requestOnly: true })
+const only = (role: "user" | "assistant", content: string) =>
+  Message.make({ ...(role === "user" ? Message.user(content) : Message.assistant(content)), requestOnly: true })
 
 // Which messages carry an automatic hint on any content part.
 const marked = (request: { readonly messages: ReadonlyArray<Message> }) =>
@@ -36,7 +37,7 @@ describe("cache policy: request-only messages", () => {
         request([Message.user("durable user"), Message.assistant("durable reply"), only("user", "status notice")]),
       )
       expect(marked(applied)).toEqual([false, true, false])
-      expect(applied.tools[0]?.cache).toBeDefined()
+      expect(applied.tools[0]).toMatchObject({ cache: { type: "ephemeral" } })
       expect(applied.system.map((part) => part.cache !== undefined)).toEqual([true, true])
     }),
   )
@@ -60,7 +61,7 @@ describe("cache policy: request-only messages", () => {
     Effect.sync(() => {
       const applied = applyCachePolicy(request([only("user", "one"), only("user", "two")]))
       expect(marked(applied)).toEqual([false, false])
-      expect(applied.tools[0]?.cache).toBeDefined()
+      expect(applied.tools[0]).toMatchObject({ cache: { type: "ephemeral" } })
       expect(applied.system.map((part) => part.cache !== undefined)).toEqual([true, true])
     }),
   )
@@ -132,7 +133,7 @@ describe("cache policy: request-only messages", () => {
         // Control: without the flag the last message takes the boundary, as before.
         expect(
           marked(
-            applyCachePolicy(request(interior.map((message) => new Message({ ...message, requestOnly: undefined })))),
+            applyCachePolicy(request(interior.map((message) => Message.make({ ...message, requestOnly: undefined })))),
           ),
         ).toEqual([false, false, false, true])
       }),
@@ -174,9 +175,8 @@ describe("cache policy: request-only messages", () => {
     }),
   )
 
-  it.effect(
-    "T-8 full compile path: the flag survives sanitizing and tool-history rebuilding and never reaches the wire",
-    () =>
+  for (const flaggedRole of ["tool", "user"] as const)
+    it.effect(`T-8 full compile path: the ${flaggedRole} flag survives rebuilding and never reaches the wire`, () =>
       Effect.gen(function* () {
         const call = ToolCallPart.make({ id: "call_1", name: "t1", input: {} })
         const history = [
@@ -186,29 +186,36 @@ describe("cache policy: request-only messages", () => {
           Message.make({
             role: "tool",
             content: [ToolResultPart.make({ id: "call_1", name: "t1", result: { type: "text", value: "" } })],
-            requestOnly: true,
+            ...(flaggedRole === "tool" ? { requestOnly: true } : {}),
           }),
           // A lone surrogate makes the request sanitizer copy this message into a plain record.
-          only("user", "notice \uD800 end"),
+          flaggedRole === "user" ? only("user", "notice \uD800 end") : Message.user("notice \uD800 end"),
         ]
         const flagged = yield* compileRequest(request(history))
         const body = flagged.body as { messages: Array<{ role: string; content: Array<Record<string, unknown>> }> }
         const blocks = body.messages.flatMap((message) => message.content.map((part) => ({ role: message.role, part })))
         const cached = blocks.filter((block) => block.part.cache_control !== undefined)
         expect(cached).toHaveLength(1)
-        // The last durable message is the assistant turn; its last text part takes the boundary.
-        expect(cached[0]).toMatchObject({ role: "assistant", part: { type: "text", text: "calling" } })
+        // Each rebuild is the only cutoff in its case. Anthropic sends the tool result in a user turn.
+        expect(cached[0]).toMatchObject(
+          flaggedRole === "tool"
+            ? { role: "assistant", part: { type: "text", text: "calling" } }
+            : { role: "user", part: { type: "tool_result", tool_use_id: "call_1" } },
+        )
+        expect(blocks.find((block) => block.part.type === "tool_result")).toBeDefined()
+        expect(JSON.stringify(flagged.body)).toContain("(no tool output)")
+        expect(blocks.at(-1)?.part).toMatchObject({ type: "text", text: "notice \uFFFD end" })
         expect(JSON.stringify(flagged.body)).not.toContain("requestOnly")
 
-        // Control: the same history without the flags puts the boundary on the notice.
+        // Control: the same history without the flag puts the boundary on the notice.
         const plain = yield* compileRequest(
-          request(history.map((message) => new Message({ ...message, requestOnly: undefined }))),
+          request(history.map((message) => Message.make({ ...message, requestOnly: undefined }))),
         )
         const plainBody = plain.body as { messages: Array<{ content: Array<Record<string, unknown>> }> }
         const last = plainBody.messages.at(-1)!.content.at(-1)!
         expect(last.cache_control).toEqual({ type: "ephemeral" })
       }),
-  )
+    )
 
   it.effect("T-8b the flag does not reach an OpenAI Chat body either", () =>
     Effect.gen(function* () {

@@ -141,7 +141,7 @@ it.live("CP124 distinguishes direct registry versions/tags from a package alias 
 it.live("CP124 an SDK-tagged activation and Core base callers admit but do not own waiting notices", () =>
   Effect.gen(function* () {
     const f = yield* fixture()
-    const base = yield* PluginHost.make(f.plugins)
+    const base = yield* PluginHost.make(f.plugins, "test")
     expect(typeof base.session.withdrawNotice).toBe("undefined")
     const sent = input(f.session.id, "core")
     const injected = { ...sent, writer: { pluginID: "physical", source: f.pathA } }

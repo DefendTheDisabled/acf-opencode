@@ -1,9 +1,9 @@
 // CP-ocp-121, code audit A1, S1 and S2: when the User Task table becomes ready, what a reader woken by the first
-// changed event finds, and what a refused or repeated send leaves behind. Through the real graph; the cold cases use a
-// file-backed database so a restart reads what the first service wrote.
+// changed event finds, and what a refused, interrupted, or repeated send leaves behind. Through the real graph; the
+// restart cases use a file-backed database so a restart reads what the first service wrote.
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Deferred, Effect, Exit, Fiber } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { Agent } from "@opencode/core/agent"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
@@ -171,48 +171,103 @@ describe("CP-ocp-121 audit S2: a repeated call at the cap", () => {
   )
 })
 
-// S1: what the comments claim about the transaction helper. While another transaction holds this process's only
-// connection, an interrupted send waits for it to be released before it ends; it still writes nothing. (A wait on
-// another connection's lock ends promptly: test 16's lock-wait case in `user-tasks-cap.test.ts`.)
-describe("CP-ocp-121 audit S1: an interrupt while this process's connection is held", () => {
-  enabled.live("an interrupted send waits out the held connection, then ends with nothing written", () =>
+// S1: waiting for this process's connection is interruptible; BEGIN, COMMIT and ROLLBACK stay masked. The holder
+// reads through its own transaction, so we can inspect the database before releasing its connection. Release even
+// when the assertion fails: a pending send under the old mask must fail here, not time out during test teardown.
+const interruptWhileHeld = <A>(send: Effect.Effect<unknown>, read: Effect.Effect<A, never, Database.Service>) =>
+  Effect.gen(function* () {
+    const database = yield* Database.Service
+    const holding = yield* Deferred.make<void>()
+    const inspect = yield* Deferred.make<void>()
+    const snapshot = yield* Deferred.make<A>()
+    const release = yield* Deferred.make<void>()
+    return yield* Effect.gen(function* () {
+      const holder = yield* database.db
+        .transaction(
+          () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(holding, undefined)
+              yield* Deferred.await(inspect)
+              yield* Deferred.complete(snapshot, read)
+              yield* Deferred.await(release)
+            }),
+          { behavior: "immediate" },
+        )
+        .pipe(Effect.forkChild)
+      yield* Deferred.await(holding)
+      const sending = yield* send.pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.yieldNow
+      expect(sending.pollUnsafe()).toBeUndefined()
+      const stopping = yield* Fiber.interrupt(sending).pipe(Effect.forkChild({ startImmediately: true }))
+      expect((yield* Fiber.join(stopping).pipe(Effect.timeoutOption("1 second")))._tag).toBe("Some")
+      const stopped = yield* Fiber.await(sending)
+      expect(Exit.isFailure(stopped) && Cause.hasInterruptsOnly(stopped.cause)).toBe(true)
+      yield* Deferred.succeed(inspect, undefined)
+      const beforeRelease = yield* Deferred.await(snapshot)
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(holder)
+      return beforeRelease
+    }).pipe(Effect.ensuring(Deferred.succeed(inspect, undefined).pipe(Effect.andThen(Deferred.succeed(release, undefined)))))
+  })
+
+describe("CP-ocp-121 audit S1: Stop while waiting for this process's connection", () => {
+  enabled.live("a stopped send ends before the holder releases the connection and leaves no task", () =>
     withDir((dir) =>
       Effect.gen(function* () {
         const service = yield* AcfInterlink.Service
-        const database = yield* Database.Service
         const principal = yield* party(yield* location(dir, config()), "principal")
+        accepted(yield* userTask(principal, "Already sent"))
+        const before = yield* rows()
+        expect(before).toHaveLength(1)
         const messageID = yield* step(principal.session.id, principal.agent)
-        const holding = yield* Deferred.make<void>()
-        const release = yield* Deferred.make<void>()
-        const entered = yield* Deferred.make<void>()
-        const incumbent = yield* database.db
-          .transaction(() => Deferred.succeed(holding, undefined).pipe(Effect.andThen(Deferred.await(release))), {
-            behavior: "immediate",
-          })
-          .pipe(Effect.forkChild)
-        yield* Deferred.await(holding)
-        const contender = yield* Deferred.succeed(entered, undefined).pipe(
-          Effect.andThen(
+        expect(
+          yield* interruptWhileHeld(
             service.userTasks.send({
               ref: { sessionID: principal.session.id, messageID, callID: "call_permit" },
               identity: identity(principal.session),
               subject: "not written",
               perTurn: 3,
             }),
+            rows(),
           ),
-          Effect.forkChild,
+        ).toEqual(before)
+        expect(yield* rows()).toEqual(before)
+      }),
+    ),
+  )
+
+  enabled.live("a first send stopped before BEGIN leaves no table, readiness, or event; the next send works", () =>
+    withDir((dir) =>
+      Effect.gen(function* () {
+        const service = yield* AcfInterlink.Service
+        const principal = yield* party(yield* location(dir, config()), "principal")
+        const messageID = yield* step(principal.session.id, principal.agent)
+        const events: boolean[] = []
+        const off = yield* (yield* Bus.Service).listen((event) =>
+          changedEvent(event)
+            ? Effect.sync(() => {
+                events.push(service.userTasks.ready())
+              })
+            : Effect.void,
         )
-        yield* Deferred.await(entered)
-        yield* Effect.yieldNow
-        const stopping = yield* Fiber.interrupt(contender).pipe(Effect.forkChild({ startImmediately: true }))
-        yield* Effect.sleep("30 millis")
-        expect(stopping.pollUnsafe()).toBeUndefined()
-        yield* Deferred.succeed(release, undefined)
-        yield* Fiber.join(incumbent)
-        yield* Fiber.join(stopping)
-        expect(Exit.hasInterrupts(yield* Fiber.await(contender))).toBe(true)
-        expect(yield* tableExists("_acf_user_task")).toBe(false)
-        expect(service.userTasks.ready()).toBe(false)
+        yield* Effect.addFinalizer(() => off)
+        const state = Effect.gen(function* () {
+          return { table: yield* tableExists("_acf_user_task"), ready: service.userTasks.ready(), events: [...events] }
+        })
+        const empty = { table: false, ready: false, events: [] }
+        const input = {
+          ref: { sessionID: principal.session.id, messageID, callID: "call_cold_permit" },
+          identity: identity(principal.session),
+          subject: "First task",
+          perTurn: 3,
+        }
+        expect(yield* interruptWhileHeld(service.userTasks.send(input), state)).toEqual(empty)
+        expect(yield* state).toEqual(empty)
+        expect(yield* service.userTasks.send(input)).toMatchObject({ type: "sent", repeated: false })
+        expect(yield* state).toEqual({ table: true, ready: true, events: [true] })
+        expect((yield* rows()).map((row) => ({ call: row.sender_call, subject: row.subject, state: row.state }))).toEqual([
+          { call: input.ref.callID, subject: input.subject, state: "open" },
+        ])
       }),
     ),
   )

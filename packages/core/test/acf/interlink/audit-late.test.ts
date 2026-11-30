@@ -71,7 +71,7 @@ for (const kind of ["message", "task", "start"] as const)
             Effect.gen(function* () {
               const a = yield* party(yield* where(aDir, asking), "principal")
               const b = yield* party(yield* where(bDir, on), "principal")
-              expect((yield* a.registry.snapshot([])).definitions.map((tool) => tool.name)).toContain("interlink")
+              expect((yield* a.registry.snapshot()).definitions.map((tool) => tool.name)).toContain("interlink")
               const input =
                 kind === "start"
                   ? { kind: "task", target_project: bDir, agent: "principal", prompt: "after permission" }

@@ -49,6 +49,7 @@ export const groupNames = {
   "server.integration": "integration",
   "server.websearch": "websearch",
   "server.usage": "usage",
+  "server.flag": "flag",
   "server.credential": "credential",
   "server.form": "form",
   "server.permission": "permission",
@@ -89,19 +90,60 @@ export const clientAlias = (alias: { readonly from: ReadonlyArray<string> }) => 
 export const clientNamespace = (endpoint: { readonly path: string }) =>
   endpoint.path === "/api/experimental" || endpoint.path.startsWith("/api/experimental/") ? "experimental" : undefined
 
+// The client paths that shipped before experimental methods moved under `client.experimental`. Each keeps a
+// deprecated alias until the next minor. Frozen: endpoints added since never had another path.
+export const deprecatedClientPaths = new Set([
+  "config.update",
+  "file.unwatch",
+  "file.watch",
+  "file.write",
+  "generate.decisions",
+  "generate.image",
+  "generate.text",
+  "integration.wellknown.add",
+  "mcp.add",
+  "mcp.client.token",
+  "mcp.connect",
+  "mcp.disconnect",
+  "mcp.remove",
+  "migration.v1.status",
+  "session.export",
+  "session.import",
+  "session.instructions.entry.list",
+  "session.instructions.entry.put",
+  "session.instructions.entry.remove",
+  "session.log",
+  "session.skill",
+  "session.stats",
+  "session.wait",
+  "usage.limits",
+  "voice.models",
+  "voice.session",
+  // ACF: these experimental methods shipped in acf.1's clients with an alias at the stable path too; keep the alias.
+  "permission.temporary",
+  "permission.temporary.list",
+  "permission.temporary.remove",
+  "session.contextStatus",
+  "usage.subscription",
+])
+
 export const promiseOmitEndpoints = new Set([
   "pty.connect",
   "persistentPty.connect",
   "mcp.client",
+  "machine.link",
   "generate.textLegacy",
 ])
 export const effectOmitEndpoints = new Set([
   "fs.read",
   "fs.write",
   "media.get",
+  "blob.get",
   "artifacts.view",
+  "skill.file",
   "pty.connect",
   "persistentPty.connect",
   "mcp.client",
+  "machine.link",
   "generate.textLegacy",
 ])

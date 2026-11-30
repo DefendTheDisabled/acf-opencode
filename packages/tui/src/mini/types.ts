@@ -111,6 +111,7 @@ export type RunAgent = {
   id: string
   name: string
   description?: string
+  color?: string
   mode: "subagent" | "primary" | "all"
   hidden: boolean
   model?: ProfileModel
@@ -210,7 +211,9 @@ export type ScrollbackOptions = {
   suppressBackgrounds?: boolean
   shellOutput?: boolean
   mono?: boolean
-  roleProfiles?: boolean
+  roleProfiles?: boolean // ACF: concise subagent labels are a role-catalog display feature.
+  // The session.markdown setting; defaults to rendered.
+  markdown?: "source" | "rendered"
 }
 
 type ToolCodeSnapshot = {
@@ -330,7 +333,7 @@ export type FooterSubagentTab = {
   label: string
   description: string
   status: "running" | "completed" | "cancelled" | "error"
-  background?: boolean
+  background?: boolean // ACF: a running call may still be blocking its caller.
   /**
    * ACF: CP-ocp-122. The parent's latest call on this subagent: `waited` while the call runs (it ends with the parent's
    * interrupt), `outlasting` once it returned while the subagent ran on. Unset without such a call.

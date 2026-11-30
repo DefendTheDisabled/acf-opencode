@@ -1,6 +1,6 @@
 export * as ContextOverflow from "./overflow.js"
 
-import { AIError, isContextOverflowFailure, type ProviderErrorEvent } from "@opencode/ai/effect"
+import { AIError, isContextOverflowFailure } from "@opencode/ai/effect"
 
 // Each grammar comes from packages/ai/test/provider-error.test.ts:11-19.
 // The comma-bearing grammar is that file's literal Prompt-has fixture, not a new overflow classifier.
@@ -23,8 +23,10 @@ export const counts = (
   rejected: unknown,
   window: number,
 ): { readonly input: number; readonly limit: number; readonly unit: "tokens" } | undefined => {
-  if (!isContextOverflowFailure(rejected)) return
-  const message = rejected instanceof AIError ? rejected.reason.message : (rejected as ProviderErrorEvent).message
+  // v2.4.3: a provider error reaches the runner as an AIError failure; upstream #60812 removed the provider-error
+  // stream event, which this also accepted.
+  if (!(rejected instanceof AIError) || !isContextOverflowFailure(rejected)) return
+  const message = rejected.reason.message
   for (const pattern of pairs) {
     const match = pattern.exec(message)
     if (!match) continue

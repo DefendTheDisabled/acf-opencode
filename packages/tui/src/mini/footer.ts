@@ -245,6 +245,7 @@ export class RunFooter implements FooterApi {
       roleProfiles: () => roleProfiles(this.agents()),
       mono: this.miniSettings().mono,
       imagePreview: this.options.tuiConfig.session?.image_preview,
+      markdown: this.options.tuiConfig.session?.markdown,
     })
   }
 
@@ -372,6 +373,7 @@ export class RunFooter implements FooterApi {
               onFormCancel: footer.handleFormCancel,
               onCycle: footer.handleCycle,
               onInterrupt: footer.handleInterrupt,
+              // ACF: keep the blocking-to-async action on the retained delegation contract.
               onBackground: options.onBackground,
               onQueuedPromptAction: options.onQueuedPromptAction,
               onEditorOpen: (input) => {

@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test"
-import type { SessionMessageAssistant, SessionMessageInfo, ShellInfo } from "@opencode/client/promise"
+import type { JobInfo, SessionMessageAssistant, SessionMessageInfo, ShellInfo } from "@opencode/client/promise"
 import { timelinePresets } from "@opencode/session-ui/timeline/detail"
 import { createTwoFilesPatch } from "diff"
 import { readSessionDraftText } from "../utils/drafts"
@@ -250,7 +250,7 @@ test.describe("static projection", () => {
       "aria-label",
       "Used 2 Patch, Read",
     )
-    await expect(page.locator('[data-timeline-spacing="tool"]')).toHaveCSS("padding-top", "8px")
+    await expect(page.locator('[data-timeline-spacing="tool"]')).toHaveCSS("padding-top", "16px")
   })
 })
 
@@ -705,45 +705,6 @@ test("holds undelivered input still while live status above it comes and goes", 
   await expect.poll(lane).toBe(36)
 })
 
-test("jumps from a finished shell's notice to its call", async ({ page }) => {
-  await setupTimeline(page, {
-    settings: { timelineDetail: detailed },
-    sessionMessages: [
-      userMessage(),
-      assistantMessage([
-        ...searches(0, 2),
-        toolPart(
-          "prt_notice_shell",
-          "shell",
-          "completed",
-          { command: "bun serve.ts" },
-          { output: "listening", metadata: { shellID: "shell_notice" } },
-        ),
-        ...searches(2, 2),
-        textPart("prt_notice_notes", notes("Later", 80)),
-      ]),
-      {
-        id: "msg_shell_finished",
-        type: "synthetic",
-        text: '<shell id="shell_notice" state="completed" command="bun serve.ts">\nlistening\n</shell>',
-        description: "bun serve.ts",
-        metadata: { source: "shell", shellID: "shell_notice", state: "completed" },
-        time: { created: 1700000003000 },
-      },
-    ],
-  })
-
-  const notice = page.getByRole("button", { name: /^Shell finished/ })
-  const shellTrigger = page.locator('[data-timeline-part-id="prt_notice_shell"] [data-slot="collapsible-trigger"]')
-
-  await expect(notice).toBeInViewport()
-  await expect(shellTrigger).toHaveCount(0)
-  await notice.click()
-
-  await expect(shellTrigger).toHaveAttribute("aria-expanded", "true")
-  await expect(shellTrigger).toBeInViewport()
-})
-
 test.describe("Working", () => {
   test("shows Working between busy and reasoning states", async ({ page }) => {
     const timeline = await setupTimeline(page, {
@@ -953,7 +914,7 @@ test.describe("Working", () => {
 
       const trigger = page
         .locator('[data-component="collapsed-tool-group"]')
-        .getByRole("button", { name: "Used 2 Shell", exact: true, includeHidden: true })
+        .getByRole("button", { name: "Used 2 Shell", exact: true })
 
       await expect(trigger).toHaveAttribute("aria-expanded", "false")
       await expect(working).toBeVisible()
@@ -1039,11 +1000,22 @@ test("grows a streaming row without a ResizeObserver loop error", async ({ page 
   expect(await page.evaluate(() => document.documentElement.dataset.resizeObserverLoops)).toBeUndefined()
 })
 
-test.describe("background shortcut", () => {
-  test("offers a standalone running subagent to the background with Ctrl+B", async ({ page }) => {
-    await setupTimeline(page, {
+test.describe("background work", () => {
+  test("releases a standalone blocking subagent with Ctrl+B and keeps its running child", async ({ page }) => {
+    const childID = "ses_running_child"
+    const timeline = await setupTimeline(page, {
       settings: { timelineDetail: { ...detailed, subagents: { placement: "separate" } } },
       sessionMessages: [user, runningSubagent()],
+      sessions: [
+        session(),
+        session({
+          id: childID,
+          parentID: sessionID,
+          title: "Inspect code",
+          metadata: { subagent_call: { messageID: completed.id, callID: "call_subagent" } },
+        }),
+      ],
+      sessionStatus: { [sessionID]: { type: "busy" }, [childID]: { type: "busy" } },
     })
     const card = page.locator('[data-component="task-tool-card"]')
     await expect(card).toContainText("Inspect code")
@@ -1062,7 +1034,117 @@ test.describe("background shortcut", () => {
         return { aligned: Math.abs(cardBox.x - hintBox.x) < 2, ordered: cardBox.y < hintBox.y }
       })
       .toEqual({ aligned: true, ordered: true })
+
+    // ACF: even when its child is already listed, the pending row targets its original timeline until ID progress.
+    await page.getByRole("button", { name: "1 subagent", exact: true }).click()
+    const pending = page.getByRole("menuitem", { name: /Inspect code/ })
+    await pending.hover()
+    await expect(pending.locator('[data-slot="session-activity-stop"]')).toHaveCount(0)
+    await expect(pending.locator('[data-slot="session-activity-elapsed"]')).toBeVisible()
+    await pending.click()
+    await expect(page.getByRole("menu")).toHaveCount(0)
+    await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
+
     await expectBackgroundRequest(page)
+    await timeline.transport.send({
+      id: "evt_subagent_released",
+      created: 3,
+      type: "session.tool.success",
+      durable: { aggregateID: sessionID, seq: 0, version: 2 },
+      data: {
+        sessionID,
+        assistantMessageID: completed.id,
+        id: "call_subagent",
+        executed: true,
+        content: [{ type: "text", text: "The subagent continues asynchronously." }],
+        metadata: { sessionID: childID, status: "running", receipt: "released" },
+      },
+    })
+    await expect(hint).toHaveCount(0)
+    await expect(card).toContainText("Inspect code (background)")
+    await expect(card.locator('[data-component="session-progress-indicator-v2"]')).toBeVisible()
+  })
+
+  test("uses only branch Stop for an idle child while other jobs stay independent", async ({ page }) => {
+    const childID = "ses_job_backed_child"
+    const timeline = await setupTimeline(page, {
+      sessions: [session(), session({ id: childID, parentID: sessionID, title: "Job-backed child" })],
+      sessionStatus: { [sessionID]: { type: "idle" }, [childID]: { type: "idle" } },
+    })
+
+    const time = { started: 1 }
+    const jobs: JobInfo[] = [
+      {
+        kind: "subagent",
+        id: "subagent-job",
+        sessionID,
+        childSessionID: childID,
+        status: "running",
+        agent: "explore",
+        description: "Job-backed child",
+        time,
+      },
+      {
+        kind: "shell",
+        id: "shell-job",
+        sessionID: childID,
+        status: "running",
+        shellID: "shell",
+        command: "test",
+        time,
+      },
+      { kind: "codemode", id: "script-job", sessionID: childID, status: "running", time },
+    ]
+    for (const info of jobs) {
+      await timeline.transport.send({
+        id: `evt_job_${info.id}`,
+        created: 1,
+        type: "experimental.job.updated",
+        location: { directory },
+        data: { info },
+      })
+    }
+
+    const branch = await holdRoute(page, new RegExp(`/api/session/${childID}/interrupt(\\?|$)`), { method: "POST" })
+    const generic: string[] = []
+    await page.route(/\/api\/experimental\/job\/[^/]+\/cancel(\?|$)/, async (route) => {
+      if (route.request().method() !== "POST") return route.fallback()
+
+      generic.push(new URL(route.request().url()).pathname)
+      await route.fulfill({ status: 204, headers: { "access-control-allow-origin": "*" } })
+    })
+
+    await page.getByRole("button", { name: "1 subagent", exact: true }).click()
+    const row = page.getByRole("menuitem", { name: /Job-backed child/ })
+    const stop = row.getByRole("button", { name: "Interrupt subagent", exact: true })
+    await row.hover()
+    await stop.click()
+    try {
+      await branch.arrived
+      await expect(stop).toHaveAttribute("aria-busy", "true")
+      expect(generic).toEqual([])
+    } finally {
+      branch.release()
+    }
+    await expect(stop).not.toHaveAttribute("aria-busy")
+    expect(branch.requests).toHaveLength(1)
+    expect(generic).toEqual([])
+  })
+
+  test("reveals the grouped blocking call from a pending activity row without navigating", async ({ page }) => {
+    await setupTimeline(page, {
+      settings: { timelineDetail: { ...detailed, subagents: { placement: "grouped" } } },
+      sessionMessages: [user, runningSubagent()],
+    })
+
+    const call = page.locator('[data-timeline-part-ids="call_subagent"]')
+    const group = call.locator(':scope > [data-component="collapsible"] > [data-slot="collapsible-trigger"]')
+    await expect(group).toHaveAttribute("aria-expanded", "false")
+    await page.getByRole("button", { name: "1 subagent", exact: true }).click()
+    await page.getByRole("menuitem", { name: /Inspect code/ }).click()
+    await expect(page).toHaveURL(new RegExp(`/session/${sessionID}$`))
+    await expect(group).toHaveAttribute("aria-expanded", "true")
+    await expect(call.locator('[data-component="task-tool-card"]')).toBeInViewport()
   })
 
   for (const name of ["read", "shell"] as const) {
@@ -1155,7 +1237,9 @@ test.describe("background shortcut", () => {
       const capsule = page.getByRole("button", { name: "1 shell", exact: true, includeHidden: true })
       const list = page.getByRole("menu", { name: "1 shell", exact: true })
       const closed = (await capsule.boundingBox())!
-      const inset = (await capsule.locator("svg").boundingBox())!.x - closed.x
+
+      const inset =
+        (await capsule.locator('[data-component="session-progress-indicator-v2"]').boundingBox())!.x - closed.x
 
       await capsule.click()
       // Right placement shares the capsule's end edge and mirrors its inset there; centre placement shares its centre.
@@ -1186,7 +1270,7 @@ test.describe("background shortcut", () => {
   }) => {
     const childID = "ses_background_stale_call"
 
-    // As after a lost completion notice: the call still reads running, while the child session has finished.
+    // The call records the launch; the child can finish without changing that metadata.
     const timeline = await setupTimeline(page, {
       settings: { timelineDetail: detailed },
       sessionMessages: [
@@ -1203,7 +1287,7 @@ test.describe("background shortcut", () => {
               name: "subagent",
               state: {
                 status: "completed",
-                input: { description: "Stale task", agent: "explore", background: true },
+                input: { description: "Stale task", agent: "explore" },
                 content: [{ type: "text", text: "working" }],
                 metadata: { sessionID: childID, status: "running" },
               },
@@ -1226,9 +1310,9 @@ test.describe("background shortcut", () => {
     await expect(capsule).toHaveCount(0)
   })
 
-  test("separates blocking and already-backgrounded work into two rows", async ({ page }) => {
+  test("shows the shortcut for blockers and lists both modes of subagent activity in the capsule", async ({ page }) => {
     const backgroundID = "ses_background_existing"
-    const blockingID = "ses_background_blocking"
+    const waitingID = "ses_blocking_existing"
 
     const timeline = await setupTimeline(page, {
       settings: { timelineDetail: detailed },
@@ -1242,18 +1326,6 @@ test.describe("background shortcut", () => {
           content: [
             {
               type: "tool",
-              id: "call_backgrounded",
-              name: "subagent",
-              state: {
-                status: "completed",
-                input: { description: "Background task", agent: "explore" },
-                content: [{ type: "text", text: "working" }],
-                metadata: { sessionID: backgroundID, status: "running" },
-              },
-              time: { created: 2, completed: 3 },
-            },
-            {
-              type: "tool",
               id: "call_shell_backgrounded",
               name: "shell",
               state: {
@@ -1261,6 +1333,18 @@ test.describe("background shortcut", () => {
                 input: { command: "sleep 120" },
                 content: [{ type: "text", text: "working" }],
                 metadata: { shellID: "shell_backgrounded", status: "running" },
+              },
+              time: { created: 2, completed: 3 },
+            },
+            {
+              type: "tool",
+              id: "call_backgrounded",
+              name: "subagent",
+              state: {
+                status: "completed",
+                input: { description: "Background task", agent: "explore" },
+                content: [{ type: "text", text: "working" }],
+                metadata: { sessionID: backgroundID, status: "running" },
               },
               time: { created: 2, completed: 3 },
             },
@@ -1275,13 +1359,20 @@ test.describe("background shortcut", () => {
           content: [
             {
               type: "tool",
-              id: "call_blocking",
+              id: "call_waiting",
               name: "subagent",
               state: {
                 status: "running",
-                input: { description: "Foreground task", agent: "build" },
-                metadata: { sessionID: blockingID },
+                input: { description: "Blocking task", agent: "explore" },
+                metadata: { sessionID: waitingID, status: "running" },
               },
+              time: { created: 4 },
+            },
+            {
+              type: "tool",
+              id: "call_blocking",
+              name: "shell",
+              state: { status: "running", input: { command: "sleep 10" }, metadata: { shellID: "shell_blocking" } },
               time: { created: 4 },
             },
           ],
@@ -1291,39 +1382,33 @@ test.describe("background shortcut", () => {
       sessions: [
         session(),
         session({ id: backgroundID, parentID: sessionID, title: "Background task", agent: "explore" }),
-        session({ id: blockingID, parentID: sessionID, title: "Foreground task", agent: "build" }),
+        session({ id: waitingID, parentID: sessionID, title: "Blocking task", agent: "explore" }),
       ],
       sessionStatus: {
         [sessionID]: { type: "busy" },
         [backgroundID]: { type: "busy" },
-        [blockingID]: { type: "busy" },
+        [waitingID]: { type: "busy" },
       },
+      shellCommands: [
+        { id: "shell_backgrounded", command: "sleep 120" },
+        { id: "shell_blocking", command: "sleep 10" },
+      ].map((shell) => ({
+        ...shell,
+        status: "running" as const,
+        cwd: directory,
+        shell: "bash",
+        file: `/tmp/${shell.id}.out`,
+        metadata: { sessionID },
+        time: { started: 2 },
+      })),
     })
 
-    await timeline.transport.send({
-      id: "evt_background_shell_created",
-      created: 3,
-      type: "shell.created",
-      location: { directory },
-      data: {
-        info: {
-          id: "shell_backgrounded",
-          status: "running",
-          command: "sleep 120",
-          cwd: directory,
-          shell: "bash",
-          file: "/tmp/background.out",
-          metadata: { sessionID },
-          time: { started: 2 },
-        },
-      },
-    })
     const backgroundCard = page.locator('[data-timeline-part-id="call_backgrounded"]')
-    const blockingCard = page.locator('[data-timeline-part-id="call_blocking"]')
+    const waitingCard = page.locator('[data-timeline-part-id="call_waiting"]')
     await expect(backgroundHint(page)).toBeVisible()
     await expect(backgroundCard).toContainText("Background task (background)")
-    await expect(blockingCard).toContainText("Foreground task")
-    await expect(blockingCard).not.toContainText("(background)")
+    await expect(waitingCard).toContainText("Blocking task")
+    await expect(waitingCard).not.toContainText("(background)")
 
     const used = page
       .locator('[data-timeline-part-ids="call_shell_backgrounded"]')
@@ -1331,18 +1416,18 @@ test.describe("background shortcut", () => {
 
     await expect(used).toHaveText(/^Used\s*1\s*Shell$/)
     await expect(used).toHaveAttribute("aria-expanded", "false")
-    const activity = page.getByRole("button", { name: "2 subagents · 1 shell", exact: true })
-    const list = page.getByRole("menu", { name: "2 subagents · 1 shell", exact: true })
+    const summary = "2 subagents · 1 shell"
+    const list = page.getByRole("menu", { name: summary, exact: true })
     // The open menu hides the rest of the page from the accessibility tree, the capsule included.
-    const capsule = page.getByRole("button", { name: "2 subagents · 1 shell", exact: true, includeHidden: true })
-    const label = capsule.getByText("2 subagents · 1 shell", { exact: true })
-    const glyph = await capsule.locator("svg").boundingBox()
+    const capsule = page.getByRole("button", { name: summary, exact: true, includeHidden: true })
+    const label = capsule.getByText(summary, { exact: true })
+    const glyph = await capsule.locator('[data-component="session-progress-indicator-v2"]').boundingBox()
     const text = await label.boundingBox()
     const inset = glyph!.x - (await capsule.boundingBox())!.x
 
-    await activity.click()
+    await capsule.click()
     await expect(list.locator('[data-slot="menu-v2-group-label"], [data-slot="menu-v2-separator"]')).toHaveCount(0)
-    await expect(list.getByText("2 subagents · 1 shell", { exact: true })).toHaveCount(0)
+    await expect(list.getByText(summary, { exact: true })).toHaveCount(0)
     await expect(label).toBeVisible()
 
     // The panel opens above the capsule on its grid: row glyphs on the capsule's glyph, names and commands on its
@@ -1357,7 +1442,7 @@ test.describe("background shortcut", () => {
             const content = item.querySelector('[data-slot="menu-v2-item-content"]')
 
             return [
-              content?.querySelector(":scope > svg")?.getBoundingClientRect().left ?? NaN,
+              content?.querySelector(":scope > :first-child")?.getBoundingClientRect().left ?? NaN,
               content?.querySelector(":scope > span:not([data-slot])")?.getBoundingClientRect().left ?? NaN,
               item.querySelector('[data-slot="session-activity-elapsed"]')?.getBoundingClientRect().right ?? NaN,
             ]
@@ -1378,7 +1463,7 @@ test.describe("background shortcut", () => {
       .toBe(true)
     await expect(list.getByRole("menuitem")).toHaveText([
       // The fixture starts every task near the epoch, so each row ends with an hours-long run time.
-      /^Build\s*Foreground task\d+h \d{2}m$/,
+      /^Explore\s*Blocking task\d+h \d{2}m$/,
       /^Explore\s*Background task\d+h \d{2}m$/,
       /^sleep 120\d+h \d{2}m$/,
     ])
@@ -1390,69 +1475,85 @@ test.describe("background shortcut", () => {
 
     const interrupt = page.waitForRequest(
       (request) =>
-        request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${blockingID}/interrupt`,
+        request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${backgroundID}/interrupt`,
     )
 
-    const foreground = list.getByRole("menuitem", { name: /Foreground task/ })
+    const subagent = list.getByRole("menuitem", { name: /Background task/ })
 
-    await foreground.hover()
-    await foreground.getByRole("button", { name: "Interrupt subagent", exact: true }).click()
+    await subagent.hover()
+    await subagent.getByRole("button", { name: "Interrupt subagent", exact: true }).click()
     await interrupt
     await expect(list).toBeVisible()
 
-    const kill = page.waitForRequest(
-      (request) => request.method() === "DELETE" && new URL(request.url()).pathname === "/api/shell/shell_backgrounded",
-    )
+    const kill = await holdRoute(page, /\/api\/shell\/shell_backgrounded(\?|$)/, { method: "DELETE" })
+    const shellRow = list.getByRole("menuitem", { name: /sleep 120/ })
 
-    await list.getByRole("menuitem", { name: /sleep 120/ }).hover()
+    await shellRow.hover()
     await page.keyboard.press("Delete")
-    await kill
+    await kill.arrived
+    // A second Delete, or a click on the row's stop button, while the first stop runs sends nothing more.
+    const stopping = shellRow.getByRole("button", { name: "Kill shell command", exact: true })
+    await expect(stopping).toHaveAttribute("aria-busy", "true")
+    await page.keyboard.press("Delete")
+    // aria-disabled leaves a real click through, which Playwright's actionability check would refuse.
+    await stopping.click({ force: true })
+    await expect(stopping).toHaveAttribute("aria-busy", "true")
+    expect(kill.requests).toHaveLength(1)
+    kill.release()
+    await expect(stopping).not.toHaveAttribute("aria-busy")
+    expect(kill.requests).toHaveLength(1)
     await page.keyboard.press("Escape")
     await expect(list).toHaveCount(0)
-    await expect(backgroundCard).toContainText("Background task (background)")
     await expect(backgroundCard.locator('[data-component="session-progress-indicator-v2"]')).toBeVisible()
     await used.click()
     await expect(
       page.locator('[data-timeline-part-id="call_shell_backgrounded"] [data-component="text-shimmer"]'),
     ).toHaveAttribute("data-active", "true")
 
-    // SAFETY: the transport forwards this payload unchanged, and the client marks a session idle from
-    // `type` and `data.sessionID` alone; the child session's event needs no durable metadata here.
-    await timeline.transport.send({
-      id: "evt_background_succeeded",
-      created: Date.now(),
-      type: "session.execution.succeeded",
-      data: { sessionID: backgroundID },
-    } as never)
+    await timeline.send(status("idle", 1, backgroundID))
     await expect(backgroundCard.locator('[data-component="session-progress-indicator-v2"]')).toHaveCount(0)
-    await expect(backgroundCard).toContainText("Background task (background)")
+    await expect(backgroundCard).toContainText("Background task")
   })
 
   for (const fixture of [
     { name: "from far below", before: 40, searches: 40, after: 80 },
     // The collapsed timeline fits the viewport, so it only becomes scrollable once the group opens.
-    { name: "that opens the last row", before: 0, searches: 40, after: 0 },
+    { name: "in an initially unscrollable timeline", before: 0, searches: 40, after: 0 },
     // Reaching the shell lands on the end of the timeline, which would otherwise follow new content again.
     { name: "at the end of the timeline", before: 40, searches: 0, after: 0 },
   ]) {
-    // A starting subagent call is the pill's row that reveals its call; grouping subagents puts it inside the group.
-    test(`holds a revealed call ${fixture.name} just under its stuck group header`, async ({ page }) => {
+    test(`holds the call revealed by a shell notice ${fixture.name} just under its stuck group header`, async ({
+      page,
+    }) => {
       const timeline = await setupTimeline(page, {
-        settings: { timelineDetail: { ...detailed, subagents: { placement: "grouped" } } },
-        sessionStatus: { [sessionID]: { type: "busy" } },
-        messages: [
+        settings: { timelineDetail: detailed },
+        sessionMessages: [
           userMessage(),
-          assistantMessage(
-            [
-              ...(fixture.before ? [textPart("prt_earlier", notes("Earlier", fixture.before))] : []),
-              ...searches(0, 42 - fixture.searches),
-              toolPart("prt_far_call", "subagent", "running", { description: "Map the far code", agent: "explore" }),
-              // The open group outgrows the viewport, so aligning the group instead of the call misses it.
-              ...searches(42 - fixture.searches, fixture.searches),
-              ...(fixture.after ? [textPart("prt_follow_up", notes("Follow-up", fixture.after))] : []),
-            ],
-            { completed: false },
-          ),
+          assistantMessage([
+            ...(fixture.before ? [textPart("prt_earlier", notes("Earlier", fixture.before))] : []),
+            ...searches(0, 42 - fixture.searches),
+            toolPart(
+              "prt_far_call",
+              "shell",
+              "completed",
+              { command: "bun serve.ts" },
+              {
+                output: "listening",
+                metadata: { shellID: "shell_notice", status: "running" },
+              },
+            ),
+            // The open group outgrows the viewport, so aligning the group instead of the call misses it.
+            ...searches(42 - fixture.searches, fixture.searches),
+            ...(fixture.after ? [textPart("prt_follow_up", notes("Follow-up", fixture.after))] : []),
+          ]),
+          {
+            id: "msg_1002_shell_finished",
+            type: "synthetic",
+            text: '<shell id="shell_notice" state="completed" command="bun serve.ts">\nlistening\n</shell>',
+            description: "bun serve.ts",
+            metadata: { source: "shell", shellID: "shell_notice", state: "completed" },
+            time: { created: 1700000003000 },
+          },
         ],
       })
 
@@ -1471,26 +1572,25 @@ test.describe("background shortcut", () => {
           })
           .toBe(0)
 
-      await expect(
-        fixture.after ? page.getByText(`Follow-up note ${fixture.after}.`, { exact: true }) : group,
-      ).toBeInViewport()
+      const notice = page.getByRole("button", { name: /^Shell finished/ })
+      await expect(notice).toBeInViewport()
       await expect(call).toHaveCount(0)
-      await page.getByRole("button", { name: "1 subagent", exact: true }).click()
-      await page
-        .getByRole("menu", { name: "1 subagent", exact: true })
-        .getByRole("menuitem", { name: /Map the far code/ })
-        .click()
+      await notice.click()
 
       await expect(group).toHaveAttribute("aria-expanded", "true")
-      await expect(call).toBeInViewport()
+      const trigger = call.locator('[data-slot="collapsible-trigger"]')
+      await expect(trigger).toHaveAttribute("aria-expanded", "true")
+      await expect(trigger).toBeInViewport()
 
       // A call at the very end cannot rise under the header until more content arrives below it.
       if (fixture.searches) await aligned()
       // Nothing covers the row, so it takes the next click.
-      await call.click({ trial: true })
+      await trigger.click({ trial: true })
 
       // The agent keeps writing below the call; the call stays where it was revealed.
-      await timeline.send(partUpdated(textPart("prt_late", notes("Late", 30))))
+      const late = assistantMessage([], { id: "msg_1003_late", completed: false, created: 1700000004000 })
+      await timeline.send(stepStarted(late))
+      await timeline.send(partUpdated({ id: "prt_late", messageID: late.id, type: "text", text: notes("Late", 30) }))
       await expect(page.getByText("Late note 30.", { exact: true })).toBeAttached()
       await aligned()
     })
@@ -1531,22 +1631,19 @@ test.describe("background shortcut", () => {
 
     const title = header.getByRole("heading")
     const before = await title.boundingBox()
-    const exit = await pauseExitAnimations(working)
+    const exit = await seekExit(working, 100)
 
     await timeline.transport.send(status("idle", 1, childID))
-    await expect.poll(() => exit.evaluate((animations) => animations.length)).toBeGreaterThan(0)
-    await exit.evaluate((animations) => animations.forEach((animation) => (animation.currentTime = 100)))
-    await expect(working).toBeAttached()
 
-    const midway = await title.boundingBox()
+    const midway = await exit.evaluate((state) => state.sibling)
 
-    expect(midway!.x).toBeLessThan(before!.x)
-    await exit.evaluate((animations) => animations.forEach((animation) => animation.finish()))
+    expect(midway).toBeLessThan(before!.x)
+    await exit.evaluate((state) => state.animations.forEach((animation) => animation.finish()))
     await expect(working).toHaveCount(0)
 
     const after = await title.boundingBox()
 
-    expect(after!.x).toBeLessThan(midway!.x)
+    expect(after!.x).toBeLessThan(midway)
     expect(after!.x).toBeCloseTo(before!.x - 24, 0)
     await exit.dispose()
     await header.locator('[data-slot="session-title-parent"]').click()
@@ -1562,7 +1659,7 @@ test.describe("compaction", () => {
       sessionStatus: { [sessionID]: { type: "busy" } },
     })
 
-    await timeline.send(compactionStarted({ sessionID, reason: "manual", recent: "" }))
+    await timeline.send(compactionStarted({ sessionID, reason: "manual" }))
     const compaction = page.locator('[data-component="session-compaction-message"]')
     await expect(compaction.getByText("Session compaction started", { exact: true })).toBeVisible()
     await expect(compaction.getByRole("status").getByLabel("Compacting", { exact: true })).toBeVisible()
@@ -1594,7 +1691,6 @@ test.describe("compaction", () => {
         sessionID,
         reason: "manual",
         text: "## Checkpoint\n\nFinal implementation details.",
-        recent: "",
       }),
     )
     await expect(compaction).toContainText("Final implementation details.")
@@ -1614,16 +1710,11 @@ test.describe("compaction", () => {
     await expect(page.locator('[data-component="session-working"]')).toBeVisible()
   })
 
-  test("shows an automatic compaction as one quiet divider with background compaction on", async ({ page }) => {
-    const config = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/config")
-
+  test("shows an automatic compaction as one quiet divider", async ({ page }) => {
     const timeline = await setupTimeline(page, {
       sessionMessages: [user, completed],
       sessionStatus: { [sessionID]: { type: "busy" } },
-      configEntries: [{ type: "document", info: { experimental: { background_compaction: true } } }],
     })
-
-    await config
 
     await timeline.send(compactionStarted({ sessionID, reason: "auto" }))
     await timeline.send(compactionDelta({ sessionID, text: "Partial automatic summary." }))
@@ -1684,15 +1775,21 @@ test.describe("compaction", () => {
 
       for (const [index, name] of names.entries()) {
         const outcome = outcomes[name]
-        await timeline.send(compactionStarted({ sessionID, reason: outcome.reason, recent: "" }))
+        await timeline.send(compactionStarted({ sessionID, reason: outcome.reason }))
         await timeline.send(compactionDelta({ sessionID, text: outcome.partial }))
         await expect(compactions).toHaveCount(index + 1)
         const compaction = compactions.nth(index)
-        await expect(compaction).toContainText(outcome.partial)
+
+        // An automatic compaction runs as one quiet divider; a manual one streams its summary.
+        if (outcome.reason === "auto")
+          await expect(compaction.locator('[data-slot="session-compaction-divider"]')).toHaveAttribute(
+            "data-state",
+            "running",
+          )
+
+        if (outcome.reason === "manual") await expect(compaction).toContainText(outcome.partial)
 
         if (name === "interrupted") {
-          await expect(compaction.getByRole("status").getByLabel("Compacting", { exact: true })).toBeVisible()
-
           const request = page.waitForRequest(
             (request) =>
               request.method() === "POST" && new URL(request.url()).pathname === `/api/session/${sessionID}/interrupt`,
@@ -2087,18 +2184,17 @@ test("quotes plain timeline text into the composer, with or without a comment", 
     .poll(() => prompts)
     .toEqual([
       [
-        "The user quoted the following from earlier in the conversation:",
         "> Explain the build",
-        "> ",
-        "> It has two steps:",
-        "> compile",
-        "> bundle",
-        "The user quoted the following from earlier in the conversation:",
+        ">",
         "> It has two steps:",
         "> compile",
         "> bundle",
         "",
-        "The user made the following comment regarding this quote: Why two?",
+        "> It has two steps:",
+        "> compile",
+        "> bundle",
+        "",
+        "Why two?",
       ].join("\n"),
     ])
   expect(metadata).toEqual([
@@ -2206,6 +2302,44 @@ test("a pending quote send hides mentions and keeps the comment read-only", asyn
   admission.release()
   await expect(popup).toHaveCount(0)
   await expect.poll(() => sent).toEqual(["queue"])
+})
+
+test("a double-clicked quote send sends once and keeps the popup open until it settles", async ({ page }) => {
+  const sent: string[] = []
+
+  await setupTimeline(page, {
+    messages: [userMessage(), assistantMessage([textPart("prt_quote_double", "Keep this quoted passage.")])],
+    onPrompt: (input) => void sent.push(String(input.body.delivery)),
+  })
+
+  const answer = page.locator(
+    `[data-timeline-part-id="${renderedPartID("prt_quote_double")}"] [data-slot="text-part-body"]`,
+  )
+
+  await expect(answer).toHaveText("Keep this quoted passage.")
+  await selectQuoteText(answer)
+  await page
+    .getByRole("toolbar", { name: "Quote selection" })
+    .getByRole("button", { name: "Quote", exact: true })
+    .click()
+  const popup = page.locator('[data-component="composer-quote-comment"]')
+
+  const chip = page.locator('[data-component="composer-attachments"] [data-component="attachment-card"]')
+
+  const modifier = await page.evaluate(() => (/(Mac|iPod|iPhone|iPad)/.test(navigator.platform) ? "Meta" : "Control"))
+
+  await popup.locator("textarea").fill("Only once")
+  const admission = await holdRoute(page, new RegExp(`/api/session/${sessionID}/prompt(\\?|$)`), { method: "POST" })
+
+  await popup.locator('[data-slot="line-comment-v2-submit"]').dblclick({ modifiers: [modifier] })
+  await admission.arrived
+  // A click on the quote's chip while the send is in flight leaves the popup and its pending send alone.
+  await chip.click()
+  await expect(popup.locator('[data-component="loader-v2"]')).toBeVisible()
+  admission.release()
+  await expect(popup).toHaveCount(0)
+  await expect.poll(() => sent.length).toBe(1)
+  expect(admission.requests).toHaveLength(1)
 })
 
 function selectQuoteText(target: Locator) {
@@ -2827,14 +2961,13 @@ test("quotes table rows and diff lines selected across a diff viewer", async ({ 
     .poll(() => prompts)
     .toEqual([
       [
-        "The user quoted the following from earlier in the conversation:",
         "> a.ts\trename",
-        "> ",
+        ">",
         "> -export const value = 'before'",
         "> +export const value = 'after'",
-        "The user quoted the following from earlier in the conversation:",
+        "",
         "> a.ts\trename",
-        "> ",
+        ">",
         "> -export const value = 'before'",
       ].join("\n"),
     ])
@@ -3115,6 +3248,8 @@ test("opens an optional comment beside the quote action and skips it with Alt-cl
   await chips.nth(0).hover()
   await page.getByRole("button", { name: "Remove attachment" }).click()
   await expect(chips).toHaveCount(0)
+  // Removing the last chip hands focus back to the editor a task later, and its caret would replace the next selection.
+  await expect(editor).toBeFocused()
 
   // A slow tooltip names the action and its shortcut.
   await select("The first sentence to quote.")
@@ -3213,6 +3348,8 @@ test("opens an optional comment beside the quote action and skips it with Alt-cl
   await page.keyboard.press("Enter")
   await expect(comment).toHaveCount(0)
   await expect(chips.nth(0)).toContainText("Why first?")
+  // The editor takes focus back a frame after the comment closes, and its caret would replace the next selection.
+  await expect(editor).toBeFocused()
 
   await select("The second sentence to quote.")
   await toolbar.getByRole("button", { name: "Quote", exact: true }).click()
@@ -3317,24 +3454,41 @@ test("reaches the quote action from the keyboard and blocks a selection over the
   await expect(more).not.toBeFocused()
   expect(await page.evaluate(() => !!document.activeElement?.closest('[data-component="timeline-quote"]'))).toBe(false)
   await expect(composer).toHaveCount(1)
+
+  // A press that turns into a native drag of the selection ends with dragend, and no pointerup follows.
+  await page.evaluate(() => window.getSelection()?.removeAllRanges())
+  await expect(toolbar).toHaveCount(0)
+  await short.hover()
+  await page.mouse.down()
+  await page.evaluate(() => document.dispatchEvent(new Event("dragend")))
+  await short.evaluate((element) => window.getSelection()?.selectAllChildren(element))
+  await expect(toolbar).toBeVisible()
+  await page.mouse.up()
 })
 
-function pauseExitAnimations(locator: Locator) {
-  return locator.evaluateHandle((element) => {
+// Presence unmounts an element once its exit's duration has passed, even while the exit is paused, so a paused exit
+// cannot be held across test round trips. Seek and measure the next sibling in the task that starts the exit instead.
+function seekExit(locator: Locator, ms: number) {
+  return locator.evaluateHandle((element, ms) => {
     const animations: Animation[] = []
 
-    const pause = (event: AnimationEvent) => {
-      if (event.target !== element || event.animationName !== "exit") return
+    const sibling = new Promise<number>((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (element.getAttribute("data-visible") !== "false") return
+        observer.disconnect()
+        animations.push(...element.getAnimations())
+        animations.forEach((animation) => {
+          animation.pause()
+          animation.currentTime = ms
+        })
+        resolve(element.nextElementSibling!.getBoundingClientRect().x)
+      })
 
-      animations.push(...element.getAnimations())
-      animations.forEach((animation) => animation.pause())
-      element.removeEventListener("animationstart", pause)
-    }
+      observer.observe(element, { attributes: true, attributeFilter: ["data-visible"] })
+    })
 
-    element.addEventListener("animationstart", pause)
-
-    return animations
-  })
+    return { animations, sibling }
+  }, ms)
 }
 
 function notes(label: string, count: number) {

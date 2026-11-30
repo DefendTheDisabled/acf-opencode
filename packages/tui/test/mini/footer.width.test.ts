@@ -31,7 +31,7 @@ describe("run footer width", () => {
         work: [
           { id: "queued", key: "ctrl+x q", label: "12 queued" },
           { id: "subagents", key: mono ? "down" : "\u2193", label: "2 sub", expanded: "2 subagents" },
-          { id: "background", key: "ctrl+b", label: "bg", expanded: "background" },
+          { id: "background", key: "ctrl+b", label: "bg", expanded: "background" }, // ACF: exercise the async action through every width.
         ],
       },
       { work: [], status: { text: "Shell" }, escape: { key: "esc", label: "normal" }, context: screenshot.context },
@@ -82,6 +82,19 @@ describe("run footer width", () => {
     expect(full.text).toBe(
       "Build \u00b7 GPT-5.6 Sol (50% Off) [max] \u00b7 14.1K (1%) \u00b7 Anomaly / OpenCode \u00b7 $0.04 \u00b7 ctrl+p menu",
     )
+  })
+
+  test.each([false, true])("ACF: the async hint follows subagents only when offered (mono=%s)", (mono) => {
+    const subagents = { id: "subagents" as const, key: "down", label: "2 sub" }
+    const background = { id: "background" as const, key: "ctrl+b", label: "async" }
+    const input = { width: 80, mono, agent: "Build" }
+    const present = footerStatuslinePolicy({ ...input, work: [background, subagents] })
+    expect(present.groups.map((group) => group.id)).toEqual(["subagents", "background", "agent"])
+    expect(present.text).toContain("ctrl+b async")
+
+    const absent = footerStatuslinePolicy({ ...input, work: [subagents] })
+    expect(absent.groups.map((group) => group.id)).toEqual(["subagents", "agent"])
+    expect(absent.text).not.toContain("async")
   })
 
   test("a non-fitting high-priority stage does not backfill with shorter facts", () => {

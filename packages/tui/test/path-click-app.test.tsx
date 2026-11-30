@@ -57,7 +57,8 @@ test("clicking a path or a local link in an assistant message shows it in the fi
     width: 100,
     height: 30,
     state: state.path,
-    config: { animations: false, tabs: { mode: "off" }, session: { sidebar: "hide" } },
+    // ACF: this walk clicks the thought header and then its body; show the header outside the activity group (#63207).
+    config: { animations: false, tabs: { mode: "off" }, session: { sidebar: "hide", verbosity: "medium" } },
     args: { sessionID: session.id },
     fetch: (url) => {
       if (url.pathname === `/api/session/${session.id}`) return json({ data: session })
@@ -82,12 +83,18 @@ test("clicking a path or a local link in an assistant message shows it in the fi
           ],
           cursor: {},
         })
-      if (url.pathname === `/api/session/${session.id}/inbox` || url.pathname === `/api/session/${session.id}/permission`)
+      if (
+        url.pathname === `/api/session/${session.id}/inbox` ||
+        url.pathname === `/api/session/${session.id}/permission`
+      )
         return json({ data: [] })
       return undefined
     },
   })
-  await waitForHighlightedFrame(setup, (frame) => frame.includes("for you") && frame.includes("the guide") && frame.includes("table.csv"))
+  await waitForHighlightedFrame(
+    setup,
+    (frame) => frame.includes("for you") && frame.includes("the guide") && frame.includes("table.csv"),
+  )
   const find = (needle: string) => {
     const rows = setup.captureCharFrame().split("\n")
     const y = rows.findIndex((row) => row.includes(needle))

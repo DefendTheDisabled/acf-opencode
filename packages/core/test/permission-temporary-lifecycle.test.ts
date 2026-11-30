@@ -24,7 +24,7 @@ import { AbsolutePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { makeGlobalNode, Node } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { Deferred, Duration, Effect, Fiber, Layer, LayerMap, RcMap, Schema } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer, Schema } from "effect"
 import { TestClock } from "effect/testing"
 import { location } from "./fixture/location"
 import { testEffect } from "./lib/effect"
@@ -70,13 +70,15 @@ function gated(store: SessionStore.Interface): SessionStore.Interface {
 // Real Location caching and LocationActivity eviction. Each Location graph builds its own Agent, PluginHooks and
 // Permission services, as production does. The compiler shares global nodes through the bootstrap memo map;
 // only Bus/session/saved fixtures are replaced. Temporary storage must really be owned by the bootstrap.
+// ACF: v2.4.3 builds the map with LocationServiceMap.make (canonical keys, has/keys/reload/onBoot that
+// LocationActivity now uses) instead of a hand-wrapped LayerMap.
 const locations = Layer.effect(
   LocationServiceMap.Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
     const store = yield* SessionStore.Service
     const saved = yield* PermissionSaved.Service
-    const map = yield* LayerMap.make(
+    return yield* LocationServiceMap.make(
       (ref: Location.Ref) =>
         // The fixture provides only the Location services Permission and LocationActivity use.
         // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
@@ -105,13 +107,6 @@ const locations = Layer.effect(
         ) as unknown as Layer.Layer<LocationServices, FileSystem.DirectoryNotFoundError>,
       { idleTimeToLive: Duration.infinity },
     )
-    return {
-      ...map,
-      get: (ref: Location.Ref) => map.get(LocationServiceMap.canonical(ref)),
-      contextEffect: (ref: Location.Ref) => map.contextEffect(LocationServiceMap.canonical(ref)),
-      contextEffectOption: (ref: Location.Ref) => map.contextEffectOption(LocationServiceMap.canonical(ref)),
-      invalidate: (ref: Location.Ref) => map.invalidate(LocationServiceMap.canonical(ref)),
-    }
   }),
 )
 
@@ -231,11 +226,11 @@ describe("temporary approvals across the real Location service lifetime", () => 
           // The first sweep (1 minute) records the Location; the default boundary is 60 idle minutes after that.
           yield* TestClock.adjust("1 minute")
           yield* TestClock.adjust("58 minutes")
-          expect(yield* RcMap.has(map.rcMap, ref)).toBe(true)
+          expect(yield* map.has(ref)).toBe(true)
           expect(yield* within(ref, (service) => service.temporary.list(child))).toHaveLength(1)
 
           yield* TestClock.adjust("4 minutes")
-          expect(yield* RcMap.has(map.rcMap, ref)).toBe(idle === "disabled")
+          expect(yield* map.has(ref)).toBe(idle === "disabled")
           const rows = yield* within(ref, (service) => service.temporary.list(child))
           expect(rows).toEqual(original)
           expect(yield* within(ref, (service) => Effect.succeed(service === before))).toBe(idle === "disabled")
@@ -254,7 +249,7 @@ describe("temporary approvals across the real Location service lifetime", () => 
       const pending = { ...input(child), action: "uncovered" }
       expect((yield* within(ref, (service) => service.ask(pending))).effect).toBe("ask")
 
-      yield* LocationServiceMap.reload()
+      yield* map.reload
       expect(yield* before.list()).toEqual([])
       expect(yield* before.allows(input(child))).toBe(false)
       expect(yield* within(ref, (service) => service.temporary.list(child))).toEqual(original)

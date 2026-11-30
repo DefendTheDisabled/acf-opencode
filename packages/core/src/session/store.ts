@@ -1,6 +1,6 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, isNotNull, isNull, like, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
@@ -15,6 +15,7 @@ import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 import { fromRow } from "./info.js"
 import { StaleTools } from "../acf/stale-tools.js"
+import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
 
 const ListInputBase = {
   workspaceID: Workspace.ID.pipe(Schema.optional),
@@ -76,6 +77,15 @@ export interface Interface {
   ) => Effect.Effect<{ messages: SessionMessage.Info[]; complete: Effect.Effect<void> }, MessageDecodeError>
   /** The Session's latest stored message position, or -1 when it has none (CP-ocp-065 C-2). */
   readonly lastSeq: (sessionID: Session.ID) => Effect.Effect<number>
+  /**
+   * The newest completed, error-free assistant message above the sequence
+   * bound. Reads newest-first in pages so a long run of incomplete steps does
+   * not decode the whole history.
+   */
+  readonly lastAssistantAfter: (input: {
+    readonly sessionID: Session.ID
+    readonly afterSeq?: number
+  }) => Effect.Effect<SessionMessage.Assistant | undefined, MessageDecodeError>
   readonly message: (
     messageID: SessionMessage.ID,
   ) => Effect.Effect<{ readonly sessionID: Session.ID; readonly message: SessionMessage.Info } | undefined>
@@ -86,8 +96,7 @@ export interface Interface {
     messageID: SessionMessage.ID,
   ) => Effect.Effect<{ readonly sessionID: Session.ID; readonly message: SessionMessage.MediaInfo } | undefined>
   /**
-   * Top-level Sessions holding an execution claim. Recoverable background
-   * children are resumed separately through their durable Job records.
+   * Sessions holding an execution claim, including directly driven children.
    */
   readonly listSuspended: () => Effect.Effect<ReadonlyArray<Session.ID>>
   /**
@@ -100,15 +109,26 @@ export interface Interface {
   /** Releases the claim and resets resume accounting. Terminal events call this on commit. */
   readonly release: (sessionID: Session.ID) => Effect.Effect<void>
   /**
-   * Clears orphaned child claims except children owned by recoverable
-   * background subagent jobs. Returns the released children (CP-ocp-065 C-6).
+   * ACF: CP-ocp-065 C-6. Clears every child claim except children owned by recoverable
+   * background subagent jobs, including directly driven children and children of deleted
+   * parents. Returns the released children. ACF's restart uses this instead of
+   * `releaseOrphanedChildClaims`.
    */
   readonly releaseChildClaims: (recoverable: ReadonlyArray<Session.ID>) => Effect.Effect<ReadonlyArray<Session.ID>>
+  /**
+   * ACF: CP-ocp-065 C-6. The child claims `releaseChildClaims` would clear, without clearing them: restart releases
+   * each one only after its cleanup is done, so a second crash in between leaves the claim for the next sweep.
+   */
+  readonly childClaims: (recoverable: ReadonlyArray<Session.ID>) => Effect.Effect<ReadonlyArray<Session.ID>>
   /** The direct child that one subagent tool call created, by its durable `subagent_call` marker (CP-ocp-065 C-6). */
   readonly childOf: (
     parentID: Session.ID,
     call: { readonly messageID: SessionMessage.ID; readonly callID: string },
   ) => Effect.Effect<Session.ID | undefined>
+  /**
+   * Release abandoned claims when the child's parent was deleted.
+   */
+  readonly releaseOrphanedChildClaims: () => Effect.Effect<void>
   /**
    * Durably counts one more resume of an orphaned claim, returning the new
    * total — or undefined when the Session no longer exists.
@@ -166,7 +186,10 @@ const layer = Layer.effect(
 
     return Service.of({
       changesRevision: Effect.fn("SessionStore.changesRevision")(function* (input) {
-        const captured = yield* db.transaction(() => SessionChangeLog.capture(db, input.sessionID)).pipe(Effect.orDie)
+        // A pure read: deferred, so it never takes the write lock the client's default BEGIN IMMEDIATE would.
+        const captured = yield* db
+          .transaction(() => SessionChangeLog.capture(db, input.sessionID), { behavior: "deferred" })
+          .pipe(Effect.orDie)
         if (!captured) return yield* new NotFoundError({ sessionID: input.sessionID })
         return { revision: JSON.stringify(captured.token) }
       }),
@@ -192,7 +215,7 @@ const layer = Layer.effect(
         if (input.workspaceID) conditions.push(eq(SessionTable.workspace_id, input.workspaceID))
         if ("project" in input) conditions.push(eq(SessionTable.project_id, input.project))
         if ("project" in input && input.subpath !== undefined) conditions.push(eq(SessionTable.path, input.subpath))
-        if (input.search) conditions.push(like(SessionTable.title, `%${input.search}%`))
+        if (input.search) conditions.push(sql`${SessionTable.title} GLOB ${titlePattern(input.search)}`)
         if (input.parentID !== undefined)
           conditions.push(
             input.parentID === null ? isNull(SessionTable.parent_id) : eq(SessionTable.parent_id, input.parentID),
@@ -226,10 +249,14 @@ const layer = Layer.effect(
         return (direction === "previous" ? rows.toReversed() : rows).map((row) => fromRow(row))
       }),
       messages: Effect.fn("SessionStore.messages")(function* (input) {
-        return yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))
+        return (yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))).map((message) =>
+          LiveToolMetadata.overlay(message),
+        )
       }),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
-        return yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))
+        return (yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))).map(
+          LiveToolMetadata.overlay,
+        )
       }),
       context: Effect.fn("SessionStore.context")((sessionID) => SessionHistory.load(db, sessionID, "latest")),
       staleTools: Effect.fn("SessionStore.staleTools")((sessionID) => SessionHistory.staleTools(db, sessionID)),
@@ -243,23 +270,49 @@ const layer = Layer.effect(
           .pipe(Effect.orDie)
         return row?.seq ?? -1
       }),
+      lastAssistantAfter: Effect.fn("SessionStore.lastAssistantAfter")(function* (input) {
+        let cursorSeq: number | undefined
+        while (true) {
+          const rows = yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(
+              and(
+                eq(SessionMessageTable.session_id, input.sessionID),
+                eq(SessionMessageTable.type, "assistant"),
+                input.afterSeq === undefined ? undefined : gt(SessionMessageTable.seq, input.afterSeq),
+                cursorSeq === undefined ? undefined : lt(SessionMessageTable.seq, cursorSeq),
+              ),
+            )
+            .orderBy(desc(SessionMessageTable.seq))
+            .limit(20)
+            .all()
+            .pipe(Effect.orDie)
+          for (const message of yield* SessionHistory.decodeMessageRows(db, rows)) {
+            if (message.type === "assistant" && message.time.completed !== undefined && message.error === undefined)
+              return message
+          }
+          if (rows.length < 20) return undefined
+          cursorSeq = rows[rows.length - 1]!.seq
+        }
+      }),
       message: Effect.fn("SessionStore.message")(function* (messageID) {
         const row = yield* messageRow(messageID)
         if (!row) return undefined
         const [message] = yield* SessionHistory.decodeMessageRows(db, [row]).pipe(Effect.orDie)
-        return message && { sessionID: row.session_id, message }
+        return message && { sessionID: row.session_id, message: LiveToolMetadata.overlay(message) }
       }),
       messageWithRefs: Effect.fn("SessionStore.messageWithRefs")(function* (messageID) {
         const row = yield* messageRow(messageID)
         if (!row) return undefined
         const [message] = yield* SessionHistory.decodeMessageRowsWithRefs(db, [row]).pipe(Effect.orDie)
-        return message && { sessionID: row.session_id, message }
+        return message && { sessionID: row.session_id, message: LiveToolMetadata.overlay(message) }
       }),
       listSuspended: Effect.fn("SessionStore.listSuspended")(function* () {
         return yield* db
           .select({ sessionID: SessionTable.id })
           .from(SessionTable)
-          .where(and(isNotNull(SessionTable.time_suspended), isNull(SessionTable.parent_id)))
+          .where(isNotNull(SessionTable.time_suspended))
           .all()
           .pipe(
             Effect.orDie,
@@ -286,6 +339,7 @@ const layer = Layer.effect(
           .run()
           .pipe(Effect.orDie)
       }),
+      // ACF: CP-ocp-065 C-6.
       releaseChildClaims: Effect.fn("SessionStore.releaseChildClaims")((recoverable) =>
         db
           .update(SessionTable)
@@ -303,6 +357,36 @@ const layer = Layer.effect(
             Effect.orDie,
             Effect.map((rows) => rows.map((row) => row.id)),
           ),
+      ),
+      childClaims: Effect.fn("SessionStore.childClaims")((recoverable) =>
+        db
+          .select({ id: SessionTable.id })
+          .from(SessionTable)
+          .where(
+            and(
+              isNotNull(SessionTable.time_suspended),
+              isNotNull(SessionTable.parent_id),
+              recoverable.length > 0 ? notInArray(SessionTable.id, Array.from(recoverable)) : undefined,
+            ),
+          )
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) => rows.map((row) => row.id)),
+          ),
+      ),
+      releaseOrphanedChildClaims: Effect.fn("SessionStore.releaseOrphanedChildClaims")(() =>
+        db
+          .update(SessionTable)
+          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
+          .where(
+            and(
+              isNotNull(SessionTable.time_suspended),
+              notInArray(SessionTable.parent_id, db.select({ id: SessionTable.id }).from(SessionTable)),
+            ),
+          )
+          .run()
+          .pipe(Effect.orDie, Effect.asVoid),
       ),
       childOf: Effect.fn("SessionStore.childOf")(function* (parentID, call) {
         const rows = yield* db
@@ -338,3 +422,20 @@ const layer = Layer.effect(
 )
 
 export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node] })
+
+// SQLite's LIKE folds case for ASCII only, and none of our drivers (bun, node, Durable Objects) ships ICU or lets us
+// register a lowercase function everywhere. GLOB is case-sensitive but supports character classes, so each cased
+// letter becomes a class of its single-character case forms ("т" -> "[тТ]"). The LIKE wildcards % and _ keep their
+// meaning, and GLOB metacharacters are wrapped in a class so they stay literal as they were under LIKE.
+function titlePattern(search: string) {
+  const chars = Array.from(search, (char) => {
+    if (char === "%") return "*"
+    if (char === "_") return "?"
+    const cases = new Set(
+      [char, char.toLowerCase(), char.toUpperCase()].filter((form) => Array.from(form).length === 1),
+    )
+    if (cases.size > 1) return `[${[...cases].join("")}]`
+    return "*?[".includes(char) ? `[${char}]` : char
+  })
+  return `*${chars.join("")}*`
+}

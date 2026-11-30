@@ -15,6 +15,7 @@ import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { LocationLifecycle } from "@opencode/core/location-lifecycle"
 import { Form } from "@opencode/core/form"
 import { Mcp } from "@opencode/core/mcp/index"
+import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHost } from "@opencode/core/plugin/host"
@@ -51,7 +52,14 @@ const llm = TestLLM.testLayer()
 const layer = makePluginRunnerTestLayer([
   LayerNodePlatform.llmClient.replace(llm),
   SessionRunnerModel.node.replace(
-    Layer.succeed(SessionRunnerModel.Service, SessionRunnerModel.Service.of({ resolve: () => Effect.succeed(model) })),
+    Layer.succeed(
+      SessionRunnerModel.Service,
+      SessionRunnerModel.Service.of({
+        select: () =>
+          Effect.succeed({ info: Model.Info.default(model.ref.providerID, model.ref.id), variant: undefined }),
+        resolve: () => Effect.succeed(model),
+      }),
+    ),
   ),
   Snapshot.node.replace(Snapshot.noopLayer),
   Bus.node.replace(Bus.configured({ persist: true })),
@@ -60,6 +68,7 @@ const layer = makePluginRunnerTestLayer([
 const it = testEffect(layer)
 const sessionID = Session.ID.make("ses_permission_runner")
 const agent = Agent.ID.make("build")
+const fresh = { _tag: "Fresh", forced: true } as const
 
 const setup = (timeout: boolean, continued?: boolean) =>
   Effect.gen(function* () {
@@ -100,7 +109,7 @@ const setup = (timeout: boolean, continued?: boolean) =>
         entry.permissions = []
       }),
     )
-    const host = yield* PluginHost.make(yield* Plugin.Service)
+    const host = yield* PluginHost.make(yield* Plugin.Service, "test")
     yield* AcfPermission.Plugin.effect(host)
     const service = yield* Session.Service
     yield* service.prompt({ sessionID, text: "Run the permission fixture", resume: false })
@@ -134,7 +143,7 @@ const modelSaw = (request: unknown, text: string) =>
 
 const guarded = (effects: string[]) =>
   Effect.gen(function* () {
-    const host = yield* PluginHost.make(yield* Plugin.Service)
+    const host = yield* PluginHost.make(yield* Plugin.Service, "test")
     yield* host.tool.transform((editor) =>
       editor.add({
         name: "guarded",
@@ -182,7 +191,7 @@ it.effect("native runner control executes an accepted tool and persists its resu
     )
     const scripted = yield* TestLLM.Test
     yield* scripted.push(TestLLM.toolCall("control", "probe", {}), TestLLM.text("Done", "done"))
-    const result = yield* current.runner.drain({ sessionID, force: true })
+    const result = yield* current.runner.drain({ sessionID, at: fresh })
     expect(result._tag).toBe("Complete")
     expect(effects).toBe(1)
     expect(yield* scripted.requests()).toHaveLength(2)
@@ -266,7 +275,7 @@ for (const mode of ["effect", "promise", "before", "after"] as const) {
       const asked = yield* requestFor(`call_${mode}`)
       const scripted = yield* TestLLM.Test
       yield* scripted.push(TestLLM.toolCall(`call_${mode}`, "guarded", {}), TestLLM.text("Continue", "done"))
-      const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+      const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
       const request = yield* Effect.race(
         asked,
         Fiber.await(running).pipe(
@@ -331,7 +340,7 @@ for (const codemode of [false, true]) {
             // McpTool.layer needs ToolOutput since upstream 94bc5662c4 (#57640); upstream's mcp.test.ts provides it the same way.
             Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
           )
-          yield* Context.get(registered, McpTool.Service).flush()
+          yield* Context.get(registered, McpTool.Service).flush
           expect((yield* current.tools.list()).map((entry) => entry.id)).toContain("fixture_probe")
           const snapshot = yield* current.tools.snapshot()
           expect(snapshot.definitions.map((entry) => entry.name)).toContain(codemode ? "execute" : "fixture_probe")
@@ -345,14 +354,12 @@ for (const codemode of [false, true]) {
             ),
             TestLLM.text("Continue", "done"),
           )
-          const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+          const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
           const request = yield* Effect.race(
             asked,
             Fiber.await(running).pipe(
               Effect.flatMap((exit) =>
-                Effect.die(
-                  new Error(`MCP fixture finished without asking: ${JSON.stringify({ exit, effects })}`),
-                ),
+                Effect.die(new Error(`MCP fixture finished without asking: ${JSON.stringify({ exit, effects })}`)),
               ),
             ),
           )
@@ -401,64 +408,66 @@ for (const codemode of [false, true]) {
 // ACF CP-ocp-059 v0.6 (v2 port): a Reject with a typed reason reaches the model as the MCP tool's result. The MCP leaf
 // used to replace every non-ToolFailure error, the user's CorrectedError included, with "Unable to execute ...".
 for (const codemode of [false, true]) {
-  it.effect(`real MCP ${codemode ? "CodeModeTool" : "direct tool"} sends a reject reason to the next model request`, () =>
-    Effect.gen(function* () {
-      const current = yield* setup(true)
-      let effects = 0
-      const server = Mcp.ServerName.make("fixture")
-      const registered = yield* Layer.build(Layer.fresh(McpTool.layer)).pipe(
-        Effect.provideService(
-          Mcp.Service,
-          Mcp.Service.of({
-            ...emptyMcp,
-            tools: () =>
-              Effect.succeed([
-                {
-                  server,
-                  name: "probe",
-                  description: "MCP permission fixture",
-                  inputSchema: { type: "object" as const, properties: {} },
-                  outputSchema: { type: "string" as const },
-                  codemode,
-                },
-              ]),
-            callTool: () =>
-              Effect.sync(() => {
-                effects++
-                return {
-                  server,
-                  tool: "probe",
-                  isError: false,
-                  content: [{ type: "text" as const, text: "remote ran" }],
-                }
-              }),
-          }),
-        ),
-        Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
-      )
-      yield* Context.get(registered, McpTool.Service).flush()
-      const asked = yield* requestFor("mcp_reason")
-      const scripted = yield* TestLLM.Test
-      yield* scripted.push(
-        TestLLM.toolCall(
-          "mcp_reason",
-          codemode ? "execute" : "fixture_probe",
-          codemode ? { code: "return await tools.fixture.probe({})" } : {},
-        ),
-        TestLLM.text("Continue", "done"),
-      )
-      const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
-      const request = yield* asked
-      expect(request.action).toBe("fixture_probe")
-      const reason = "Use the staging bucket instead"
-      yield* current.permission.reply({ requestID: request.id, reply: "reject", message: reason })
-      expect((yield* Fiber.join(running))._tag).toBe("Complete")
-      expect(effects).toBe(0)
-      modelSaw(yield* current.service.messages({ sessionID }), reason)
-      const requests = yield* scripted.requests()
-      expect(requests).toHaveLength(2)
-      modelSaw(requests[1], reason)
-    }),
+  it.effect(
+    `real MCP ${codemode ? "CodeModeTool" : "direct tool"} sends a reject reason to the next model request`,
+    () =>
+      Effect.gen(function* () {
+        const current = yield* setup(true)
+        let effects = 0
+        const server = Mcp.ServerName.make("fixture")
+        const registered = yield* Layer.build(Layer.fresh(McpTool.layer)).pipe(
+          Effect.provideService(
+            Mcp.Service,
+            Mcp.Service.of({
+              ...emptyMcp,
+              tools: () =>
+                Effect.succeed([
+                  {
+                    server,
+                    name: "probe",
+                    description: "MCP permission fixture",
+                    inputSchema: { type: "object" as const, properties: {} },
+                    outputSchema: { type: "string" as const },
+                    codemode,
+                  },
+                ]),
+              callTool: () =>
+                Effect.sync(() => {
+                  effects++
+                  return {
+                    server,
+                    tool: "probe",
+                    isError: false,
+                    content: [{ type: "text" as const, text: "remote ran" }],
+                  }
+                }),
+            }),
+          ),
+          Effect.provide(AppNodeBuilder.build(ToolOutput.node)),
+        )
+        yield* Context.get(registered, McpTool.Service).flush
+        const asked = yield* requestFor("mcp_reason")
+        const scripted = yield* TestLLM.Test
+        yield* scripted.push(
+          TestLLM.toolCall(
+            "mcp_reason",
+            codemode ? "execute" : "fixture_probe",
+            codemode ? { code: "return await tools.fixture.probe({})" } : {},
+          ),
+          TestLLM.text("Continue", "done"),
+        )
+        const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
+        const request = yield* asked
+        expect(request.action).toBe("fixture_probe")
+        const reason = "Use the staging bucket instead"
+        yield* current.permission.reply({ requestID: request.id, reply: "reject", message: reason })
+        expect((yield* Fiber.join(running))._tag).toBe("Complete")
+        expect(effects).toBe(0)
+        modelSaw(yield* current.service.messages({ sessionID }), reason)
+        const requests = yield* scripted.requests()
+        expect(requests).toHaveLength(2)
+        modelSaw(requests[1], reason)
+      }),
   )
 }
 
@@ -499,7 +508,7 @@ for (const mode of ["before", "after"] as const) {
         const scripted = yield* TestLLM.Test
         const asked = yield* requestFor("hook_cancel")
         yield* scripted.push(TestLLM.toolCall("hook_cancel", "hook_guarded", {}))
-        const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+        const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
         const request = yield* asked
         yield* Fiber.interrupt(running)
         const exit = yield* Fiber.await(running)
@@ -549,7 +558,7 @@ for (const continued of [false, true]) {
       const asked = yield* requestFor("human_reject")
       const scripted = yield* TestLLM.Test
       yield* scripted.push(TestLLM.toolCall("human_reject", "guarded", {}), TestLLM.text("Continue", "done"))
-      const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+      const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
       const request = yield* asked
       yield* current.permission.reply({ requestID: request.id, reply: "reject" })
       const result = yield* Fiber.await(running)
@@ -574,7 +583,7 @@ it.effect("actual runner converts a native reply-publication defect to truthful 
     const asked = yield* requestFor("response_failure")
     const scripted = yield* TestLLM.Test
     yield* scripted.push(TestLLM.toolCall("response_failure", "guarded", {}), TestLLM.text("Continue", "done"))
-    const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+    const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
     const request = yield* asked
     const bus = yield* Bus.Service
     const fault = new Error("owned response publication fault")
@@ -617,13 +626,13 @@ it.effect("Location closing during the actual DD2 callback keeps shutdown text a
     const asked = yield* requestFor("closing_decision")
     const scripted = yield* TestLLM.Test
     yield* scripted.push(TestLLM.toolCall("closing_decision", "guarded", {}))
-    const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+    const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
     const request = yield* asked
     yield* current.permission.reply({ requestID: request.id, reply: "reject" })
     yield* Deferred.await(reached)
     yield* current.lifecycle.shutdown
     yield* Deferred.succeed(release, undefined)
-    expect(yield* Fiber.join(running)).toMatchObject({ _tag: "Reloaded", continuation: { step: 2 } })
+    expect(yield* Fiber.join(running)).toMatchObject({ _tag: "Reloaded", at: { _tag: "Continue", step: 2 } })
     expect(effects).toEqual([])
     modelSaw(yield* current.service.messages({ sessionID }), "Interaction cancelled because the location shut down")
     expect(yield* scripted.requests()).toHaveLength(1)
@@ -658,13 +667,13 @@ it.effect("actual Question form closure with DD2 on stays a native shutdown, not
         ],
       }),
     )
-    const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+    const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
     yield* Deferred.await(ready)
     // Created is published inside Form.create; let that constructor reach its actual wait before closing it.
     yield* TestClock.adjust(0)
     expect(yield* current.forms.list()).toHaveLength(1)
     yield* current.lifecycle.shutdown
-    expect(yield* Fiber.join(running)).toMatchObject({ _tag: "Reloaded", continuation: { step: 2 } })
+    expect(yield* Fiber.join(running)).toMatchObject({ _tag: "Reloaded", at: { _tag: "Continue", step: 2 } })
     modelSaw(yield* current.service.messages({ sessionID }), "Interaction cancelled because the location shut down")
     expect(yield* scripted.requests()).toHaveLength(1)
   }),
@@ -713,7 +722,7 @@ it.effect(
       const scripted = yield* TestLLM.Test
       const firstAsked = yield* requestFor("run_first")
       yield* scripted.push(TestLLM.toolCall("run_first", "promise_wait", {}))
-      const first = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+      const first = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
       const firstRequest = yield* firstAsked
       const secondID = Session.ID.make("ses_permission_runner_control")
       const db = (yield* Database.Service).db
@@ -734,7 +743,7 @@ it.effect(
       yield* current.service.prompt({ sessionID: secondID, text: "Concurrent control", resume: false })
       const secondAsked = yield* requestFor("run_second")
       yield* scripted.push(TestLLM.toolCall("run_second", "promise_wait", {}))
-      const second = yield* current.runner.drain({ sessionID: secondID, force: true }).pipe(Effect.forkScoped)
+      const second = yield* current.runner.drain({ sessionID: secondID, at: fresh }).pipe(Effect.forkScoped)
       const secondRequest = yield* secondAsked
       expect(firstRequest.resources).toEqual(["run_first"])
       expect(secondRequest.resources).toEqual(["run_second"])
@@ -788,7 +797,7 @@ it.effect("the actual native Question tool's permission times out before a form 
       }),
       TestLLM.text("Continue", "done"),
     )
-    const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+    const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
     const request = yield* asked
     expect(request.action).toBe("question")
     yield* TestClock.adjust(60_000)
@@ -833,7 +842,7 @@ for (const continued of [false, true]) {
             }),
             TestLLM.text("Continue", "done"),
           )
-          const running = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+          const running = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
           const id = yield* Deferred.await(ready)
           yield* TestClock.adjust(600_000)
           expect(running.pollUnsafe()).toBeUndefined()
@@ -895,7 +904,7 @@ it.effect("actual runner stores full NoReply and sends it to its next model requ
     yield* Effect.addFinalizer(() => stop)
     const scripted = yield* TestLLM.Test
     yield* scripted.push(TestLLM.toolCall("timed", "probe", {}), TestLLM.text("Continued after no reply", "continued"))
-    const run = yield* current.runner.drain({ sessionID, force: true }).pipe(Effect.forkScoped)
+    const run = yield* current.runner.drain({ sessionID, at: fresh }).pipe(Effect.forkScoped)
     const request = yield* Deferred.await(ready)
     yield* TestClock.adjust(60_000)
     expect((yield* Fiber.join(run))._tag).toBe("Complete")

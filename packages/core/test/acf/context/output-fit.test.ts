@@ -1,5 +1,5 @@
 import { expect } from "bun:test"
-import { GenerationOptions, LLMRequest, Message, SystemPart, ToolCallPart, ToolResultPart } from "@opencode/ai/effect"
+import { Message, SystemPart, ToolCallPart, ToolResultPart, type LLMRequest } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { Venice } from "@opencode/ai/providers/venice"
 import { compileRequest } from "@opencode/ai/testing"
@@ -194,10 +194,10 @@ it.effect("Q-AU dense projection refits before prepared and the real provider co
     const actual = yield* f.prepare()
     expect(f.projected).toHaveLength(1)
     expect(JSON.stringify(f.projected[0]!.messages).includes(dense)).toBe(true)
-    expect(f.projected[0]!.generation?.maxTokens).toBe(256_000)
+    expect(f.projected[0]!.maxTokens).toBe(256_000)
     const limit = SessionModelRequest.outputLimit(model.limit, { measured: f.projection.figure, estimated: 0 }, 0.01)
     expect(limit).toBe(64_760)
-    expect(actual.result.request.generation?.maxTokens).toBe(limit)
+    expect(actual.result.request.maxTokens).toBe(limit)
     expect(actual.compiled.body).toMatchObject({ max_completion_tokens: limit })
     expect(f.notified).toEqual([actual.result.request])
     expect(f.notified[0]).toBe(actual.result.request)
@@ -213,7 +213,7 @@ it.effect("Q-AU no owner keeps stock request and provider bytes", () =>
     const actual = yield* f.prepare()
     expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
     expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
-    expect(actual.result.request.generation?.maxTokens).toBe(256_000)
+    expect(actual.result.request.maxTokens).toBe(256_000)
     expect(f.projected).toEqual([])
     expect(f.notified).toEqual([])
   }),
@@ -224,22 +224,21 @@ it.effect("Q-AU refit preserves the populated validated envelope without rebuild
     const f = yield* setup()
     f.projection.figure = 0
     const base = yield* f.prepare()
-    const original = LLMRequest.update(base.result.request, {
+    // ACF: v2.4.3 requests are plain records with top-level generation fields.
+    const original: LLMRequest = {
+      ...base.result.request,
       id: "qau-envelope",
       system: [SystemPart.make("preserved system")],
-      generation: new GenerationOptions({
-        maxTokens: 256_000,
-        temperature: 0.25,
-        topP: 0.75,
-        topK: 5,
-        frequencyPenalty: 0.1,
-        presencePenalty: 0.2,
-        seed: 42,
-        stop: ["END", "STOP"],
-      }),
-      metadata: { qau: { preserved: true } },
+      maxTokens: 256_000,
+      temperature: 0.25,
+      topP: 0.75,
+      topK: 5,
+      frequencyPenalty: 0.1,
+      presencePenalty: 0.2,
+      seed: 42,
+      stop: ["END", "STOP"],
       includeRaw: true,
-    })
+    }
     f.projection.figure = 925_240
     f.projected.length = 0
     f.notified.length = 0
@@ -250,23 +249,15 @@ it.effect("Q-AU refit preserves the populated validated envelope without rebuild
       (measured) => SessionModelRequest.outputLimit(model.limit, { measured, estimated: 0 }, 0.01),
     )
     const fitted = observed.request ?? original
-    expect(fitted.generation?.maxTokens).toBe(64_760)
-    expect(fitted).toBeInstanceOf(LLMRequest)
-    expect(fitted.generation).toBeInstanceOf(GenerationOptions)
+    expect(fitted.maxTokens).toBe(64_760)
     expect(fitted).not.toBe(original)
-    expect(fitted.generation).not.toBe(original.generation)
     expect(fitted.system).toBe(original.system)
     expect(fitted.messages).toBe(original.messages)
     expect(fitted.tools).toBe(original.tools)
-    expect(fitted.generation?.stop).toBe(original.generation?.stop)
-    expect(fitted.metadata).toBe(original.metadata)
-    expect(
-      JSON.stringify({
-        ...LLMRequest.input(fitted),
-        generation: { ...fitted.generation, maxTokens: original.generation?.maxTokens },
-      }),
-    ).toBe(JSON.stringify(LLMRequest.input(original)))
-    expect(original.generation?.maxTokens).toBe(256_000)
+    expect(fitted.stop).toBe(original.stop)
+    const restored: LLMRequest = { ...fitted, maxTokens: original.maxTokens }
+    expect(restored).toEqual(original)
+    expect(original.maxTokens).toBe(256_000)
     expect(JSON.stringify(fitted.messages).includes(dense)).toBe(true)
     expect(f.notified[0] === fitted).toBe(true)
     expect((yield* compileRequest(fitted)).body).toMatchObject({ max_completion_tokens: 64_760 })
@@ -303,7 +294,7 @@ for (const override of [20_000, "remove"] as const)
       const stock = yield* f.prepare("primary", undefined, false)
       const actual = yield* f.prepare()
       expect(f.projected).toHaveLength(1)
-      expect(actual.result.request.generation?.maxTokens).toBe(override === "remove" ? undefined : override)
+      expect(actual.result.request.maxTokens).toBe(override === "remove" ? undefined : override)
       expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
       expect(f.notified[0]).toBe(actual.result.request)
     }),
@@ -338,7 +329,7 @@ for (const override of [undefined, 20_000, "remove"] as const)
       const second = yield* f.prepare("primary", first.result.rerender?.fit)
       expect(f.projected).toHaveLength(2)
       const expected = override === "remove" ? undefined : 15_000
-      expect(second.result.request.generation?.maxTokens).toBe(expected)
+      expect(second.result.request.maxTokens).toBe(expected)
       expect(f.notified).toEqual([second.result.request])
       expect(f.notified[0]).toBe(second.result.request)
       expect(second.compiled.body).toMatchObject(override === "remove" ? {} : { max_completion_tokens: expected })
@@ -356,18 +347,16 @@ it.effect("Q-AU2 restores the porter's ordinary-text reply room before prepared 
     expect(f.projection.figure).toBe(950_000)
     expect(f.projected).toHaveLength(1)
     expect(f.projected[0]!.messages[0]!.content[0]).toMatchObject({ type: "text", text: f.text.value })
-    expect(f.projected[0]!.generation?.maxTokens).toBe(25_000)
+    expect(f.projected[0]!.maxTokens).toBe(25_000)
     const limit = SessionModelRequest.outputLimit(model.limit, { measured: f.projection.figure, estimated: 0 }, 0.01)
     expect(limit).toBe(40_000)
     expect(limit - 25_000).toBe(0.15 * f.estimated.value)
-    expect(actual.result.request.generation?.maxTokens).toBe(limit)
+    expect(actual.result.request.maxTokens).toBe(limit)
     expect(actual.compiled.body).toMatchObject({ max_completion_tokens: limit })
     expect(f.notified).toEqual([actual.result.request])
     expect(f.notified[0]).toBe(actual.result.request)
     expect(actual.result.request.messages).toBe(f.projected[0]!.messages)
     expect(actual.result.request.system).toBe(f.projected[0]!.system)
-    expect(actual.result.request).toBeInstanceOf(LLMRequest)
-    expect(actual.result.request.generation).toBeInstanceOf(GenerationOptions)
     expect(actual.result.event.options.maxTokens).toBe(25_000)
     expect(actual.result.rerender).toBeUndefined()
   }),
@@ -379,8 +368,8 @@ it.effect("Q-AU2 raises the unchanged default to a higher owner fit", () =>
     f.estimated.value = 800_000
     f.projection.figure = 100
     const actual = yield* f.prepare()
-    expect(f.projected[0]!.generation?.maxTokens).toBe(70_000)
-    expect(actual.result.request.generation?.maxTokens).toBe(256_000)
+    expect(f.projected[0]!.maxTokens).toBe(70_000)
+    expect(actual.result.request.maxTokens).toBe(256_000)
     expect(actual.compiled.body).toMatchObject({ max_completion_tokens: 256_000 })
     expect(f.notified[0]).toBe(actual.result.request)
   }),
@@ -409,9 +398,9 @@ for (const sample of [
           : sample.fit !== undefined
             ? sample.fit.maxTokens
             : 25_000
-      expect(f.projected[0]!.generation?.maxTokens).toBe(current)
+      expect(f.projected[0]!.maxTokens).toBe(current)
       expect(actual.result.event.options.maxTokens).toBe(current)
-      expect(actual.result.request.generation?.maxTokens).toBe(sample.expected)
+      expect(actual.result.request.maxTokens).toBe(sample.expected)
       expect(f.notified[0]).toBe(actual.result.request)
       if (sample.expected !== undefined)
         expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.expected })
@@ -456,9 +445,9 @@ for (const sample of [
       f.measured.value = 0
       f.projection.figure = sample.estimate
       const actual = yield* f.prepare()
-      expect(f.projected[0]!.generation?.maxTokens).toBe(sample.fitted)
+      expect(f.projected[0]!.maxTokens).toBe(sample.fitted)
       expect(Math.floor(sample.context * 0.99) - sample.estimate).toBeGreaterThan(sample.requested)
-      expect(actual.result.request.generation?.maxTokens).toBe(sample.requested)
+      expect(actual.result.request.maxTokens).toBe(sample.requested)
       expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.requested })
       expect(f.notified[0]).toBe(actual.result.request)
     }),
@@ -476,8 +465,8 @@ it.effect("Q-AU2 keeps an effective Venice wire cap when generation rises past i
     f.measured.value = 70_000
     f.projection.figure = 86_000
     const actual = yield* f.prepare()
-    expect(f.projected[0]!.generation?.maxTokens).toBe(10_600)
-    expect(actual.result.request.generation?.maxTokens).toBe(13_000)
+    expect(f.projected[0]!.maxTokens).toBe(10_600)
+    expect(actual.result.request.maxTokens).toBe(13_000)
     expect(actual.compiled.body).toMatchObject({ max_completion_tokens: 12_000 })
     expect(f.notified[0]).toBe(actual.result.request)
   }),
@@ -490,7 +479,7 @@ it.effect("Q-AU2 floor reload replaces the new default without carrying the old 
     const first = yield* f.prepare()
     expect(first.result.rerender?.floor.accepted).toBe("commit")
     expect(first.result.rerender?.fit).toBeUndefined()
-    expect(first.result.request.generation?.maxTokens).toBe(25_000)
+    expect(first.result.request.maxTokens).toBe(25_000)
     expect(f.notified).toEqual([])
     f.text.value = "word ".repeat(72_000)
     f.estimated.value = f.text.value.length / 4
@@ -498,8 +487,8 @@ it.effect("Q-AU2 floor reload replaces the new default without carrying the old 
     f.projection.overTrigger = false
     const second = yield* f.prepare("primary", first.result.rerender?.fit)
     expect(f.projected).toHaveLength(2)
-    expect(f.projected[1]!.generation?.maxTokens).toBe(36_500)
-    expect(second.result.request.generation?.maxTokens).toBe(50_000)
+    expect(f.projected[1]!.maxTokens).toBe(36_500)
+    expect(second.result.request.maxTokens).toBe(50_000)
     expect(second.compiled.body).toMatchObject({ max_completion_tokens: 50_000 })
     expect(f.notified).toEqual([second.result.request])
     expect(f.notified[0]).toBe(second.result.request)
@@ -512,11 +501,11 @@ it.effect("Q-AX separate output raises the default to the requested 65,536 befor
     const f = yield* separate()
     const actual = yield* f.prepare()
     expect(f.projection.figure).toBe(1_030_000)
-    expect(f.projected[0]!.generation?.maxTokens).toBe(23_090)
+    expect(f.projected[0]!.maxTokens).toBe(23_090)
     expect(
       SessionModelRequest.outputLimit(independent.limit, { measured: f.projection.figure, estimated: 0 }, 0.01),
     ).toBe(8_090)
-    expect(actual.result.request.generation?.maxTokens).toBe(65_536)
+    expect(actual.result.request.maxTokens).toBe(65_536)
     expect(actual.compiled.body).toMatchObject({ max_completion_tokens: 65_536 })
     expect(f.notified[0]).toBe(actual.result.request)
     expect(actual.result.event.options.maxTokens).toBe(23_090)
@@ -538,7 +527,7 @@ for (const sample of [
     Effect.gen(function* () {
       const f = yield* separate(sample.override)
       const actual = yield* f.prepare("primary", sample.fit)
-      expect(actual.result.request.generation?.maxTokens).toBe(sample.expected)
+      expect(actual.result.request.maxTokens).toBe(sample.expected)
       expect(f.notified[0]).toBe(actual.result.request)
       if (sample.expected !== undefined)
         expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.expected })
@@ -557,7 +546,7 @@ for (const sample of [
       f.projection.figure = sample.figure
       const stock = yield* f.prepare("primary", undefined, false)
       const actual = yield* f.prepare()
-      expect(actual.result.request.generation?.maxTokens).toBe(23_090)
+      expect(actual.result.request.maxTokens).toBe(23_090)
       expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(stock.result.request))
       expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify(stock.compiled.body))
     }),
@@ -568,10 +557,9 @@ it.effect("Q-AX an absent field keeps the exact Q-AU2 shared-window envelope and
     const f = yield* separate()
     f.projection.outputBudget = undefined
     const actual = yield* f.prepare()
-    const expected = LLMRequest.update(f.projected[0]!, {
-      generation: new GenerationOptions({ ...f.projected[0]!.generation, maxTokens: 8_090 }),
-    })
-    expect(actual.result.request.generation?.maxTokens).toBe(8_090)
+    const expected: LLMRequest = { ...f.projected[0]!, maxTokens: 8_090 }
+
+    expect(actual.result.request.maxTokens).toBe(8_090)
     expect(JSON.stringify(actual.result.request)).toBe(JSON.stringify(expected))
     expect(JSON.stringify(actual.compiled.body)).toBe(JSON.stringify((yield* compileRequest(expected)).body))
     expect(f.notified[0]).toBe(actual.result.request)
@@ -618,7 +606,7 @@ for (const sample of [
       f.estimated.value = f.text.value.length / 4
       f.measured.value = 0
       const actual = yield* f.prepare()
-      expect(actual.result.request.generation?.maxTokens).toBe(sample.requested)
+      expect(actual.result.request.maxTokens).toBe(sample.requested)
       expect(actual.compiled.body).toMatchObject({ max_completion_tokens: sample.requested })
       expect(f.notified[0]).toBe(actual.result.request)
     }),

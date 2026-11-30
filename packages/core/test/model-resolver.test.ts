@@ -27,6 +27,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { SessionModelRequest } from "@opencode/core/session/model-request"
 import { SessionModelTransport } from "@opencode/core/session/model-transport"
 import { Npm } from "@opencode/util/npm"
+import { withEnv } from "./fixture/env"
 import { it, testEffect } from "./lib/effect"
 import { PluginTestLayer } from "./plugin/fixture"
 
@@ -41,7 +42,7 @@ const controls = (body: AnthropicMessages.AnthropicMessagesBody) =>
     ),
   ].filter((control) => control !== undefined)
 
-interface ModelOptions {
+interface RequestOptions {
   readonly providerID?: Provider.ID
   readonly canonical?: Provider.ID
   readonly modelID?: string
@@ -51,9 +52,10 @@ interface ModelOptions {
   readonly body?: Info["body"]
   readonly variants?: Info["variants"]
   readonly limit?: Info["limit"]
+  readonly freeform?: Info["capabilities"]["freeform"]
 }
 
-function model(packageName: string | undefined, options: ModelOptions = {}) {
+function model(packageName: string | undefined, options: RequestOptions = {}) {
   const info: Model.MutableInfo = {
     id: ID.make("test-model"),
     modelID: ID.make(options.modelID ?? "api-test-model"),
@@ -65,7 +67,7 @@ function model(packageName: string | undefined, options: ModelOptions = {}) {
     settings: options.settings ?? {},
     headers: options.headers ?? { "x-test": "header" },
     body: options.body ?? { custom_extension: { enabled: true } },
-    capabilities: { tools: true, input: ["text"], output: ["text"] },
+    capabilities: { tools: true, input: ["text"], output: ["text"], freeform: options.freeform?.slice() },
     variants: structuredClone(options.variants ?? []) as Model.MutableInfo["variants"],
     time: { released: 0 },
     cost: [],
@@ -74,33 +76,13 @@ function model(packageName: string | undefined, options: ModelOptions = {}) {
     limit: options.limit ?? { context: 100, output: 20 },
   }
   AISDKNative.rewrite(info, {
+    builtins: Provider.builtinPackages,
     specifier: packageName,
     providerID: info.providerID,
     canonical: info.canonical,
     modelID: info.modelID,
   })
   return Info.make(info)
-}
-
-function withEnv<A, E, R>(variables: Record<string, string | undefined>, effect: () => Effect.Effect<A, E, R>) {
-  return Effect.acquireUseRelease(
-    Effect.sync(() => {
-      const previous = Object.fromEntries(Object.keys(variables).map((key) => [key, process.env[key]]))
-      Object.entries(variables).forEach(([key, value]) => {
-        if (value === undefined) delete process.env[key]
-        else process.env[key] = value
-      })
-      return previous
-    }),
-    effect,
-    (previous) =>
-      Effect.sync(() => {
-        Object.entries(previous).forEach(([key, value]) => {
-          if (value === undefined) delete process.env[key]
-          else process.env[key] = value
-        })
-      }),
-  )
 }
 
 function withConfigEnv<A, E, R>(env: Record<string, string>, effect: () => Effect.Effect<A, E, R>) {
@@ -140,7 +122,7 @@ describe("ModelResolver", () => {
 
   context.effect("carries config TTL through ModelResolver and session.context into encoded bytes and headers", () =>
     Effect.gen(function* () {
-      const host = yield* PluginHost.make(yield* Plugin.Service)
+      const host = yield* PluginHost.make(yield* Plugin.Service, "test")
       yield* ConfigProviderPlugin.Plugin.effect(host).pipe(
         Effect.provide(
           Config.testLayer([
@@ -258,6 +240,35 @@ describe("ModelResolver", () => {
         }),
       ),
     ),
+  )
+
+  it.effect("gives the AI model the catalog's freeform formats, and none when the catalog lists none", () =>
+    Effect.gen(function* () {
+      const formats = (freeform?: Info["capabilities"]["freeform"]) =>
+        ModelResolver.fromCatalogModel(model(Provider.aisdk("@ai-sdk/openai"), { freeform })).pipe(
+          Effect.map((resolved) => resolved.capabilities?.tools?.freeform),
+        )
+      expect(yield* formats(["text", "lark"])).toEqual(["text", "lark"])
+      expect(yield* formats()).toEqual([])
+    }),
+  )
+
+  it.effect("gives the AI model the effort and system update flags, and leaves them unset otherwise", () =>
+    Effect.gen(function* () {
+      const flags = (compatibility?: Compatibility) =>
+        ModelResolver.fromCatalogModel(model("@opencode/ai/providers/anthropic", { compatibility })).pipe(
+          Effect.map((resolved) => ({
+            effort: resolved.capabilities?.reasoning?.updates,
+            system: resolved.capabilities?.systemUpdates,
+          })),
+        )
+      expect(yield* flags({ supportsEffortUpdates: true, supportsSystemUpdates: true })).toEqual({
+        effort: true,
+        system: true,
+      })
+      expect(yield* flags({ supportsSystemUpdates: false })).toEqual({ effort: undefined, system: false })
+      expect(yield* flags()).toEqual({ effort: undefined, system: undefined })
+    }),
   )
 
   it.effect("constructs native Azure requests with deployment IDs and projected resource URLs", () =>
@@ -473,10 +484,10 @@ describe("ModelResolver", () => {
         id: "openai-responses",
         providerMetadataKey: "openai",
         endpoint: { baseURL: "https://openai.example/v1" },
-        defaults: {
-          headers: { "x-test": "header" },
-          http: { body: { custom_extension: { enabled: true } } },
-        },
+      })
+      expect(resolved.options).toMatchObject({
+        headers: { "x-test": "header" },
+        http: { body: { custom_extension: { enabled: true } } },
       })
       const prepared = yield* compileRequest(ai.request({ model: resolved, prompt: "Hello" }))
       expect(prepared.body.max_output_tokens).toBeUndefined()
@@ -611,7 +622,7 @@ describe("ModelResolver", () => {
               method: "POST",
               url: resolved.model.route.endpoint.baseURL ?? "",
               body: "{}",
-              headers: Headers.fromInput(resolved.model.route.defaults.headers),
+              headers: Headers.fromInput(resolved.model.options?.headers),
             })
 
             expect(resolved.limit).toEqual(selection.limit)
@@ -670,7 +681,7 @@ describe("ModelResolver", () => {
           body: {},
         }),
       )
-      const request = ai.request({ model: resolved, prompt: "Hello", generation: { maxTokens: 10 } })
+      const request = ai.request({ model: resolved, prompt: "Hello", maxTokens: 10 })
       const prepared = yield* compileRequest(request)
       const headers = yield* resolved.route.auth.apply({
         request,
@@ -692,7 +703,7 @@ describe("ModelResolver", () => {
       expect(prepared.body).toMatchObject({ max_completion_tokens: 10 })
       expect(prepared.body).not.toHaveProperty("max_tokens")
       expect(resolved.route.endpoint.baseURL).toBe("https://compatible.example/v1")
-      expect(resolved.route.defaults.http?.body).toEqual({})
+      expect(resolved.options?.http?.body).toBeUndefined()
     }),
   )
 
@@ -759,14 +770,14 @@ describe("ModelResolver", () => {
         Credential.Key.make({ type: "key", key: "secret" }),
       )
 
-      expect(resolved.route.defaults.headers).toMatchObject({ "x-test": "header", "x-variant": "high" })
-      expect(resolved.route.defaults.http?.body).toEqual({
+      expect(resolved.options?.headers).toMatchObject({ "x-test": "header", "x-variant": "high" })
+      expect(resolved.options?.http?.body).toEqual({
         custom_extension: { enabled: true },
         store: false,
         service_tier: "priority",
         temperature: 0.2,
       })
-      expect(resolved.route.defaults.providerOptions).toEqual({
+      expect(resolved.options?.providerOptions).toEqual({
         store: false,
         reasoningEffort: "xhigh",
         reasoningSummary: "auto",
@@ -818,7 +829,7 @@ describe("ModelResolver", () => {
       })
       const resolved = yield* ModelResolver.resolveModel(catalog, VariantID.make("high"))
 
-      expect(resolved.route.defaults.http?.body).toEqual({
+      expect(resolved.options?.http?.body).toEqual({
         custom_extension: { enabled: true },
         store: false,
         reasoning_effort: "high",
@@ -858,10 +869,10 @@ describe("ModelResolver", () => {
       })
       const resolved = yield* ModelResolver.resolveModel(catalog, VariantID.make("high"))
 
-      expect(resolved.route.defaults.http?.body).toEqual({
+      expect(resolved.options?.http?.body).toEqual({
         custom_extension: { enabled: true },
       })
-      expect(resolved.route.defaults.providerOptions).toEqual({
+      expect(resolved.options?.providerOptions).toEqual({
         thinking: { type: "enabled", budgetTokens: 12000 },
       })
     }),
@@ -880,29 +891,6 @@ describe("ModelResolver", () => {
         providerMetadataKey: "anthropic",
         endpoint: { baseURL: "https://anthropic.example/v1" },
       })
-    }),
-  )
-
-  it.effect("uses resolved credentials for bearer auth", () =>
-    Effect.gen(function* () {
-      const resolved = yield* ModelResolver.fromCatalogModel(
-        model(Provider.aisdk("@ai-sdk/openai"), {
-          settings: { baseURL: "https://openai.example/v1" },
-          headers: {},
-          body: {},
-        }),
-        Credential.Key.make({ type: "key", key: "secret" }),
-      )
-      const request = ai.request({ model: resolved, prompt: "Hello" })
-      const headers = yield* resolved.route.auth.apply({
-        request,
-        method: "POST",
-        url: "https://openai.example/v1/responses",
-        body: "{}",
-        headers: Headers.empty,
-      })
-
-      expect(headers.authorization).toBe("Bearer secret")
     }),
   )
 
@@ -998,7 +986,7 @@ describe("ModelResolver", () => {
 
       expect(failure).toBeInstanceOf(ModelResolver.ModelConfigurationError)
       expect(resolved.route.endpoint.baseURL).toBe("https://configured-resource.openai.azure.com/openai/v1")
-      expect(resolved.route.defaults.http?.body).toEqual({})
+      expect(resolved.options?.http?.body).toBeUndefined()
     }),
   )
 
@@ -1020,7 +1008,7 @@ describe("ModelResolver", () => {
         }),
       )
 
-      expect(resolved.route.defaults.http?.body).toEqual({})
+      expect(resolved.options?.http?.body).toBeUndefined()
     }),
   )
 
@@ -1062,7 +1050,7 @@ describe("ModelResolver", () => {
         id: "openai-responses",
         endpoint: { baseURL: "https://chatgpt.com/backend-api/codex" },
       })
-      expect(resolved.route.defaults.headers).toMatchObject({ "chatgpt-account-id": "acct_123" })
+      expect(resolved.options?.headers).toMatchObject({ "chatgpt-account-id": "acct_123" })
       expect(headers.authorization).toBe("Bearer chatgpt-token")
       expect(prepared.body).not.toHaveProperty("instructions")
       expect(prepared.body).toMatchObject({
@@ -1104,7 +1092,7 @@ describe("ModelResolver", () => {
         }),
       )
 
-      expect(resolved.route.defaults.headers).toMatchObject({
+      expect(resolved.options?.headers).toMatchObject({
         "OpenAI-Organization": "org_123",
         "OpenAI-Project": "proj_123",
       })
@@ -1557,41 +1545,41 @@ describe("ModelResolver", () => {
       )
 
       expect(google.route.id).toBe("gemini")
-      expect(google.route.defaults.providerOptions).toEqual({ thinkingConfig: { thinkingBudget: 1_024 } })
+      expect(google.options?.providerOptions).toEqual({ thinkingConfig: { thinkingBudget: 1_024 } })
       expect(openrouter.route.id).toBe("openrouter")
-      expect(openrouter.route.defaults.providerOptions).toEqual({ reasoning: { effort: "high" } })
+      expect(openrouter.options?.providerOptions).toEqual({ reasoning: { effort: "high" } })
       expect(cerebras.route.id).toBe("cerebras-chat")
-      expect(cerebras.route.defaults.providerOptions).toEqual({ reasoningEffort: "high" })
+      expect(cerebras.options?.providerOptions).toEqual({ reasoningEffort: "high" })
       expect(String(cerebras.provider)).toBe("test-provider")
       expect(deepinfra.route.id).toBe("deepinfra-chat")
       expect(deepinfra.route.endpoint.baseURL).toBe("https://deepinfra.example/provider-root/openai")
-      expect(deepinfra.route.defaults.providerOptions).toEqual({ reasoningEffort: "none" })
+      expect(deepinfra.options?.providerOptions).toEqual({ reasoningEffort: "none" })
       expect(String(deepinfra.provider)).toBe("test-provider")
       expect(togetherai.route.id).toBe("togetherai-chat")
-      expect(togetherai.route.defaults.providerOptions).toEqual({ reasoningEffort: "high" })
+      expect(togetherai.options?.providerOptions).toEqual({ reasoningEffort: "high" })
       expect(String(togetherai.provider)).toBe("test-provider")
       expect(groq.route.id).toBe("groq-chat")
       expect(groq.route.protocol).toBe("groq-chat")
-      expect(groq.route.defaults.providerOptions).toEqual({ reasoningEffort: "high", parallelToolCalls: false })
+      expect(groq.options?.providerOptions).toEqual({ reasoningEffort: "high", parallelToolCalls: false })
       expect(String(groq.provider)).toBe("test-provider")
       expect(mistral.route.id).toBe("mistral-chat")
-      expect(mistral.route.defaults.providerOptions).toEqual({
+      expect(mistral.options?.providerOptions).toEqual({
         safePrompt: true,
         promptCacheKey: "session-123",
         reasoningEffort: "high",
       })
       expect(String(mistral.provider)).toBe("test-provider")
       expect(xai.route.id).toBe("xai-responses")
-      expect(xai.route.defaults.providerOptions).toEqual({
+      expect(xai.options?.providerOptions).toEqual({
         reasoningEffort: "high",
         store: false,
         include: ["reasoning.encrypted_content"],
       })
       expect(bedrock.route.id).toBe("bedrock-converse")
-      expect(bedrock.route.defaults.generation).toEqual({ topP: 0.8 })
-      expect(bedrock.route.defaults.http?.body).toEqual({ serviceTier: { type: "priority" } })
+      expect(bedrock.options?.topP).toBe(0.8)
+      expect(bedrock.options?.http?.body).toEqual({ serviceTier: { type: "priority" } })
       expect(mantle.route.id).toBe("bedrock-mantle-chat")
-      expect(mantle.route.defaults.generation).toEqual({ topP: 0.6 })
+      expect(mantle.options?.topP).toBe(0.6)
       expect(workers.route.endpoint.baseURL).toBe("https://api.cloudflare.com/client/v4/accounts/account/ai/v1")
     }),
   )
@@ -1812,6 +1800,224 @@ describe("ModelResolver", () => {
         },
       )
     }),
+  )
+
+  it.effect("applies provider timeouts to resolved image, video, and decision models", () =>
+    Effect.gen(function* () {
+      const settings = { apiKey: "secret", timeout: 12_000, headerTimeout: 3_000, chunkTimeout: 4_000 }
+      const providerID = Provider.ID.make("timed")
+      const entries = [
+        model("@opencode/ai/providers/openai/images", { providerID, modelID: "gpt-image-2", settings }),
+        model("@opencode/ai/providers/xai/videos", { providerID, modelID: "grok-imagine-video-1.5", settings }),
+        model("@opencode/ai/providers/google/decisions", { providerID, modelID: "gemini-2.5-flash", settings }),
+      ].map((entry, index) =>
+        Info.make({
+          ...entry,
+          id: ID.make(["img", "vid", "dec"][index]!),
+          type: (["image", "video", "decision"] as const)[index],
+        }),
+      )
+      const provider = Provider.Info.make({
+        ...Provider.Info.empty(providerID),
+        activation: "enabled",
+        settings,
+      })
+      const resolverLayer = ModelResolver.layer.pipe(
+        Layer.provide(Layer.mock(Provider.Service, { get: () => Effect.succeed(provider) })),
+        Layer.provide(
+          Layer.mock(Model.Service, {
+            available: (types) =>
+              Effect.succeed(entries.filter((entry) => !types || types.includes(entry.type ?? "chat"))),
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(Integration.Service, {
+            revision: () => 0,
+            connection: {
+              active: () => Effect.undefined,
+              resolve: () => Effect.die("unused"),
+              key: () => Effect.die("unused"),
+              external: () => Effect.die("unused"),
+              activate: () => Effect.die("unused"),
+              update: () => Effect.die("unused"),
+              remove: () => Effect.die("unused"),
+              status: () => Effect.die("unused"),
+            },
+            oauth: {
+              connect: () => Effect.die("unused"),
+              status: () => Effect.die("unused"),
+              complete: () => Effect.die("unused"),
+              cancel: () => Effect.die("unused"),
+            },
+            command: {
+              connect: () => Effect.die("unused"),
+              status: () => Effect.die("unused"),
+              cancel: () => Effect.die("unused"),
+            },
+            // ACF (V2-8): Integration also runs plugin actions.
+            action: { run: () => Effect.die("unused") },
+          }),
+        ),
+        Layer.provide(
+          Layer.mock(AISDK.Service, {
+            hook: {
+              sdk: () => Effect.die("unused"),
+              language: () => Effect.die("unused"),
+            },
+            model: () => Effect.die("unused"),
+          }),
+        ),
+        Layer.provide(Layer.mock(Npm.Service, {})),
+      )
+
+      const resolver = yield* ModelResolver.Service.pipe(Effect.provide(resolverLayer))
+      const [image, video, decision] = yield* Effect.all([
+        resolver.resolveImage({ providerID, id: ID.make("img") }),
+        resolver.resolveVideo({ providerID, id: ID.make("vid") }),
+        resolver.resolveDecision({ providerID, id: ID.make("dec") }),
+      ])
+
+      const expected = { total: 12_000, headers: 3_000, chunk: 4_000 }
+      expect(image?.transport?.timeout).toEqual(expected)
+      expect(video?.transport?.timeout).toEqual(expected)
+      expect(decision?.transport?.timeout).toEqual(expected)
+    }),
+  )
+
+  it.effect("defaults opencode and opencode-go models on https opencode.ai hosts to gzip", () =>
+    withEnv({ OPENCODE_DISABLE_GZIP: undefined }, () =>
+      Effect.gen(function* () {
+        const go = Provider.ID.make("opencode-go")
+        const hosted = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.opencode,
+            modelID: "chat",
+            settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "secret" },
+          }),
+        )
+        const goHosted = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: go,
+            modelID: "go-chat",
+            settings: { baseURL: "https://dev.opencode.ai/inference/go/openai/v1", apiKey: "secret" },
+          }),
+        )
+        expect(hosted.options?.http?.encoding).toBe("gzip")
+        expect(goHosted.options?.http?.encoding).toBe("gzip")
+      }),
+    ),
+  )
+
+  it.effect("skips default gzip for non-opencode hosts, variant proxies, and other providers", () =>
+    withEnv({ OPENCODE_DISABLE_GZIP: undefined }, () =>
+      Effect.gen(function* () {
+        const localModel = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.opencode,
+            settings: { baseURL: "http://127.0.0.1:8080/v1", apiKey: "secret" },
+          }),
+        )
+        const insecureHost = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.opencode,
+            settings: { baseURL: "http://opencode.ai/inference/openai/v1", apiKey: "secret" },
+          }),
+        )
+        const variantProxy = yield* ModelResolver.resolveModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.opencode,
+            settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "secret" },
+            variants: [
+              {
+                id: VariantID.make("local"),
+                settings: { baseURL: "http://127.0.0.1:9090/v1" },
+                headers: {},
+                body: {},
+              },
+            ],
+          }),
+          VariantID.make("local"),
+        )
+        const canonicalHosted = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.make("my-zen"),
+            canonical: Provider.ID.opencode,
+            settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "secret" },
+          }),
+        )
+        const canonicalProxy = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.make("my-zen"),
+            canonical: Provider.ID.opencode,
+            settings: { baseURL: "https://proxy.internal/v1", apiKey: "secret" },
+          }),
+        )
+        const otherProvider = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai", {
+            providerID: Provider.ID.openai,
+            settings: { baseURL: "https://api.openai.com/v1", apiKey: "secret" },
+          }),
+        )
+
+        expect(localModel.options?.http?.encoding).toBeUndefined()
+        expect(insecureHost.options?.http?.encoding).toBeUndefined()
+        expect(variantProxy.options?.http?.encoding).toBeUndefined()
+        expect(canonicalHosted.options?.http?.encoding).toBe("gzip")
+        expect(canonicalProxy.options?.http?.encoding).toBeUndefined()
+        expect(otherProvider.options?.http?.encoding).toBeUndefined()
+      }),
+    ),
+  )
+
+  it.effect("respects explicit encoding overrides and OPENCODE_DISABLE_GZIP", () =>
+    withEnv({ OPENCODE_DISABLE_GZIP: undefined }, () =>
+      Effect.gen(function* () {
+        const disabled = yield* ModelResolver.fromCatalogModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.opencode,
+            settings: { baseURL: "https://opencode.ai/inference/openai/v1", encoding: "none", apiKey: "secret" },
+          }),
+        )
+        const variantDisabled = yield* ModelResolver.resolveModel(
+          model("@opencode/ai/providers/openai-compatible", {
+            providerID: Provider.ID.opencode,
+            settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "secret" },
+            variants: [
+              {
+                id: VariantID.make("plain"),
+                settings: { encoding: "none" },
+                headers: {},
+                body: {},
+              },
+            ],
+          }),
+          VariantID.make("plain"),
+        )
+        expect(disabled.options?.http?.encoding).toBe("none")
+        expect(variantDisabled.options?.http?.encoding).toBe("none")
+      }),
+    ).pipe(
+      Effect.andThen(
+        withEnv({ OPENCODE_DISABLE_GZIP: "1" }, () =>
+          Effect.gen(function* () {
+            const envDisabled = yield* ModelResolver.fromCatalogModel(
+              model("@opencode/ai/providers/openai-compatible", {
+                providerID: Provider.ID.opencode,
+                settings: { baseURL: "https://opencode.ai/inference/openai/v1", apiKey: "secret" },
+              }),
+            )
+            const explicitGzip = yield* ModelResolver.fromCatalogModel(
+              model("@opencode/ai/providers/openai-compatible", {
+                providerID: Provider.ID.opencode,
+                settings: { baseURL: "https://opencode.ai/inference/openai/v1", encoding: "gzip", apiKey: "secret" },
+              }),
+            )
+            expect(envDisabled.options?.http?.encoding).toBeUndefined()
+            expect(explicitGzip.options?.http?.encoding).toBe("gzip")
+          }),
+        ),
+      ),
+    ),
   )
 
   it.effect("reports whether a catalog model declares a provider package", () =>

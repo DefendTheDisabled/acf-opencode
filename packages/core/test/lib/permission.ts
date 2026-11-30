@@ -9,7 +9,9 @@ export const defaultTemporary: Permission.Interface["temporary"] = {
 export const permissionLayer = (overrides: Partial<Permission.Interface> = {}) =>
   Layer.mock(Permission.Service, {
     close: Effect.void,
+    nested: () => Effect.void,
     ...overrides,
+    // ACF: CP-ocp-107 restart-scoped approvals.
     temporary: overrides.temporary ?? defaultTemporary,
   })
 

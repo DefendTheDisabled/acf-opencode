@@ -160,6 +160,39 @@ describe("ACF permission races through the native host", () => {
     }),
   )
 
+  // ACF: upstream #66919 shows a nested call's request on the outer call's row; the petition must still bind to the
+  // request_access call that asserted it, or it would get a deadline and its Once no grant.
+  it.effect("request_access through a registered tool's nested call is still owned: no deadline, one Once grant", () =>
+    Effect.gen(function* () {
+      const current = yield* setup(1)
+      const original = yield* expired("original", ["a"])
+      const petition = yield* asked(wrapped(original.id, "wrap"), petitioned)
+      // The public row shows the call the model made.
+      expect(petition.request.source?.id).toBe(CallID.make("wrap"))
+      yield* TestClock.adjust(600_000)
+      yield* settle
+      expect(petition.fiber.pollUnsafe()).toBeUndefined()
+      yield* current.permission.reply({ requestID: petition.request.id, reply: "once" })
+      expect((yield* Fiber.join(petition.fiber)).output).toBe(AcfPermissionText.once)
+      expect(yield* attempt(run("retry", ["a"]), "retry")).toBe("output: ran")
+      expect(yield* attempt(run("again", ["a"]), "again")).toBe("asked: a")
+      expect(current.body.count).toBe(1)
+    }),
+  )
+
+  it.effect("a human Reject of a nested petition is final, as a direct one's is", () =>
+    Effect.gen(function* () {
+      const current = yield* setup(1)
+      const original = yield* expired("original", ["a"])
+      const petition = yield* asked(wrapped(original.id, "wrap"), petitioned)
+      yield* current.permission.reply({ requestID: petition.request.id, reply: "reject" })
+      expect(settled(yield* Fiber.await(petition.fiber))).toBe("die Permission.DeclinedError")
+      expect(yield* retry(original.id, "retry")).toBe(`fail Tool.Error: ${AcfPermissionText.declined(original.id)}`)
+      expect(yield* attempt(run("after", ["a"]), "after")).toBe("asked: a")
+      expect(current.body.count).toBe(0)
+    }),
+  )
+
   for (const claim of ["once", "always", "reject", "corrected", "cascade"] as const) {
     it.effect(`cancelling request_access after a native ${claim} claim keeps that actual settlement`, () =>
       Effect.gen(function* () {
@@ -323,7 +356,7 @@ const setup = (timeout: number | undefined) =>
       .run()
       .pipe(Effect.orDie)
     yield* rules([])
-    const host = yield* PluginHost.make(yield* Plugin.Service)
+    const host = yield* PluginHost.make(yield* Plugin.Service, "test")
     yield* AcfPermission.Plugin.effect(host)
     // A native Effect tool whose body runs only after its permission assertion is allowed.
     const body = { count: 0 }
@@ -351,6 +384,20 @@ const setup = (timeout: number | undefined) =>
                 }),
               ),
             ),
+      }),
+    )
+    // A registered tool that reaches request_access through context.tool.call (upstream #66919).
+    yield* host.tool.transform((editor) =>
+      editor.add({
+        name: "wrap_access",
+        description: "Nested petition fixture",
+        options: { codemode: false },
+        input: Schema.Struct({ request_id: Schema.String }),
+        output: Schema.String,
+        execute: (input, context) =>
+          context.tool
+            .call("request_access", { request_id: input.request_id, reason: "Need this exact fixture scope." })
+            .pipe(Effect.map((result) => ({ output: String(result.output), content: String(result.output) }))),
       }),
     )
     return { host, body, permission: yield* Permission.Service }
@@ -416,6 +463,21 @@ const access = (id: string, call: string) =>
       },
     })
   })
+
+const wrapped = (id: string, call: string) =>
+  Effect.gen(function* () {
+    const tools = yield* Tool.Service
+    const snapshot = yield* tools.snapshot()
+    return yield* snapshot.execute({
+      sessionID,
+      agent,
+      messageID,
+      call: { type: "tool-call", id: call, name: "wrap_access", input: { request_id: id } },
+    })
+  })
+
+// The public row and the wait hook name different calls for a nested petition, so match it by its metadata.
+const petitioned = (request: Permission.Request) => request.metadata?.petition !== undefined
 
 // A new listener can still see an earlier in-flight Asked, so every match names its own call.
 const askedBy = (match: (request: Permission.Request) => boolean) =>

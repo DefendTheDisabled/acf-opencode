@@ -3,13 +3,16 @@
 import { expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
+import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { LocationWatcher } from "@opencode/core/filesystem/location-watcher"
 import { Instance } from "@opencode/core/instance/service"
+import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import type { LayerNode } from "@opencode/util/effect/layer-node"
-import { Context, Deferred, Effect, Fiber, Layer, RcMap } from "effect"
+import { Context, Deferred, Effect, Fiber, Layer } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -59,7 +62,7 @@ const start = Effect.fnUntraced(function* (
   const request = (route: string, headers: Record<string, string> = {}, method = "GET", body?: unknown) =>
     Effect.promise(async (signal) => {
       const response = await handler(
-        new Request(new URL(route, "http://opencode.local"), {
+        new Request(new URL(route, "http://opencode.local").href, {
           method,
           headers: body === undefined ? headers : { ...headers, "content-type": "application/json" },
           body: body === undefined ? undefined : JSON.stringify(body),
@@ -75,7 +78,13 @@ const start = Effect.fnUntraced(function* (
     })
   const agents = (directory: string, headers: Record<string, string> = credentials) =>
     request(`/api/agent?${query(directory)}`, headers)
-  return { boots, request, agents }
+  return {
+    boots,
+    request,
+    agents,
+    sessions: Context.get(context, Session.Service),
+    interlink: Context.get(context, AcfInterlink.Service),
+  }
 })
 
 it.live(
@@ -225,7 +234,7 @@ it.live(
                 },
                 live: (session) =>
                   Effect.sync(() => (calls.live += 1)).pipe(
-                    Effect.andThen(RcMap.has(locations.rcMap, LocationServiceMap.canonical(session.location))),
+                    Effect.andThen(locations.has(session.location)),
                   ),
               })
             }),
@@ -255,6 +264,35 @@ it.live(
       expect(yield* t.request(missing, marked)).toMatchObject({ ...notFound, echo: "1" })
       expect(yield* t.request(missing, credentials)).toMatchObject({ ...notFound, echo: null })
       expect(calls).toEqual(after)
+    }),
+  20_000,
+)
+
+it.live(
+  "probes Interlink Location liveness without loading a cold Location",
+  () =>
+    Effect.gen(function* () {
+      // Exercise the enabled production reader independently of the route's counting Instance binding.
+      const t = yield* start({
+        replacements: [AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true }))],
+      })
+      const directory = yield* tmpdirScoped("opencode-no-load-interlink-loaded-")
+      const cold = yield* tmpdirScoped("opencode-no-load-interlink-cold-")
+      expect((yield* t.agents(directory.path)).status).toBe(200)
+      const session = yield* t.sessions.create({
+        location: Location.Ref.make({ directory: AbsolutePath.make(directory.path) }),
+      })
+      const booted = t.boots.count
+      const live = (directory: string) =>
+        t.interlink.live({
+          ...session,
+          location: Location.Ref.make({ ...session.location, directory: AbsolutePath.make(directory) }),
+        })
+      for (const spelling of [directory.path, directory.path + path.sep, `${directory.path}${path.sep}.`]) {
+        expect(yield* live(spelling)).toBe(true)
+      }
+      expect(yield* live(cold.path)).toBe(false)
+      expect(t.boots.count).toBe(booted)
     }),
   20_000,
 )

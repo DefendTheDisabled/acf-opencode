@@ -27,8 +27,8 @@ import { useToast } from "../../ui/toast"
 
 type PermissionStage = "permission" | "always" | "reject"
 
-// The viewport a body scrolls in when it is taller than the prompt. `flat` leaves the content unscrolled, for a body
-// that sits inside a petition's own viewport (PetitionBody) rather than in a second one nested in it.
+// The viewport a body scrolls in when it is taller than the prompt. `flat` leaves the content unscrolled when
+// the request already wraps it in a viewport, rather than nesting two.
 function Scroll(props: { flat?: boolean; children: JSX.Element }) {
   const theme = useTheme()
   const config = useConfig().data
@@ -166,15 +166,10 @@ function MetadataBody(props: { display: MetadataDisplay; flat?: boolean }) {
   )
 }
 
-// An access petition (ACF CP-ocp-061) scrolls with the body under it. A reason is up to 600 characters, taller than
-// the collapsed prompt (maxHeight 15) at narrow widths; unscrolled, the rows below the prompt's last were drawn
-// outside it. In one viewport the choices stay fixed and the reason and the body both stay reachable, by the wheel or
-// in fullscreen. Only a petition uses it, so an ordinary request lays out exactly as before. The right padding keeps
-// the last column of every wrapped row clear of the scrollbar: measured at 44 columns, text came out one column wider
-// than the space left beside the bar, so the bar covered the last column ("... the agent will wai"). The wrapper keeps
-// one row: given none (fullscreen on a 12-row terminal), the scrolling content is clamped to one row and the label and
-// the reason are drawn over each other.
-function PetitionBody(props: { children: JSX.Element }) {
+// ACF: petitions (CP-ocp-061), saved-scope previews and patch resource lists (CP-ocp-104) can exceed
+// the collapsed prompt. Keep the choices fixed, with the disclosure and any diff in one viewport. Reserve one row
+// so the scroll body does not collapse on short terminals, and keep wrapped text clear of the scrollbar.
+function ScrollableBody(props: { children: JSX.Element }) {
   return (
     <box flexDirection="column" gap={1} minHeight={1}>
       <Scroll>
@@ -261,7 +256,7 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
           title="Always allow"
           instance={props.request.id}
           body={
-            <PetitionBody>
+            <ScrollableBody>
               <box>
                 <text fg={theme.text.base}>Action: {props.request.action}</text>
                 <text fg={theme.text.muted}>This project, until you remove it.</text>
@@ -269,7 +264,7 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
                   {(line) => <text fg={theme.text.base}>{line}</text>}
                 </For>
               </box>
-            </PetitionBody>
+            </ScrollableBody>
           }
           options={{ confirm: "Confirm", cancel: "Cancel" }}
           escapeKey="cancel"
@@ -309,14 +304,13 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
           )
           const presentationBody = (flat?: boolean) =>
             props.request.action === "edit" ? (
-              // ACF CP-ocp-104 2.4: a loaded edit has no lines; one shown from the request alone lists the request's
-              // other files and metadata above its diff.
+              // ACF: list the other requested files above the diff, with any request-only metadata (CP-ocp-104 §2.4).
               <Show
                 when={current.lines.length > 0}
                 fallback={<EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />}
               >
                 <box flexDirection="column" gap={1}>
-                  <box paddingLeft={1}>
+                  <box paddingLeft={1} flexShrink={0}>
                     <For each={current.lines}>{(line) => <text fg={theme.text.muted}>{line}</text>}</For>
                   </box>
                   <EditBody file={current.file} diff={current.diff} patch={current.patch} flat={flat} />
@@ -377,22 +371,26 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
             </box>
           )
 
-          // An access petition (ACF CP-ocp-061), above whichever body the original request has, in one viewport with
-          // it (so that body does not scroll in a second one). The Always preview below is the native confirmation of a
-          // persistent grant and keeps all of its room, so the petition steps aside for it.
+          // ACF CP-ocp-104 B4-02: even a two-file list can be clipped if the diff gets a separate viewport.
+          // Put the list above the diff in one viewport, just as we do for the reason on an access petition.
           const requestBody = () => (
-            <Show when={current.petition} fallback={presentationBody()}>
-              {(item) => (
-                <PetitionBody>
-                  <box flexDirection="column" paddingLeft={3} flexShrink={0}>
-                    <text fg={theme.text.feedback.warning.base}>{item().label}</text>
-                    <Show when={item().reason}>
-                      <text fg={theme.text.base}>{item().reason}</text>
-                    </Show>
-                  </box>
-                  {presentationBody(true)}
-                </PetitionBody>
-              )}
+            <Show
+              when={current.petition || (props.request.action === "edit" && current.lines.length > 0)}
+              fallback={presentationBody()}
+            >
+              <ScrollableBody>
+                <Show when={current.petition}>
+                  {(item) => (
+                    <box flexDirection="column" paddingLeft={3} flexShrink={0}>
+                      <text fg={theme.text.feedback.warning.base}>{item().label}</text>
+                      <Show when={item().reason}>
+                        <text fg={theme.text.base}>{item().reason}</text>
+                      </Show>
+                    </box>
+                  )}
+                </Show>
+                {presentationBody(true)}
+              </ScrollableBody>
             </Show>
           )
 
@@ -404,7 +402,7 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
               header={header()}
               body={(option) => (
                 <Show when={option === "always" || option === "session"} fallback={requestBody()}>
-                  <PetitionBody>
+                  <ScrollableBody>
                     <box paddingLeft={1}>
                       <For
                         each={
@@ -416,7 +414,7 @@ function RequestPrompt(props: { request: PermissionRequest; directory?: string }
                         {(line, index) => <text fg={index() === 0 ? theme.text.muted : theme.text.base}>{line}</text>}
                       </For>
                     </box>
-                  </PetitionBody>
+                  </ScrollableBody>
                 </Show>
               )}
               options={

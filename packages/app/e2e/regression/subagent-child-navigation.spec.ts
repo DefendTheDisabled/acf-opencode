@@ -4,8 +4,10 @@ import { expect, test, type Locator, type Page } from "@playwright/test"
 import { expectPath, SERVER, sessionHref } from "../utils/app"
 import { currentSession } from "../utils/mock-server"
 import { assistantMessage, session, sessionID, setupTimeline, textPart, userMessage } from "../utils/timeline"
+import { storedStrips } from "../utils/side-panel"
 import { expectSessionTitle } from "../utils/waits"
-import { mockWorkspace } from "../utils/workspace"
+import { mockWorkspace, type WorkspaceInput } from "../utils/workspace"
+import { base64Encode } from "@opencode/util/encode"
 
 const directory = "C:/OpenCode/SubagentNavigation"
 
@@ -61,7 +63,9 @@ test("keeps the parent title anchored when opening a subagent", async ({ page })
     // Measuring before then can read the detached heading, whose empty bounds put the start at 0.
     const card = page.locator(`a[href="${sessionHref(childID)}"]`)
     await expect(card).toBeVisible()
-    const start = await titleInlineStart(page.locator("[data-session-title]").getByRole("heading", { name: parentTitle }))
+    const start = await titleInlineStart(
+      page.locator("[data-session-title]").getByRole("heading", { name: parentTitle }),
+    )
 
     await card.click()
     await expectSessionTitle(page, taskDescription)
@@ -78,42 +82,98 @@ test("keeps the parent title anchored when opening a subagent", async ({ page })
   }
 })
 
-test("navigates from a running subagent card and hides background controls in the child", async ({ page }) => {
-  const runningChildID = "ses_running_child"
-  await setupTimeline(page, {
-    settings: { timelineDetail: { ...timelinePresets[2].value, subagents: { placement: "separate" } } },
-    sessionMessages: [
-      { id: "msg_user", type: "user", text: "Run it", time: { created: 1 } },
-      {
-        id: "msg_assistant",
-        type: "assistant",
-        agent: "build",
-        model: { id: "model", providerID: "provider" },
-        content: [
-          {
-            type: "tool",
-            id: "call_subagent",
-            name: "subagent",
-            state: {
-              status: "running",
-              input: { description: "Inspect code" },
-              metadata: { status: "running", sessionID: runningChildID },
-            },
-            time: { created: 2 },
+test("shows the parent session's side panel tabs in a subagent", async ({ page }) => {
+  const parentStrip = `local\u0000${base64Encode(directory)}/${parentID}`
+
+  await setup(page, undefined, 0, {
+    fileList: () => [],
+    fileContent: (path) => ({ type: "text", content: `contents:${path}` }),
+    seed: {
+      tabs: [parentID],
+      panes: { [parentID]: { review: true } },
+      storage: {
+        "opencode.global.dat:layout": {
+          sessionTabs: {
+            [parentStrip]: { all: ["file://README.md", "file://notes.md"], active: "file://notes.md" },
           },
-        ],
-        time: { created: 2 },
+        },
       },
-    ],
-    sessions: [session(), session({ id: runningChildID, parentID: sessionID, title: "Sleep for 5 minutes" })],
-    sessionStatus: { [sessionID]: { type: "busy" }, [runningChildID]: { type: "busy" } },
+    },
   })
-  const hint = page.getByRole("button", { name: /move running work to the background/i })
-  await expect(hint).toBeVisible()
-  await page.locator('[data-component="task-tool-card"]').click()
-  await expect(page).toHaveURL(new RegExp(`/session/${runningChildID}$`))
-  await expect(hint).toHaveCount(0)
+
+  const side = page.locator('[data-pane-content="side"]')
+  const strip = side.getByRole("tab")
+
+  const expectParentStrip = async () => {
+    await expect(strip).toHaveText(["README.md", "notes.md"])
+    await expect(side.getByRole("tab", { name: "notes.md", exact: true })).toHaveAttribute("aria-selected", "true")
+  }
+
+  await page.goto(sessionHref(parentID))
+  await expectSessionTitle(page, parentTitle)
+  await expectParentStrip()
+
+  await page.locator(`a[href="${sessionHref(childID)}"]`).click()
+  await expectSessionTitle(page, taskDescription)
+  await expectParentStrip()
+
+  // A tab picked in the subagent is the parent's too.
+  await side.getByRole("tab", { name: "README.md", exact: true }).click()
+  await expect(side.getByRole("tab", { name: "README.md", exact: true })).toHaveAttribute("aria-selected", "true")
+  await page.locator('[data-slot="session-title-parent"]').click()
+  await expectSessionTitle(page, parentTitle)
+  await expect(side.getByRole("tab", { name: "README.md", exact: true })).toHaveAttribute("aria-selected", "true")
+  await expect(strip).toHaveText(["README.md", "notes.md"])
+
+  expect(await storedStrips(page)).toEqual([parentStrip])
 })
+
+// ACF: both children are still busy. Only a still-blocking call offers release, and only in the parent view.
+for (const mode of ["blocking", "released"] as const) {
+  test(`navigates from a ${mode} subagent card without a background control in the child`, async ({ page }) => {
+    const runningChildID = "ses_running_child"
+    const input = { description: "Inspect code" }
+    const metadata = { status: "running", sessionID: runningChildID }
+    await setupTimeline(page, {
+      settings: { timelineDetail: { ...timelinePresets[2].value, subagents: { placement: "separate" } } },
+      sessionMessages: [
+        { id: "msg_user", type: "user", text: "Run it", time: { created: 1 } },
+        {
+          id: "msg_assistant",
+          type: "assistant",
+          agent: "build",
+          model: { id: "model", providerID: "provider" },
+          content: [
+            {
+              type: "tool",
+              id: "call_subagent",
+              name: "subagent",
+              state:
+                mode === "blocking"
+                  ? { status: "running", input, metadata }
+                  : {
+                      status: "completed",
+                      input,
+                      metadata: { ...metadata, receipt: "released" },
+                      content: [{ type: "text", text: "The subagent is working in the background." }],
+                    },
+              time: { created: 2, ...(mode === "released" ? { completed: 3 } : {}) },
+            },
+          ],
+          time: { created: 2 },
+        },
+      ],
+      sessions: [session(), session({ id: runningChildID, parentID: sessionID, title: "Sleep for 5 minutes" })],
+      sessionStatus: { [sessionID]: { type: "busy" }, [runningChildID]: { type: "busy" } },
+    })
+    const hint = page.getByRole("button", { name: /move running work to the background/i })
+    if (mode === "blocking") await expect(hint).toBeVisible()
+    if (mode === "released") await expect(hint).toHaveCount(0)
+    await page.locator('[data-component="task-tool-card"]').click()
+    await expect(page).toHaveURL(new RegExp(`/session/${runningChildID}$`))
+    await expect(hint).toHaveCount(0)
+  })
+}
 
 test("opens a directly linked nested subagent in its root session tab", async ({ page }) => {
   await setup(page, undefined, 1)
@@ -331,14 +391,35 @@ test.describe("session ID links", () => {
     await expectSessionTitle(page, "Timeline visual stability")
     const markdown = page.locator('[data-component="markdown"]').filter({ hasText: "Visit" })
     await expect(markdown).toHaveAttribute("data-markdown-ready", "")
-    await expect(markdown.getByRole("button", { name: "Linked session", exact: true })).toHaveCount(2)
+    await expect(markdown.getByRole("button", { name: "@Linked session", exact: true })).toHaveCount(2)
     await markdown
       .locator("p")
       .filter({ hasText: "Or" })
-      .getByRole("button", { name: "Linked session", exact: true })
+      .getByRole("button", { name: "@Linked session", exact: true })
       .press("Enter")
     await expectPath(page, sessionHref(target))
     await expect(page.locator(`[data-titlebar-tab-link][href$="/session/${target}"]`)).toContainText("Linked session")
+  })
+
+  test("titles a session this window never loaded and copies its ID from the context menu", async ({
+    page,
+    context,
+  }) => {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    await setupTimeline(page, {
+      sessions: [session(), session({ id: target, title: "Linked session" })],
+      messages: [userMessage(), assistantMessage([textPart("prt_session_menu", `Visit ${target}.`)])],
+    })
+    await expectSessionTitle(page, "Timeline visual stability")
+    const markdown = page.locator('[data-component="markdown"]').filter({ hasText: "Visit" })
+    await expect(markdown).toHaveAttribute("data-markdown-ready", "")
+    await markdown.getByRole("button", { name: "@Linked session", exact: true }).click({ button: "right" })
+    await expect(page.getByRole("menuitem", { name: "Open Session", exact: true })).toBeVisible()
+    await expect(page.getByRole("menuitem", { name: "Copy Session Title", exact: true })).toBeVisible()
+    await page.getByRole("menuitem", { name: "Copy Session ID", exact: true }).click()
+    await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(target)
+    await expect(page.getByRole("menu")).toHaveCount(0)
+    await expectPath(page, sessionHref(sessionID))
   })
 
   test("does not navigate to an ID that is absent from the current server", async ({ page }) => {
@@ -353,7 +434,12 @@ test.describe("session ID links", () => {
   })
 })
 
-async function setup(page: Page, events?: () => OpenCodeEvent[], nestedDepth: 0 | 1 | 2 = 0) {
+async function setup(
+  page: Page,
+  events?: () => OpenCodeEvent[],
+  nestedDepth: 0 | 1 | 2 = 0,
+  input: Partial<WorkspaceInput> = {},
+) {
   await mockWorkspace(page, {
     name: "SubagentNavigation",
     sessions: [
@@ -370,6 +456,7 @@ async function setup(page: Page, events?: () => OpenCodeEvent[], nestedDepth: 0 
     events,
     eventRetry: events ? 16 : undefined,
     seed: { tabs: [parentID] },
+    ...input,
   })
   // The child session resolves by ID but is absent from the session list,
   // matching a subagent session that has not been loaded into the list cache yet.
@@ -402,7 +489,11 @@ function titleInlineStart(title: Locator) {
   return title.evaluate((element) => {
     const range = document.createRange()
 
-    range.selectNodeContents(element)
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+    const text = walker.nextNode()
+
+    if (!text) return 0
+    range.selectNodeContents(text)
 
     const bounds = range.getBoundingClientRect()
 

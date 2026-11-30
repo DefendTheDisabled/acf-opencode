@@ -34,6 +34,10 @@ export function locationErrors<A, E, R>(effect: Effect.Effect<A, E, R>) {
   )
 }
 
+// ACF: plugin readiness waits (changes index V2-72 F-2, V2-89; kept at the v2.4.3 merge for parity). Upstream
+// #62796/#63814 removed server-handler waits in favour of client waits; ACF keeps a bounded wait in the handlers
+// that read or act on plugin-provided entries, so a cold Location's first answer is complete or an explicit 503,
+// never an early empty list or not-found. A settled Location adds no wait.
 export const awaitPlugins = Plugin.awaitActivation.pipe(
   Effect.timeoutOrElse({
     duration: "5 seconds",

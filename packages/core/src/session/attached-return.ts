@@ -19,6 +19,12 @@ import type { SessionStore } from "./store.js"
 
 type DatabaseService = Database.Interface["db"]
 
+/**
+ * Whether a session's current Job is a live delegated run: a running subagent generation. The hold, the zero-line
+ * and the shell's kill-on-timeout inside a delegated run (#63699, `ShellTool`) all use this one test.
+ */
+export const isLiveRun = (job: Job.Info | undefined) => job?.type === "subagent" && job.status === "running"
+
 /** Whether a notice with this id is already in the session's inbox or transcript as a synthetic row (native order). */
 export const admitted = Effect.fnUntraced(function* (
   db: DatabaseService,
@@ -117,7 +123,7 @@ export const zeroEpoch = Effect.fnUntraced(function* (
   sessionID: SessionSchema.ID,
 ) {
   const job = yield* input.jobs.get(sessionID)
-  if (job?.type !== "subagent" || job.status !== "running") return false
+  if (!job || !isLiveRun(job)) return false
   const live = (yield* input.jobs.live).find((entry) => entry.id === sessionID && entry.generation === job.generation)
   const since = live?.recovery.kind === "subagent" ? live.recovery.since : undefined
   const messages =
@@ -159,8 +165,7 @@ export const decide = Effect.fnUntraced(function* (
   sessionID: SessionSchema.ID,
   scope: SessionInbox.Promotable,
 ) {
-  const job = yield* input.jobs.get(sessionID)
-  if (job?.type !== "subagent" || job.status !== "running") return "end" satisfies Hold
+  if (!isLiveRun(yield* input.jobs.get(sessionID))) return "end" satisfies Hold
   if ((yield* owed(input.jobs, input.db, sessionID)).length > 0) return "wait" satisfies Hold
   if ((yield* SessionInbox.nextPromotable(input.db, sessionID, scope)) !== undefined) return "drain" satisfies Hold
   return "end" satisfies Hold

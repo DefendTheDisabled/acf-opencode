@@ -29,20 +29,39 @@ export function decide(service: LocalService, options: DiscoverOptions) {
   }
   if (!service.compatible)
     return fail(
-      "Background service uses an incompatible health protocol. Update this client or explicitly restart the service.",
+      refuse(
+        new Error(
+          "Background service uses an incompatible health protocol. Update this client or explicitly restart the service.",
+        ),
+      ),
     )
   if (service.state === "ready") return { _tag: "reuse" } as const
-  if (service.state === "failed") return fail("Background service failed to start")
+  if (service.state === "failed") return fail(new Error("Background service failed to start"))
   return { _tag: "wait" } as const
 }
 
-function fail(message: string) {
-  return { _tag: "fail" as const, error: new Error(message) }
+function fail(error: Error) {
+  return { _tag: "fail" as const, error }
 }
 
-/** The default registration file. */
+/**
+ * The default registration file. An empty `XDG_STATE_HOME` means unset, matching the XDG
+ * specification and `roots()` in `packages/util/src/global-roots.ts`, so the client and server
+ * always resolve the same registration path.
+ */
 export function fallback() {
-  return join(process.env["XDG_STATE_HOME"] ?? join(homedir(), ".local", "state"), "opencode", "service.json")
+  return join(process.env["XDG_STATE_HOME"] || join(homedir(), ".local", "state"), "opencode", "service.json")
+}
+
+/**
+ * ACF: whether a registration's `url` is a service address: an absolute http: or https: URL, which a client can probe
+ * and connect to. Text that does not parse, and a URL of another scheme (`data:`, `file:`), are not one; probing them
+ * throws from `new URL` or reaches something other than a service.
+ */
+export function serviceAddress(url: string) {
+  if (!URL.canParse(url)) return false
+  const protocol = new URL(url).protocol
+  return protocol === "http:" || protocol === "https:"
 }
 
 /** Whether two registrations describe the same service instance. */
@@ -172,10 +191,12 @@ function decodeInfo(input: unknown) {
  * deliberate restart, which checks the process's identity before signalling it, rather than ending it on silence.
  */
 export function busyError(info: Info, timing: EnsureTiming) {
-  return new Error(
-    `The background service (PID ${info.pid}) has not answered for ${Math.ceil(timing.unresponsiveTimeout / 1000)} s ` +
-      "and was left running: it may be busy. If it stays stuck, run `opencode service restart`, which interrupts the " +
-      "current step of every session.",
+  return refuse(
+    new Error(
+      `The background service (PID ${info.pid}) has not answered for ${Math.ceil(timing.unresponsiveTimeout / 1000)} s ` +
+        "and was left running: it may be busy. If it stays stuck, run `opencode service restart`, which interrupts the " +
+        "current step of every session.",
+    ),
   )
 }
 
@@ -184,9 +205,11 @@ export function busyError(info: Info, timing: EnsureTiming) {
  * new service could not bind the address, and the answer does not identify a process to stop.
  */
 export function unverifiedError(info: Info, detail: string) {
-  return new Error(
-    `The registered background service (PID ${info.pid}) could not be confirmed: ${info.url} ${detail}. Nothing was ` +
-      "started or stopped. If it stays this way, run `opencode service restart`.",
+  return refuse(
+    new Error(
+      `The registered background service (PID ${info.pid}) could not be confirmed: ${info.url} ${detail}. Nothing was ` +
+        "started or stopped. If it stays this way, run `opencode service restart`.",
+    ),
   )
 }
 
@@ -197,10 +220,24 @@ export function unverifiedError(info: Info, detail: string) {
  * or a hand edit; the operator, who can check that no service is running, may remove the file.
  */
 export function unreadableError(file: string) {
-  return new Error(
-    `The background service registration ${file} exists but could not be read, so no service was started or ` +
-      "stopped: one may still be running from it. If no OpenCode service is running, delete that file and try again.",
+  return refuse(
+    new Error(
+      `The background service registration ${file} exists but could not be read, so no service was started or ` +
+        "stopped: one may still be running from it. If no OpenCode service is running, delete that file and try again.",
+    ),
   )
+}
+
+/**
+ * ACF: marks a known refusal, a condition whose message says what to do. The CLI prints a marked error's message
+ * alone, without a stack trace, and exits 1 as for any failure (packages/cli/src/index.ts, which tests the key without
+ * importing the client). An unmarked failure keeps its trace.
+ */
+export const knownRefusal = Symbol.for("acf.refusal")
+
+export function refuse<E extends Error>(error: E): E {
+  Object.defineProperty(error, knownRefusal, { value: true })
+  return error
 }
 
 /**
@@ -209,11 +246,28 @@ export function unreadableError(file: string) {
  * signalled; the operator, who can check the PID, may end it.
  */
 export function unconfirmed(info: Info, automatic: boolean) {
-  return new Error(
-    `Could not confirm which process listens on ${info.url}, so the background service (PID ${info.pid}) was not ` +
-      (automatic
-        ? "replaced. Run `opencode service restart` to replace it."
-        : `stopped. If you are sure PID ${info.pid} is the service, end it with your system's process tools.`),
+  return refuse(
+    new Error(
+      `Could not confirm which process listens on ${info.url}, so the background service (PID ${info.pid}) was not ` +
+        (automatic
+          ? "replaced. Run `opencode service restart` to replace it."
+          : `stopped. If you are sure PID ${info.pid} is the service, end it with your system's process tools.`),
+    ),
+  )
+}
+
+/**
+ * ACF: what a stop or replacement reports when the operating system shows only other PIDs listening on the registered
+ * address. The registered PID is not identified as holding it, so nothing is signalled; the operator, who can check
+ * those PIDs, may end them.
+ */
+export function foreignPortError(info: Info, owners: ReadonlyArray<number>) {
+  const pids = owners.join(", ")
+  return refuse(
+    new Error(
+      `Port of ${info.url} belongs to PID ${pids}, not the registered service PID ${info.pid}; nothing was stopped. ` +
+        `If PID ${pids} should not hold that port, end it with your system's process tools.`,
+    ),
   )
 }
 
@@ -222,9 +276,11 @@ export function unconfirmed(info: Info, automatic: boolean) {
  * address, so it is no longer identified as the service and is not force-stopped.
  */
 export function lingering(info: Info) {
-  return new Error(
-    `Server process ${info.pid} did not stop and no longer shows as listening on ${info.url}, so it was not ` +
-      `force-stopped. If it stays, end PID ${info.pid} with your system's process tools.`,
+  return refuse(
+    new Error(
+      `Server process ${info.pid} did not stop and no longer shows as listening on ${info.url}, so it was not ` +
+        `force-stopped. If it stays, end PID ${info.pid} with your system's process tools.`,
+    ),
   )
 }
 

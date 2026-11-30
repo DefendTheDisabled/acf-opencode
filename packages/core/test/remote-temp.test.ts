@@ -44,11 +44,11 @@ const configured = new Document({
   type: "document",
   path: AbsolutePath.make(path.resolve("/config/opencode.json")),
   info: Schema.decodeUnknownSync(Info)({
-    experimental: { work_dir: remoteWork },
+    work_dir: remoteWork,
   }),
 })
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Shell.node, FileAccess.node, Global.node]), [
+  AppNodeBuilder.build(LayerNode.group([Shell.node, FileAccess.node, Environment.node, Global.node]), [
     Config.node.replace(Config.testLayer([configured])),
     Global.node.replace(nestedTempGlobalLayer),
     Location.node.replace(remote),
@@ -80,8 +80,11 @@ describe("CP062 remote temp policy boundary", () => {
   it.live("agentTemp never sends host temp defaults to a remote shell", () =>
     Effect.gen(function* () {
       const shell = yield* Shell.Service
+      const host = yield* Environment.Service
+      // ACF: the new explicit execution target, not its Location alone, decides whether host defaults apply.
+      const environment = { ...host, local: false, id: Environment.ID.make("wrk_cp062") }
       const error = yield* shell
-        .create({ command: "not executed", shell: "pwsh", agentTemp: true }, (invocation) =>
+        .create({ command: "not executed", shell: "pwsh", agentTemp: true, environment }, (invocation) =>
           Effect.gen(function* () {
             expect(invocation.env.TEMP).toBeUndefined()
             expect(invocation.env.TMP).toBeUndefined()

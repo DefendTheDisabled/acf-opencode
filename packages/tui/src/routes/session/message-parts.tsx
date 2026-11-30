@@ -1,5 +1,5 @@
 import { createMemo, createSignal, Match, Show, Switch } from "solid-js"
-import { RGBA, TextAttributes, type MouseEvent } from "@opentui/core"
+import { RGBA, TextAttributes, type MarkdownRenderable, type MouseEvent } from "@opentui/core"
 import { useRenderer, type JSX } from "@opentui/solid"
 import type {
   SessionMessageAssistant,
@@ -12,10 +12,13 @@ import { reasoningSummary } from "../../context/thinking"
 import { usePlugin } from "../../plugin/context"
 import { SplitBorder } from "../../ui/border"
 import { usePathClick } from "../../ui/path-click"
+import { createWindowsPathContent } from "../../ui/windows-path-content"
 import { Locale } from "../../util/locale"
 import { use } from "./render-context"
 import { generateThinkingSyntax } from "./thinking-syntax"
 import { canonicalToolName } from "../../util/tool-display"
+import { useSessionLinks } from "../../ui/session-link"
+import { useFindHighlight } from "./find-view"
 
 export const INLINE_TOOL_ICON_WIDTH = 2
 
@@ -47,13 +50,6 @@ export function ReasoningPart(props: {
   message: SessionMessageAssistant
 }) {
   const theme = useTheme()
-  const { currentSyntax: syntax } = useThemes()
-  const renderer = useRenderer()
-  // ACF: a plain click on an absolute path shows it in the file manager (ui/path-click.ts).
-  const onPathClick = usePathClick()
-  const thinkingSyntax = createSyntaxStyleMemo(() =>
-    generateThinkingSyntax(syntax(), theme.text.muted, renderer.nativeScene),
-  )
   const ctx = use()
   // Collapsed by default in hide mode: a single line throughout, so the
   // layout never shifts. Click to open the full markdown block, click to close.
@@ -102,20 +98,61 @@ export function ReasoningPart(props: {
               borderColor={theme.decrease(theme.background.base)}
               paddingLeft={inMinimal() ? 3 : 1}
             >
-              <code
-                filetype="markdown"
-                drawUnstyledText={false}
-                streaming={true}
-                syntaxStyle={thinkingSyntax()}
-                content={content()}
-                conceal={ctx.markdownMode() === "rendered"}
-                fg={theme.text.muted}
-                onMouseUp={onPathClick}
-              />
+              <ReasoningBody content={content()} streaming={!isDone()} sourceStreaming={true} />
             </box>
           </box>
         </Show>
       </box>
+    </Show>
+  )
+}
+
+/**
+ * Reasoning in the reasoning colors. Rendered mode draws it with OpenTUI's native Markdown, as answers are drawn, so
+ * none of it goes to the highlighter; source mode keeps the highlighted Markdown source.
+ */
+export function ReasoningBody(props: { content: string; streaming: boolean; sourceStreaming: boolean }) {
+  const ctx = use()
+  const theme = useTheme()
+  const { currentSyntax: syntax } = useThemes()
+  const renderer = useRenderer()
+  // ACF: absolute paths are clickable in both highlighted source and rendered reasoning.
+  const onPathClick = usePathClick()
+  const rendered = () => ctx.markdownMode() === "rendered"
+  const markdown = createWindowsPathContent(
+    () => props.content,
+    () => props.streaming,
+    renderer.clock,
+    rendered,
+  )
+  const thinkingSyntax = createSyntaxStyleMemo(() =>
+    generateThinkingSyntax(syntax(), theme.text.muted, renderer.nativeScene),
+  )
+  return (
+    <Show
+      when={rendered()}
+      fallback={
+        <code
+          filetype="markdown"
+          drawUnstyledText={false}
+          streaming={props.sourceStreaming}
+          syntaxStyle={thinkingSyntax()}
+          content={props.content}
+          conceal={false}
+          fg={theme.text.muted}
+          onMouseUp={onPathClick}
+        />
+      }
+    >
+      <markdown
+        syntaxStyle={thinkingSyntax()}
+        content={markdown()}
+        streaming={props.streaming}
+        tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
+        conceal={true}
+        fg={theme.text.muted}
+        onMouseUp={onPathClick}
+      />
     </Show>
   )
 }
@@ -177,12 +214,26 @@ function ReasoningHeader(props: {
 export function TextPart(props: {
   last: boolean
   part: SessionMessageAssistantText
+  partID: string
   message: SessionMessageAssistant
 }) {
+  const links = useSessionLinks()
+  const find = useFindHighlight(() => ({
+    messageID: props.message.id,
+    partID: props.partID,
+    text: props.part.text.trim(),
+  }))
   return (
     <Show when={props.part.text.trim()}>
       <box paddingLeft={3} flexShrink={0}>
-        <AssistantMarkdown content={props.part.text.trim()} streaming={props.message.time.completed === undefined} />
+        <AssistantMarkdown
+          decorate={(node) => {
+            links(node)
+            find(node)
+          }}
+          content={props.part.text.trim()}
+          streaming={props.message.time.completed === undefined}
+        />
       </box>
     </Show>
   )
@@ -192,29 +243,40 @@ export function TextPart(props: {
  * Markdown rendered as an assistant reply is: the reply's own text, and (ACF CP-ocp-121 §14.4) the explanation a User
  * Task call carries, so headings, lists, code blocks, theme colours and path clicks match.
  */
-export function AssistantMarkdown(props: { content: string; streaming: boolean }) {
+export function AssistantMarkdown(props: {
+  content: string
+  streaming: boolean
+  decorate?: (node: MarkdownRenderable) => void
+}) {
   const ctx = use()
   const theme = useTheme()
   const { currentSyntax: syntax } = useThemes()
   const plugins = usePlugin()
-  // ACF: a plain click on an absolute path shows it in the file manager (ui/path-click.ts).
+  // ACF: native session targets claim their click first in Markdown's ref. The enclosing box handles remaining
+  // plain paths and lets explicit Markdown links bubble to the session route, without replacing the ref's handler.
   const onPathClick = usePathClick()
+  const rendered = () => ctx.markdownMode() === "rendered"
+  const markdown = createWindowsPathContent(
+    () => props.content,
+    () => props.streaming,
+    useRenderer().clock,
+    rendered,
+  )
   return (
-    <>
+    <box flexShrink={0} onMouseUp={onPathClick}>
       {/* Configure custom nodes before parsing; apply content before streaming so completion keeps the final tokens. */}
       <markdown
+        ref={(node) => props.decorate?.(node)}
         syntaxStyle={syntax()}
-        renderNode={plugins.markdown()}
-        content={props.content}
+        renderBlock={plugins.markdown()}
+        content={markdown()}
         streaming={props.streaming}
-        internalBlockMode="top-level"
-        tableOptions={{ style: "grid", cellPaddingX: 1 }}
-        conceal={ctx.markdownMode() === "rendered"}
+        tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: theme.border.base }}
+        conceal={rendered()}
         fg={theme.markdown.text}
         bg={theme.background.base}
-        onMouseUp={onPathClick}
       />
-    </>
+    </box>
   )
 }
 

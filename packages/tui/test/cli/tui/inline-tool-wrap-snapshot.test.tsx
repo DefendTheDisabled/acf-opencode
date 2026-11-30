@@ -231,11 +231,12 @@ describe("TUI inline tool wrapping", () => {
     ).toEqual([{ message: "valid", range: { start: { line: 2, character: 3 } } }])
   })
 
-  test("labels only detached or async subagents as background", () => {
-    expect(isBackgroundSubagent({ status: "running" }, "running")).toBeFalse()
-    expect(isBackgroundSubagent({ status: "running" }, "completed")).toBeTrue()
-    expect(isBackgroundSubagent({ status: "running" }, "error")).toBeFalse()
-    expect(isBackgroundSubagent({ status: "completed" }, "completed")).toBeFalse()
+  test("classifies a returned running subagent separately from waited, failed, and completed calls", () => {
+    // ACF: the released-running positive must not include mere progress on a blocking call.
+    expect(isBackgroundSubagent({ status: "running" }, "completed")).toBe(true)
+    expect(isBackgroundSubagent({ status: "running" }, "running")).toBe(false)
+    expect(isBackgroundSubagent({ status: "running" }, "error")).toBe(false)
+    expect(isBackgroundSubagent({ status: "completed" }, "completed")).toBe(false)
   })
 
   test("labels only explicit subagent model overrides", () => {

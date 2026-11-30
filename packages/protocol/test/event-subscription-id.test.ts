@@ -54,12 +54,13 @@ test("no endpoint takes a subscription ID in its path, query, headers or body; s
   expect(accepting).toEqual([])
 
   // The positive control: the same walk finds the ID where it is returned, so an empty list above is not blindness.
-  // The event stream's frames are an opaque JSON string in this document, so its ID shows only in server info here;
-  // the stream's frame schema is checked below.
+  // Since Effect 4.1.0 the document describes the event stream's JSON-string frames by their content schema, so the
+  // walk reaches the ID through server.connected as well as through server info; the frame schema is checked below.
   const returning = operations
     .filter(({ operation }) => [...reaches(spec, operation.responses ?? {})].some((name) => isTarget(name)))
     .map(({ path, method }) => `${method.toUpperCase()} ${path}`)
-  expect(returning).toEqual(["GET /api/info"])
+    .sort()
+  expect(returning).toEqual(["GET /api/event", "GET /api/info"])
 
   // An untyped input could still carry an ID, so no input parameter or body field may be named for one either.
   const idName = /subscription|eventstream/i
@@ -101,4 +102,19 @@ test("the event stream's server.connected frame declares the subscription ID's f
   expect(Exit.isSuccess(decode(frame(`evs_${"0".repeat(32)}`)))).toBe(true)
   expect(Exit.isSuccess(decode(frame("ses_not_a_subscription")))).toBe(false)
   expect(Exit.isSuccess(decode({ id: "evt_test", created: 0, type: "server.connected", data: {} }))).toBe(true)
+})
+
+// v2.4.3: upstream's `stream` ID (#63998, a random UUID the experimental space endpoints accept) travels beside the
+// subscription ID in the same frame. They are two IDs: decoding keeps both, and neither stands in for the other.
+test("server.connected carries upstream's stream ID beside the subscription ID", () => {
+  const decode = Schema.decodeUnknownExit(OpenCodeEvent)
+  const stream = "0f8fad5b-d9cb-469f-a165-70867728950e"
+  const subscription = `evs_${"0".repeat(32)}`
+  const frame = (data: unknown) => ({ id: "evt_test", created: 0, type: "server.connected", data })
+  const both = decode(frame({ stream, experimental: { subscription } }))
+  expect(Exit.isSuccess(both)).toBe(true)
+  if (Exit.isSuccess(both)) expect(both.value).toMatchObject({ data: { stream, experimental: { subscription } } })
+  expect(Exit.isSuccess(decode(frame({ stream })))).toBe(true)
+  // The stream's UUID is not a subscription ID, and the subscription's format check still holds beside a stream.
+  expect(Exit.isSuccess(decode(frame({ stream, experimental: { subscription: stream } })))).toBe(false)
 })

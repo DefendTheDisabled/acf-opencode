@@ -4,7 +4,12 @@ import { interlinkIDs, interlinkWindowFixture, recipientLabel } from "./fixture/
 import { interlinkPeerLabel, interlinkSent } from "../src/util/interlink-sent"
 import { stringWidth } from "../src/util/string-width"
 
-const config = { animations: false, tabs: { mode: "off" as const }, session: { sidebar: "hide" as const } }
+const config = {
+  animations: false,
+  tabs: { mode: "off" as const },
+  // ACF: inspect the sent/received rows directly rather than inside the new default activity group (#63207).
+  session: { sidebar: "hide" as const, verbosity: "medium" as const },
+}
 
 test.each([140, 60])(
   "Interlink %s: sent/received direction, current title first, one row and no model-written identity",

@@ -9,7 +9,9 @@ import { Keymap } from "../../context/keymap"
 import { useTheme, useThemes } from "../../context/theme"
 import { usePlugin } from "../../plugin/context"
 import { DIALOG_INSET, DialogBleed, DialogFooter, DialogHeader, DialogLayout } from "../../ui/dialog"
+import { useSessionLinks } from "../../ui/session-link"
 import { useToast } from "../../ui/toast"
+import { completeWindowsPathContent } from "../../ui/windows-path-content"
 import { getScrollAcceleration } from "../../util/scroll"
 
 // session.generate exposes the session's tools but runs no tool loop, so a
@@ -96,6 +98,8 @@ export function Answer(props: {
   const overlay = useTheme()
   const syntax = useThemes().currentSyntax
   const config = useConfig().data
+  // ACF V2-90: the answer is already complete. Repair only its rendered view; Copy still uses the raw answer.
+  const markdown = createMemo(() => completeWindowsPathContent(props.answer))
   const dimensions = useTerminalDimensions()
   const maxHeight = createMemo(() => Math.max(8, Math.floor(dimensions().height * 0.6)))
   const [copied, setCopied] = createSignal(false)
@@ -172,12 +176,12 @@ export function Answer(props: {
         >
           <box paddingLeft={DIALOG_INSET} paddingRight={DIALOG_INSET} paddingTop={1} paddingBottom={1}>
             <markdown
+              ref={useSessionLinks()}
               syntaxStyle={syntax()}
-              renderNode={props.markdown()}
-              content={props.answer}
+              renderBlock={props.markdown()}
+              content={markdown()}
               conceal
-              internalBlockMode="top-level"
-              tableOptions={{ style: "grid", cellPaddingX: 1 }}
+              tableOptions={{ style: "grid", cellPaddingX: 1, borderColor: overlay.border.base }}
               fg={overlay.markdown.text}
               bg={overlay.background.raised.high}
             />

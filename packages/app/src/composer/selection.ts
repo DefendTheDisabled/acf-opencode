@@ -7,7 +7,16 @@ import { useProviders } from "@/providers/catalog/providers"
 import { useData } from "@/runtime/server/current"
 import { normalizeAgentList, normalizeProviderList } from "@/runtime/server/global-sync/utils"
 import { useModels } from "@/providers/models/models"
-import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "@/providers/models/variant"
+import {
+  cycleModelVariant,
+  durableVariantSelection,
+  getConfiguredAgentVariant,
+  INHERIT_VARIANT,
+  resolveModelVariant,
+  variantSelectionFrom,
+} from "@/providers/models/variant"
+import { cycleModelSpeed } from "@/providers/models/speed"
+import type { AgentChoices } from "@/providers/models/selection-machine"
 import { useComposerState } from "./persistence"
 import { useConfiguredModel } from "@/providers/models/configured"
 import { useGlobal } from "@/runtime/server/runtime"
@@ -197,12 +206,24 @@ export function createComposerModelSelection(input: {
       .filter((item): item is NonNullable<typeof item> => !!item),
   )
 
+  const currentKey = () => {
+    const item = current()
+
+    return item && { providerID: item.provider.id, modelID: item.id }
+  }
+
   const selection = {
     trackSessionCommit: local.model.trackSessionCommit,
-    remembered: () => Object.fromEntries(Object.entries(remembered).map(([name, model]) => [name, { model }])),
+    remembered: (): AgentChoices =>
+      Object.fromEntries(
+        Object.entries(remembered).flatMap(([name, model]) =>
+          model ? [[name, { providerID: model.providerID, modelID: model.modelID, variant: INHERIT_VARIANT }]] : [],
+        ),
+      ),
     ready: Object.assign(() => models.ready() && configuredModel.ready(), { promise: models.ready.promise }),
     key,
     current,
+    // ACF: assembly asks whether the implicit role effort is valid before submitting.
     error() {
       try {
         resolveVariant()
@@ -211,12 +232,45 @@ export function createComposerModelSelection(input: {
         return error.message
       }
     },
+    standard() {
+      const item = currentKey()
+
+      return item && models.find(models.standard(item))
+    },
     recent: recentModels,
     favorite: { list: favoriteModels, toggle: models.favorite.toggle },
-    list: models.list,
+    list: models.listed,
+    speed: {
+      list() {
+        const item = currentKey()
+
+        return item ? models.speed.list(item) : []
+      },
+      current() {
+        const item = currentKey()
+
+        return item && models.speed.of(item)
+      },
+      set(value: string | undefined) {
+        batch(() => {
+          const item = currentKey()
+          const target = item && models.speed.model(item, value)
+
+          if (!target) return
+          models.speed.remember(target, value)
+          selection.set(target)
+        })
+      },
+      cycle() {
+        const items = selection.speed.list()
+
+        if (items.length === 0) return
+        selection.speed.set(cycleModelSpeed(selection.speed.current(), items))
+      },
+    },
     cycle(direction: 1 | -1) {
       const items = recentModels()
-      const item = current()
+      const item = selection.standard()
 
       if (!item) return
       const index = items.findIndex((entry) => entry.provider.id === item.provider.id && entry.id === item.id)
@@ -228,17 +282,35 @@ export function createComposerModelSelection(input: {
 
       if (next) selection.set({ providerID: next.provider.id, modelID: next.id })
     },
-    set(item: ModelKey | undefined, options?: { recent?: boolean }) {
+    set(picked: ModelKey | undefined, options?: { recent?: boolean }) {
       batch(() => {
-        if (item && !valid(item)) return
-        const previous = current()
-        const same = item && previous?.provider.id === item.providerID && previous.id === item.modelID
-        // A failed implicit default is not an explicit native default (null).
-        prompt.model.set(
-          item
-            ? { ...item, variant: same && !selection.error() ? (selection.variant.current() ?? null) : undefined }
-            : undefined,
-        )
+        if (picked && !valid(picked)) return
+        // A model runs at the speed last used with it.
+        const item = picked && models.speed.remembered(picked)
+        const previous = currentKey()
+        const prompted = prompt.model.current()
+
+        // Keep explicit choices across speeds, but resolve inherited variants for the target.
+        const same =
+          item &&
+          previous &&
+          models.standard(previous).modelID === models.standard(item).modelID &&
+          previous.providerID === item.providerID
+
+        const agent = input.agent()
+        // ACF: an explicit pick of the current role model preserves its resolved effort; an error is not Default.
+        const variant =
+          agent && roleProfiles([agent])
+            ? item &&
+              previous?.providerID === item.providerID &&
+              previous.modelID === item.modelID &&
+              !selection.error()
+              ? (selection.variant.current() ?? null)
+              : undefined
+            : same && prompted && valid(prompted)
+              ? prompted.variant
+              : undefined
+        prompt.model.set(item ? { ...item, variant } : undefined)
 
         if (!item) return
         models.setVisibility(item, true)
@@ -250,27 +322,16 @@ export function createComposerModelSelection(input: {
     setVisibility: models.setVisibility,
     variant: {
       configured(model = current()) {
-        const item = input.agent()
+        if (!model) return
 
-        if (!item || !model) return
+        const key = { providerID: model.provider.id, modelID: model.id }
+        const target = { ...key, baseModelID: models.standard(key).modelID, variants: model.variants }
         const global = configuredModel()
 
         return (
-          getConfiguredAgentVariant({
-            agent: { model: item.model, variant: item.variant },
-            model: { providerID: model.provider.id, modelID: model.id, variants: model.variants },
-          }) ??
-          getConfiguredAgentVariant({
-            agent: { model: global, variant: global?.variant },
-            model: { providerID: model.provider.id, modelID: model.id, variants: model.variants },
-          })
+          getConfiguredAgentVariant({ agent: input.agent(), model: target }) ??
+          getConfiguredAgentVariant({ agent: { model: global, variant: global?.variant }, model: target })
         )
-      },
-      selected() {
-        const model = prompt.model.current()
-        const agent = input.agent()
-
-        return model && ((agent && roleProfiles([agent])) || valid(model)) ? model.variant : undefined
       },
       current(item?: ModelKey) {
         try {
@@ -298,7 +359,7 @@ export function createComposerModelSelection(input: {
         this.set(
           cycleModelVariant({
             variants,
-            selected: this.current() ?? null,
+            selected: durableVariantSelection(this.current()),
             configured: undefined,
           }),
         )
@@ -309,20 +370,29 @@ export function createComposerModelSelection(input: {
   function resolveVariant(item?: ModelKey) {
     const model = item ? models.find(item) : current()
     const same = !item || (current()?.provider.id === item.providerID && current()?.id === item.modelID)
-    const explicit = same ? selection.variant.selected() : undefined
-    const preferred = model ? models.variant.get({ providerID: model.provider.id, modelID: model.id }) : undefined
+    const prompted = prompt.model.current()
     const agent = input.agent()
-    if (agent && roleProfiles([agent])) {
-      if (explicit === null) return
-      if (explicit !== undefined) return explicit
+    const roles = agent && roleProfiles([agent])
+    const explicit =
+      same && prompted && (roles || valid(prompted)) ? variantSelectionFrom(prompted.variant) : INHERIT_VARIANT
+    const configured = selection.variant.configured(model)
+    const preferred = model
+      ? models.variant.get(
+          { providerID: model.provider.id, modelID: model.id },
+          { siblingFallback: configured === undefined },
+        )
+      : undefined
+    if (roles) {
+      if (explicit.type === "default") return
+      if (explicit.type === "named") return explicit.value
     }
-    if (agent && roleProfiles([agent]) && model) {
+    if (roles && model) {
       const value = preferredModel(
         agent,
         { providerID: model.provider.id, id: model.id },
         {
           saved: preferred,
-          fallback: selection.variant.configured(model),
+          fallback: configured,
           variants: Object.keys(model.variants ?? {}),
         },
       ).variant
@@ -331,7 +401,7 @@ export function createComposerModelSelection(input: {
     return resolveModelVariant({
       variants: Object.keys(model?.variants ?? {}),
       selected: explicit,
-      configured: selection.variant.configured(model),
+      configured,
       preferred,
     })
   }

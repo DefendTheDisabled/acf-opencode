@@ -44,7 +44,13 @@ async function open(width: number, name: string, input: Record<string, unknown>,
     width,
     height: 30,
     args: { sessionID: session.id },
-    config: { animations: false, tabs: { mode: "off" }, ...config },
+    config: {
+      animations: false,
+      tabs: { mode: "off" },
+      ...config,
+      // ACF: measure the tool's own collapsed row, not the default outer activity group (#63207).
+      session: { verbosity: "medium", ...config.session },
+    },
     fetch: (url) => {
       if (url.pathname === "/api/session") return json({ data: [session], cursor: {} })
       if (url.pathname === `/api/session/${session.id}`) return json({ data: session })

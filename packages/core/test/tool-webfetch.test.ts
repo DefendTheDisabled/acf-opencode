@@ -3,6 +3,8 @@ import { Duration, Effect, Fiber, Layer, Schema } from "effect"
 import * as TestClock from "effect/testing/TestClock"
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { Permission } from "@opencode/core/permission"
@@ -10,16 +12,14 @@ import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { WebFetchTool } from "@opencode/core/tool/plugin/webfetch"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Image } from "@opencode/core/image"
 import { testEffect } from "./lib/effect"
-import { imagePassthrough } from "./lib/image"
 import { permissionLayer } from "./lib/permission"
-import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "./lib/tool"
+import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions, toolNodeReplacements } from "./lib/tool"
 
 const webFetchToolNode = makeLocationNode({
   name: "test/webfetch-tool-plugin",
   layer: Layer.effectDiscard(registerToolPlugin(WebFetchTool.Plugin)),
-  deps: [Tool.node, Permission.node, LayerNodePlatform.httpClient],
+  deps: [Tool.node, Config.node, Flag.node, Permission.node, LayerNodePlatform.httpClient],
 })
 
 const sessionID = Session.ID.make("ses_webfetch_test")
@@ -56,8 +56,7 @@ const permission = permissionLayer({
 })
 const toolLayer = (replacements: LayerNode.Replacements = []) =>
   AppNodeBuilder.build(LayerNode.group([Tool.node, webFetchToolNode]), [
-    Permission.node.replace(permission),
-    Image.node.replace(imagePassthrough),
+    ...toolNodeReplacements(permission),
     ...replacements,
   ])
 const it = testEffect(toolLayer([LayerNodePlatform.httpClient.replace(http)]))
@@ -191,6 +190,7 @@ describe("WebFetchTool helpers", () => {
     expect(output).toHaveLength(WebFetchTool.MAX_RESPONSE_BYTES - 64 * 1024)
   })
 
+  // ACF: B's table kept the one-byte control beside the multibyte cases.
   test.each(["x", "\u00e9", "\u{1f600}"])("preserves UTF-8 boundaries at the content limit for %s", (character) => {
     const budget = WebFetchTool.MAX_RESPONSE_BYTES - 64 * 1024
     const fitting = "aa" + character.repeat(Math.floor((budget - 2) / Buffer.byteLength(character)))
@@ -434,7 +434,7 @@ describe("WebFetchTool registration", () => {
       expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toEqual(["webfetch", "execute"])
       expect(yield* executeTool(registry, call({ url, format: "text", timeout: 4 }))).toEqual({
         status: "completed",
-        output: { url, contentType: "text/plain", format: "text", output: "hello" },
+        output: { contentType: "text/plain", output: "hello" },
         content: [{ type: "text", text: "hello" }],
         metadata: { contentType: "text/plain" },
       })
@@ -659,24 +659,27 @@ describe("WebFetchTool registration", () => {
     }),
   )
 
-  it.effect("converts deeply nested HTML without overflowing", () =>
-    Effect.gen(function* () {
-      reset()
-      respond = () =>
-        Effect.succeed(
-          new Response("<div>".repeat(10_000) + "content" + "</div>".repeat(10_000), {
-            headers: { "content-type": "text/html" },
-          }),
-        )
-      const registry = yield* Tool.Service
-      const url = "https://1.1.1.1/deep-html"
+  // ACF: B's end-to-end depth check, against v2.4.3's renderer, which past 10,000 open elements stops rendering
+  // structure but keeps the text.
+  for (const depth of [10_000, 10_001])
+    it.effect(`converts HTML nested ${depth} deep without overflowing`, () =>
+      Effect.gen(function* () {
+        reset()
+        respond = () =>
+          Effect.succeed(
+            new Response("<div>".repeat(depth) + "content" + "</div>".repeat(depth), {
+              headers: { "content-type": "text/html" },
+            }),
+          )
+        const registry = yield* Tool.Service
+        const url = "https://1.1.1.1/deep-html"
 
-      expect(yield* executeTool(registry, call({ url, format: "markdown" }))).toMatchObject({
-        status: "completed",
-        content: [{ type: "text", text: "content" }],
-      })
-    }),
-  )
+        expect(yield* executeTool(registry, call({ url, format: "markdown" }))).toMatchObject({
+          status: "completed",
+          content: [{ type: "text", text: "content" }],
+        })
+      }),
+    )
 
   it.effect("rejects declared and streamed oversized bodies", () =>
     Effect.gen(function* () {

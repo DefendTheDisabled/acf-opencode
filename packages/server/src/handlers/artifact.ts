@@ -77,6 +77,7 @@ export const makeArtifact = Effect.gen(function* () {
   ) =>
     Effect.gen(function* () {
       const ref = yield* resolveLocation(request, options)
+      // ACF: artifact providers are plugin-registered; wait for the Location's plugins (location.ts awaitPlugins).
       return yield* awaitPlugins.pipe(Effect.andThen(effect), Effect.provide(locations.get(ref)), locationErrors)
     })
 

@@ -18,6 +18,7 @@ import { RUN_THEME_FALLBACK, transparent, type RunTheme } from "./theme"
 import type { EntryLayout, RunEntryBody, ScrollbackOptions, StreamCommit, TurnSummary } from "./types"
 import { todoMarker } from "../util/todo"
 import { PatchDiff } from "../component/patch-diff"
+import { createWindowsPathContent } from "../ui/windows-path-content"
 
 export function entryGroupKey(commit: StreamCommit): string | undefined {
   if (!commit.partID) {
@@ -85,6 +86,7 @@ export function RunEntryContent(props: {
   body?: RunEntryBody
   theme?: RunTheme
   opts?: ScrollbackOptions
+  snapshot?: boolean
 }) {
   const renderer = useRenderer()
   const borrowers: Renderable[] = []
@@ -119,6 +121,12 @@ export function RunEntryContent(props: {
     const next = body()
     return next.type === "markdown" ? next : undefined
   })
+  // ACF V2-90: the subagent overlay can redraw a streamed entry; a static snapshot always needs its exact final text.
+  const markdownContent = createWindowsPathContent(
+    () => markdown()?.content ?? "",
+    () => !props.snapshot && streaming(),
+    renderer.clock,
+  )
   const code_snapshot = createMemo(() => {
     const next = structured()
     return next?.kind === "code" ? next : undefined
@@ -315,7 +323,7 @@ export function RunEntryContent(props: {
               width="100%"
               syntaxStyle={syntax()}
               streaming={streaming()}
-              content={markdown()!.content}
+              content={markdownContent()}
               fg={color()}
               tableOptions={mono ? monoMarkdownTableOptions : { widthMode: "content" }}
             />
@@ -343,6 +351,7 @@ export function entryWriter(input: {
         body={input.body}
         theme={{ ...theme, block: { ...theme.block, syntax } }}
         opts={{ ...input.opts, suppressBackgrounds: true }}
+        snapshot
       />
     )
   }, entryFlags(input.commit))

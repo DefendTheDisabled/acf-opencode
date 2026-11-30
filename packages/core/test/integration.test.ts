@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import path from "path"
-import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer, Logger, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { Credential } from "@opencode/core/credential"
+import { CredentialTable } from "@opencode/core/credential/sql"
+import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -11,8 +13,11 @@ import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
+import { withEnv } from "./fixture/env"
 import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
+import { trackSleeps } from "./lib/clock"
+import { eventually } from "./lib/eventually"
 import { testEffect } from "./lib/effect"
 
 const locationLayer = Layer.succeed(
@@ -20,7 +25,8 @@ const locationLayer = Layer.succeed(
   Location.Service.of(location({ directory: AbsolutePath.make("/integration-test") })),
 )
 const it = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node]), [
+  // ACF: Database is listed so custody tests can store a row the credential service cannot decode.
+  AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node, Database.node]), [
     Location.node.replace(locationLayer),
   ]),
 )
@@ -29,7 +35,7 @@ const failingCredentialNode = makeGlobalNode({
   layer: Layer.succeed(
     Credential.Service,
     Credential.Service.of({
-      lock: () => Effect.die("unused Credential.lock"),
+      refresh: () => Effect.die("unused Credential.refresh"),
       all: () => Effect.succeed([]),
       list: () => Effect.succeed([]),
       get: () => Effect.undefined,
@@ -47,21 +53,6 @@ const failingIt = testEffect(
     Location.node.replace(locationLayer),
   ]),
 )
-
-// Bounded by elapsed time rather than attempts, so a slow child process start on a busy machine still fits.
-function eventually<A, E, R>(
-  effect: Effect.Effect<A, E, R>,
-  predicate: (value: A) => boolean,
-  deadline = Date.now() + 10_000,
-): Effect.Effect<A, E | Error, R> {
-  return Effect.gen(function* () {
-    const value = yield* effect
-    if (predicate(value)) return value
-    if (Date.now() > deadline) return yield* Effect.fail(new Error("Timed out waiting for value"))
-    yield* Effect.promise(() => Bun.sleep(1))
-    return yield* eventually(effect, predicate, deadline)
-  })
-}
 
 describe("Integration", () => {
   it.effect("registers integrations through the editor", () =>
@@ -206,7 +197,7 @@ describe("Integration", () => {
         }),
       ])
       expect((yield* Fiber.join(created)).map((event) => ({ type: event.type, data: event.data }))).toEqual([
-        { type: Credential.Event.Updated.type, data: {} },
+        { type: Credential.Event.Updated.type, data: { integrationID, credentialID: stored[0]?.id } },
         { type: Credential.Event.Switched.type, data: { credentialID: stored[0]?.id, integrationID } },
       ])
     }),
@@ -336,6 +327,201 @@ describe("Integration", () => {
           }),
         }),
       )
+    }),
+  )
+
+  // ACF (V2-8 S2): upstream revokes before removing; ACF removes (custody-checked) first, then revokes what was removed.
+  it.effect("revokes a removed OAuth credential, and still removes it when revocation fails", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make("openai")
+      const methodID = Integration.MethodID.make("chatgpt")
+      const revoked = new Array<string>()
+      yield* integrations.transform((editor) =>
+        editor.method.update({
+          integrationID,
+          method: { id: methodID, type: "oauth", label: "ChatGPT" },
+          authorize: () => Effect.die("unused authorize"),
+          revoke: (credential) =>
+            Effect.sync(() => revoked.push(credential.refresh)).pipe(
+              Effect.andThen(credential.refresh === "broken" ? Effect.fail(new Error("offline")) : Effect.void),
+            ),
+        }),
+      )
+      const create = (refresh: string) =>
+        credentials.create({
+          integrationID,
+          value: Credential.OAuth.make({ type: "oauth", methodID, access: "access", refresh, expires: 1 }),
+        })
+      const working = yield* create("working")
+      const broken = yield* create("broken")
+      const key = yield* credentials.create({
+        integrationID,
+        value: Credential.Key.make({ type: "key", key: "sk-test" }),
+      })
+
+      yield* integrations.connection.remove(working.id)
+      yield* integrations.connection.remove(broken.id)
+      yield* integrations.connection.remove(key.id)
+
+      expect(revoked).toEqual(["working", "broken"])
+      expect(yield* credentials.list(integrationID)).toEqual([])
+    }),
+  )
+
+  // ACF (V2-8 S2): a removal refused by custody (`ifInactive` on the active row, or a foreign owner) keeps the row and
+  // never signs it out at the issuer; the same row is revoked once a removal actually succeeds.
+  it.effect("does not revoke an OAuth credential whose removal is refused", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make("openai")
+      const methodID = Integration.MethodID.make("chatgpt")
+      const revoked = new Array<string>()
+      yield* integrations.transform((editor) =>
+        editor.method.update({
+          integrationID,
+          method: { id: methodID, type: "oauth", label: "ChatGPT" },
+          authorize: () => Effect.die("unused authorize"),
+          revoke: (credential) => Effect.sync(() => revoked.push(credential.refresh)),
+        }),
+      )
+      const active = yield* credentials.create({
+        integrationID,
+        value: Credential.OAuth.make({ type: "oauth", methodID, access: "access", refresh: "active", expires: 1 }),
+      })
+      expect(yield* integrations.connection.remove(active.id, { ifInactive: true })).toBe("active")
+      expect(revoked).toEqual([])
+      expect((yield* credentials.list(integrationID)).map((item) => item.id)).toEqual([active.id])
+      expect(yield* integrations.connection.remove(active.id)).toBe("removed")
+      expect(revoked).toEqual(["active"])
+      expect(yield* credentials.list(integrationID)).toEqual([])
+    }),
+  )
+
+  // ACF (V2-8 S2): logout reads nothing before the custody-checked removal. A row whose stored value cannot be decoded
+  // is refused to a plugin owner as `foreign` and still deleted by an operator, neither revoked; a decodable row of
+  // another owner is refused too.
+  it.effect("refuses an undecodable or foreign row to a plugin owner, and lets an operator delete it unrevoked", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const db = (yield* Database.Service).db
+      const integrationID = Integration.ID.make("openai")
+      const methodID = Integration.MethodID.make("chatgpt")
+      const owner = {}
+      const revoked = new Array<string>()
+      yield* integrations.transform((editor) =>
+        editor.method.update(
+          {
+            integrationID,
+            method: { id: methodID, type: "oauth", label: "ChatGPT" },
+            authorize: () => Effect.die("unused authorize"),
+            revoke: (credential) => Effect.sync(() => revoked.push(credential.refresh)),
+          },
+          owner,
+        ),
+      )
+      const malformed = Credential.ID.create()
+      yield* db
+        .insert(CredentialTable)
+        .values({
+          id: malformed,
+          integration_id: integrationID,
+          label: "malformed",
+          // An OAuth row without its tokens cannot be decoded.
+          value: { type: "oauth", methodID } as unknown as Credential.Value,
+          active: false,
+        })
+        .run()
+      const stored = () => db.select({ id: CredentialTable.id }).from(CredentialTable).all()
+      expect(yield* integrations.connection.remove(malformed, { owner })).toBe("foreign")
+      expect((yield* stored()).map((row) => row.id)).toEqual([malformed])
+      const foreign = yield* credentials.create({
+        integrationID,
+        value: Credential.OAuth.make({ type: "oauth", methodID, access: "access", refresh: "foreign", expires: 1 }),
+      })
+      expect(yield* integrations.connection.remove(foreign.id, { owner: {} })).toBe("foreign")
+      expect(yield* integrations.connection.remove(malformed)).toBe("removed")
+      expect((yield* stored()).map((row) => row.id)).toEqual([foreign.id])
+      expect(revoked).toEqual([])
+    }),
+  )
+
+  // ACF: logout before the sign-in method registers (plugins still activating, as for a cold operator route) still
+  // removes the row, and says remote sign-out was not attempted; a registered method without revoke says nothing.
+  it.effect("removes an OAuth row whose method is not registered and reports that sign-out was not attempted", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make("openai")
+      const logged: unknown[] = []
+      const logger = Logger.layer([
+        Logger.map(Logger.formatStructured, (entry) => {
+          if (Array.isArray(entry.message) && String(entry.message[0]).startsWith("remote sign-out was not attempted"))
+            logged.push(entry.message[1])
+        }),
+      ])
+      const create = (methodID: string) =>
+        credentials.create({
+          integrationID,
+          value: Credential.OAuth.make({
+            type: "oauth",
+            methodID: Integration.MethodID.make(methodID),
+            access: "access",
+            refresh: methodID,
+            expires: 1,
+          }),
+        })
+      yield* integrations.transform((editor) =>
+        editor.method.update({
+          integrationID,
+          method: { id: Integration.MethodID.make("no-revoke"), type: "oauth", label: "No revoke" },
+          authorize: () => Effect.die("unused authorize"),
+        }),
+      )
+      const unregistered = yield* create("unregistered")
+      const quiet = yield* create("no-revoke")
+      expect(yield* integrations.connection.remove(unregistered.id).pipe(Effect.provide(logger))).toBe("removed")
+      expect(yield* integrations.connection.remove(quiet.id).pipe(Effect.provide(logger))).toBe("removed")
+      expect(logged).toEqual([{ integrationID, methodID: "unregistered" }])
+      expect(yield* credentials.list(integrationID)).toEqual([])
+    }),
+  )
+
+  // ACF (V2-8 S2): the token revoked is the one the deleted row held, and the revoke runs after the row is gone.
+  it.effect("revokes the row the removal deleted, after it is gone", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make("openai")
+      const methodID = Integration.MethodID.make("chatgpt")
+      const observed = new Array<{ refresh: string; present: boolean }>()
+      const row = { id: undefined as Credential.ID | undefined }
+      yield* integrations.transform((editor) =>
+        editor.method.update({
+          integrationID,
+          method: { id: methodID, type: "oauth", label: "ChatGPT" },
+          authorize: () => Effect.die("unused authorize"),
+          revoke: (credential) =>
+            Effect.gen(function* () {
+              const present = row.id ? (yield* credentials.get(row.id)) !== undefined : true
+              observed.push({ refresh: credential.refresh, present })
+            }),
+        }),
+      )
+      const created = yield* credentials.create({
+        integrationID,
+        value: Credential.OAuth.make({ type: "oauth", methodID, access: "access", refresh: "first", expires: 1 }),
+      })
+      row.id = created.id
+      // A refresh that completed before the logout replaced the tokens; the revoke must use the replacement.
+      yield* credentials.update(created.id, {
+        value: Credential.OAuth.make({ type: "oauth", methodID, access: "access-2", refresh: "rotated", expires: 2 }),
+      })
+      expect(yield* integrations.connection.remove(created.id)).toBe("removed")
+      expect(observed).toEqual([{ refresh: "rotated", present: false }])
     }),
   )
 
@@ -543,6 +729,65 @@ describe("Integration", () => {
     }),
   )
 
+  testEffect(Layer.empty).effect("stops scrubbing once OAuth attempts drain", () =>
+    Effect.gen(function* () {
+      const sleeps = yield* trackSleeps
+      // ACF (V2-8 located updates): Integration stamps its Location on Updated events, so it needs one.
+      const layer = AppNodeBuilder.build(LayerNode.group([Integration.node, Credential.node, Bus.node]), [
+        Location.node.replace(locationLayer),
+      ])
+      yield* Effect.gen(function* () {
+        const integrations = yield* Integration.Service
+        const integrationID = Integration.ID.make("openai")
+        const methodID = Integration.MethodID.make("browser")
+        yield* Effect.yieldNow
+        expect(sleeps.pending()).toBe(0)
+        expect(sleeps.total()).toBe(0)
+
+        yield* TestClock.adjust("2 minutes")
+        expect(sleeps.total()).toBe(0)
+
+        yield* integrations.transform((editor) =>
+          editor.method.update({
+            integrationID,
+            method: { id: methodID, type: "oauth", label: "Browser" },
+            authorize: () =>
+              Effect.succeed({
+                mode: "auto" as const,
+                url: "https://example.com/authorize",
+                instructions: "Sign in",
+                callback: Effect.never,
+              }),
+          }),
+        )
+
+        const attempt = yield* integrations.oauth.connect({ integrationID, methodID })
+        yield* Effect.yieldNow
+        expect(sleeps.pending()).toBe(1)
+
+        yield* TestClock.adjust(Duration.minutes(10))
+        yield* Effect.yieldNow
+        expect(yield* integrations.oauth.status({ integrationID, attemptID: attempt.attemptID })).toEqual({
+          status: "expired",
+          time: attempt.time,
+        })
+
+        // After terminal retention (1m), the scrubber removes the entry and parks with zero pending timers.
+        yield* TestClock.adjust(Duration.minutes(1))
+        yield* Effect.yieldNow
+        expect(
+          yield* integrations.oauth.status({ integrationID, attemptID: attempt.attemptID }).pipe(Effect.flip),
+        ).toBeInstanceOf(Integration.AttemptNotFoundError)
+        expect(sleeps.pending()).toBe(0)
+
+        const before = sleeps.total()
+        yield* TestClock.adjust(Duration.minutes(5))
+        expect(sleeps.pending()).toBe(0)
+        expect(sleeps.total()).toBe(before)
+      }).pipe(Effect.provide(layer), Effect.provideService(Clock.Clock, sleeps.clock))
+    }),
+  )
+
   it.effect("uses provider-defined OAuth attempt expirations", () =>
     Effect.gen(function* () {
       const integrations = yield* Integration.Service
@@ -580,124 +825,112 @@ describe("Integration", () => {
 
   it.effect("projects credential and env connections", () => {
     const integrationID = Integration.ID.make("acme")
-    return Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const previous = process.env.INTEGRATION_TEST_ACME_KEY
-        process.env.INTEGRATION_TEST_ACME_KEY = "secret"
-        delete process.env.INTEGRATION_TEST_ACME_MISSING
-        return previous
-      }),
-      () =>
-        Effect.gen(function* () {
-          const integrations = yield* Integration.Service
-          const credentials = yield* Credential.Service
-          yield* integrations.transform((editor) =>
-            editor.method.update({
-              integrationID,
-              method: {
-                type: "env",
-                names: ["INTEGRATION_TEST_ACME_KEY", "INTEGRATION_TEST_ACME_MISSING"],
-              },
-            }),
-          )
-          const archived = yield* credentials.create({
+    return withEnv({ INTEGRATION_TEST_ACME_KEY: "secret", INTEGRATION_TEST_ACME_MISSING: undefined }, () =>
+      Effect.gen(function* () {
+        const integrations = yield* Integration.Service
+        const credentials = yield* Credential.Service
+        yield* integrations.transform((editor) =>
+          editor.method.update({
             integrationID,
-            label: "Archived",
-            value: Credential.Key.make({ type: "key", key: "c" }),
-          })
-          const work = yield* credentials.create({
-            integrationID,
-            label: "Work",
-            value: Credential.Key.make({ type: "key", key: "a" }),
-          })
-          const personal = yield* credentials.create({
-            integrationID,
-            label: "Personal",
-            value: Credential.Key.make({ type: "key", key: "b" }),
-          })
+            method: {
+              type: "env",
+              names: ["INTEGRATION_TEST_ACME_KEY", "INTEGRATION_TEST_ACME_MISSING"],
+            },
+          }),
+        )
+        const archived = yield* credentials.create({
+          integrationID,
+          label: "Archived",
+          value: Credential.Key.make({ type: "key", key: "c" }),
+        })
+        const work = yield* credentials.create({
+          integrationID,
+          label: "Work",
+          value: Credential.Key.make({ type: "key", key: "a" }),
+        })
+        const personal = yield* credentials.create({
+          integrationID,
+          label: "Personal",
+          value: Credential.Key.make({ type: "key", key: "b" }),
+        })
 
-          // Stored credentials and detected env vars appear as connections.
-          expect((yield* integrations.get(integrationID))?.connections).toEqual([
-            {
-              type: "credential",
-              method: "key",
-              id: personal.id,
-              label: "Personal",
-            },
-            {
-              type: "credential",
-              method: "key",
-              id: work.id,
-              label: "Work",
-            },
-            {
-              type: "credential",
-              method: "key",
-              id: archived.id,
-              label: "Archived",
-            },
-            { type: "env", name: "INTEGRATION_TEST_ACME_KEY" },
-          ])
-          expect(yield* integrations.connection.active(integrationID)).toEqual({
+        // Stored credentials and detected env vars appear as connections.
+        expect((yield* integrations.get(integrationID))?.connections).toEqual([
+          {
             type: "credential",
             method: "key",
             id: personal.id,
             label: "Personal",
-          })
-
-          const bus = yield* Bus.Service
-          const events = new Array<{ type: string; data: unknown }>()
-          yield* bus.listen((event) => Effect.sync(() => events.push({ type: event.type, data: event.data })))
-          yield* integrations.connection.activate(work.id)
-
-          expect(yield* integrations.connection.active(integrationID)).toEqual({
+          },
+          {
             type: "credential",
             method: "key",
             id: work.id,
             label: "Work",
-          })
-          expect((yield* integrations.get(integrationID))?.connections.map((connection) => connection.type)).toEqual([
-            "credential",
-            "credential",
-            "credential",
-            "env",
-          ])
-          expect(events).toEqual([
-            { type: Credential.Event.Switched.type, data: { credentialID: work.id, integrationID } },
-          ])
-
-          yield* integrations.connection.remove(archived.id)
-          expect(events).toEqual([
-            { type: Credential.Event.Switched.type, data: { credentialID: work.id, integrationID } },
-            { type: Credential.Event.Updated.type, data: {} },
-          ])
-
-          yield* integrations.connection.remove(work.id)
-          expect(yield* integrations.connection.active(integrationID)).toEqual({
+          },
+          {
             type: "credential",
             method: "key",
-            id: personal.id,
-            label: "Personal",
-          })
-          yield* integrations.connection.remove(personal.id)
-          expect(yield* integrations.connection.active(integrationID)).toEqual({
-            type: "env",
-            name: "INTEGRATION_TEST_ACME_KEY",
-          })
-          expect(events).toEqual([
-            { type: Credential.Event.Switched.type, data: { credentialID: work.id, integrationID } },
-            { type: Credential.Event.Updated.type, data: {} },
-            { type: Credential.Event.Updated.type, data: {} },
-            { type: Credential.Event.Switched.type, data: { credentialID: personal.id, integrationID } },
-            { type: Credential.Event.Updated.type, data: {} },
-            { type: Credential.Event.Switched.type, data: { credentialID: null, integrationID } },
-          ])
-        }),
-      (previous) =>
-        Effect.sync(() => {
-          if (previous === undefined) delete process.env.INTEGRATION_TEST_ACME_KEY
-          else process.env.INTEGRATION_TEST_ACME_KEY = previous
-        }),
+            id: archived.id,
+            label: "Archived",
+          },
+          { type: "env", name: "INTEGRATION_TEST_ACME_KEY" },
+        ])
+        expect(yield* integrations.connection.active(integrationID)).toEqual({
+          type: "credential",
+          method: "key",
+          id: personal.id,
+          label: "Personal",
+        })
+
+        const bus = yield* Bus.Service
+        const events = new Array<{ type: string; data: unknown }>()
+        yield* bus.listen((event) => Effect.sync(() => events.push({ type: event.type, data: event.data })))
+        yield* integrations.connection.activate(work.id)
+
+        expect(yield* integrations.connection.active(integrationID)).toEqual({
+          type: "credential",
+          method: "key",
+          id: work.id,
+          label: "Work",
+        })
+        expect((yield* integrations.get(integrationID))?.connections.map((connection) => connection.type)).toEqual([
+          "credential",
+          "credential",
+          "credential",
+          "env",
+        ])
+        expect(events).toEqual([
+          { type: Credential.Event.Switched.type, data: { credentialID: work.id, integrationID } },
+        ])
+
+        yield* integrations.connection.remove(archived.id)
+        expect(events).toEqual([
+          { type: Credential.Event.Switched.type, data: { credentialID: work.id, integrationID } },
+          { type: Credential.Event.Updated.type, data: { integrationID, credentialID: archived.id } },
+        ])
+
+        yield* integrations.connection.remove(work.id)
+        expect(yield* integrations.connection.active(integrationID)).toEqual({
+          type: "credential",
+          method: "key",
+          id: personal.id,
+          label: "Personal",
+        })
+        yield* integrations.connection.remove(personal.id)
+        expect(yield* integrations.connection.active(integrationID)).toEqual({
+          type: "env",
+          name: "INTEGRATION_TEST_ACME_KEY",
+        })
+        expect(events).toEqual([
+          { type: Credential.Event.Switched.type, data: { credentialID: work.id, integrationID } },
+          { type: Credential.Event.Updated.type, data: { integrationID, credentialID: archived.id } },
+          { type: Credential.Event.Updated.type, data: { integrationID, credentialID: work.id } },
+          { type: Credential.Event.Switched.type, data: { credentialID: personal.id, integrationID } },
+          { type: Credential.Event.Updated.type, data: { integrationID, credentialID: personal.id } },
+          { type: Credential.Event.Switched.type, data: { credentialID: null, integrationID } },
+        ])
+      }),
     )
   })
 })

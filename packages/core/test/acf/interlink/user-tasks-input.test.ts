@@ -6,6 +6,7 @@ import { beforeEach, describe, expect } from "bun:test"
 import { Effect, Fiber } from "effect"
 import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
+import { Permission } from "@opencode/core/permission"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { QuestionTool } from "@opencode/core/tool/plugin/question"
@@ -27,7 +28,8 @@ const definitions = (from: Party) =>
     const agent = yield* Agent.Service.use((agents) => agents.get(Agent.ID.make(from.agent))).pipe(
       Effect.provide(from.scoped),
     )
-    return (yield* from.registry.snapshot(agent!.permissions)).definitions as unknown as Definition[]
+    const snapshot = yield* from.registry.snapshot(Permission.Policy.fromRules(agent!.permissions))
+    return snapshot.definitions as unknown as Definition[]
   })
 
 const names = (from: Party) => definitions(from).pipe(Effect.map((all) => all.map((definition) => definition.name)))

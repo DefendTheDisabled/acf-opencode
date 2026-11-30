@@ -96,13 +96,20 @@ const layer = Layer.unwrap(
         }),
       ),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, {
-          resolve: (session) =>
-            Effect.succeed({
-              ...(session.model?.id === b.ref.id ? b : a),
-              notices: run.refusing ? { default: "refuse" } : { requestOnly: "allow" },
-            }),
-        }),
+        SessionRunnerModel.node.mapLayer((base) =>
+          Layer.effect(
+            SessionRunnerModel.Service,
+            Effect.map(SessionRunnerModel.Service, (models) => ({
+              // Upstream's tool policy reads the real selection; only the provider transport is faked.
+              ...models,
+              resolve: (session) =>
+                Effect.succeed({
+                  ...(session.model?.id === b.ref.id ? b : a),
+                  notices: run.refusing ? { default: "refuse" } : { requestOnly: "allow" },
+                }),
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
       ),
     ]).pipe(Layer.provideMerge(Layer.succeed(Run, run)))
   }),
@@ -158,7 +165,7 @@ const switches = (id: Session.ID) =>
   )
 const send = Effect.fn("TransitionTest.send")(function* (id: Session.ID) {
   yield* (yield* Session.Service).prompt({ sessionID: id, text: "Native transition fixture.", resume: false })
-  yield* (yield* SessionRunner.Service).drain({ sessionID: id, force: false })
+  yield* (yield* SessionRunner.Service).drain({ sessionID: id })
 })
 
 it.live("pure projection retains the stored full ref and never commits a selection", () =>

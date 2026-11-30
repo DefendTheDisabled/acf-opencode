@@ -1,32 +1,41 @@
-import { Service, type Endpoint, type EnsureOptions } from "@opencode/client/effect/service"
+import { Service, refuse, type Endpoint, type EnsureOptions } from "@opencode/client/effect/service"
 import { ClientError, isUnauthorizedError, OpenCode } from "@opencode/client/promise"
 import { OPENCODE_VERSION } from "../version"
 import { Effect, Option, Redacted } from "effect"
-import { Server as ServerFlag, Standalone as StandaloneFlag } from "../commands/commands"
+import { Server, Standalone } from "../commands/commands"
 import { Env } from "../env"
 import { ServiceConfig } from "./service-config"
-import { Standalone } from "./standalone"
+import { start } from "./standalone"
 import { errorMessage } from "../util/error"
 
 export type Args = {
   readonly server?: string
   readonly standalone?: boolean
   readonly mismatch?: "replace" | "ignore" | "error"
+  /**
+   * Upstream (#61564): when false, use a standalone server if no background service is running.
+   * ACF: not honored. A command that needs a server starts or reuses the managed background service, as before the
+   * merge, so concurrent starts for the same configured address converge on one listener; `--standalone` and a
+   * disabled service are the deliberate private paths.
+   */
+  readonly autostart?: boolean
   readonly onStart?: EnsureOptions["onStart"]
 }
 
 export type Resolved = {
   readonly endpoint: Endpoint
   readonly service?: ReturnType<typeof managedService>
+  /** A private server started for this command alone. */
+  readonly standalone?: boolean
 }
 
 export const resolve = Effect.fn("cli.server-connection.resolve")(function* (args: Args = {}) {
-  const serverFlag = yield* Effect.serviceOption(ServerFlag).pipe(Effect.map(Option.flatten))
-  const standaloneFlag = yield* Effect.serviceOption(StandaloneFlag)
+  const serverFlag = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
+  const standaloneFlag = yield* Effect.serviceOption(Standalone)
   const server = args.server ?? Option.getOrUndefined(serverFlag)
   const standalone = args.standalone ?? Option.getOrElse(standaloneFlag, () => false)
   if (server !== undefined && standalone)
-    return yield* Effect.fail(new Error("--server and --standalone cannot be combined"))
+    return yield* Effect.fail(refuse(new Error("--server and --standalone cannot be combined")))
   if (server !== undefined) {
     const password = yield* Env.password
     const endpoint = {
@@ -45,15 +54,19 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
     return { endpoint } satisfies Resolved
   }
   if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    return { endpoint: yield* Standalone.start() } satisfies Resolved
+    return { endpoint: yield* start(), standalone: true } satisfies Resolved
   }
 
   const mismatch = args.mismatch ?? "ignore"
   const options = yield* ServiceConfig.options({ checkVersion: mismatch !== "ignore" })
-  // Service.ensure waits minutes for a registered service that stopped answering; say so instead of leaving the
-  // terminal blank. Once it starts a server, onStart reports progress and the update screen may own the terminal.
+  // ACF: upstream #61564's `autostart: false` (a private server for `opencode run` when no service is running) is not
+  // honored. A private server neither binds the service's address nor registers, so a second command, or a service
+  // starting meanwhile, cannot see it. Concurrent managed starts for the same configured address converge on one
+  // listener: the contender that binds the address serves, and the others find it and exit. That is not a database
+  // lock: services configured with different addresses over one database are not kept apart, and a replacement for a
+  // registered address that stopped answering does not wait for the old process to close its database.
   let started = false
-  const endpoint = yield* Effect.raceFirst(
+  const endpoint = yield* waiting(
     resolveManaged(
       {
         ...options,
@@ -64,17 +77,26 @@ export const resolve = Effect.fn("cli.server-connection.resolve")(function* (arg
       },
       mismatch,
     ),
+    () => started,
+  )
+  return { endpoint, service: managedService(options) } satisfies Resolved
+})
+
+// ACF: V2-82. Service.ensure waits minutes for a registered service that stopped answering; say so
+// instead of leaving the terminal blank. Once ensure starts a server, onStart reports progress and the update screen
+// may own the terminal.
+const waiting = <A, E, R>(effect: Effect.Effect<A, E, R>, started: () => boolean = () => false) =>
+  Effect.raceFirst(
+    effect,
     Effect.sleep("5 seconds").pipe(
       Effect.andThen(
         Effect.sync(() => {
-          if (!started) process.stderr.write("Waiting for the background server to respond...\n")
+          if (!started()) process.stderr.write("Waiting for the background server to respond...\n")
         }),
       ),
       Effect.andThen(Effect.never),
     ),
   )
-  return { endpoint, service: managedService(options) } satisfies Resolved
-})
 
 function managedService(options: EnsureOptions) {
   const reconnectOptions = { ...options, version: undefined }
@@ -110,12 +132,15 @@ const resolveManaged = Effect.fnUntraced(function* (options: EnsureOptions, mism
 })
 
 function connectError(endpoint: Endpoint, cause: unknown) {
+  // ACF: known refusals, printed as their message alone (refuse() in packages/client/src/service-probe.ts).
   if (isUnauthorizedError(cause)) {
-    return new Error(
-      endpoint.auth === undefined
-        ? `Server at ${endpoint.url} requires a password; set OPENCODE_PASSWORD`
-        : `Server at ${endpoint.url} rejected the password`,
-      { cause },
+    return refuse(
+      new Error(
+        endpoint.auth === undefined
+          ? `Server at ${endpoint.url} requires a password; set OPENCODE_PASSWORD`
+          : `Server at ${endpoint.url} rejected the password`,
+        { cause },
+      ),
     )
   }
   if (cause instanceof ClientError && cause.reason === "Transport")

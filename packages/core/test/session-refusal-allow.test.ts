@@ -1,11 +1,12 @@
-// CP-ocp-075 T-3: retain the ede71 ACF-tail golden AND compare native-common bytes captured at pure 9bbb.
-// Old ACF capture mode requires ALL product files restored to c851dd742d, not a native baseline or alias.
-// Native expected bytes are captured externally; this candidate never emits its native golden.
-// Executable closures are not serialized; all LLMRequest.input data and complete lowered bodies are compared.
+// CP-ocp-075 T-3: the allow path keeps a context hook's changes exactly as upstream does.
+// ACF: v2.4.3 merge. The native arm compares native-common requests with bytes captured at pure upstream v2.4.3
+// (4e517ca498) by the capture copy of this file; the ACF arm locks the request-tail case at the merge (captured with
+// CP075_ALLOW_CAPTURE). The earlier goldens (pre-barrier c851dd742d and upstream 9bbb) used the v2.2.5 request shape.
+// Executable closures are not serialized; every request field and the complete lowered bodies are compared.
 import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { LanguageModel, LLMRequest, Message, SystemPart, ToolDefinition } from "@opencode/ai/effect"
+import { Message, SystemPart, ToolDefinition, UserMessage, type LLMRequest } from "@opencode/ai/effect"
 import { Auth, Endpoint } from "@opencode/ai/route"
 import { compileRequest } from "@opencode/ai/testing"
 import { AnthropicMessages } from "@opencode/ai/protocols"
@@ -30,20 +31,20 @@ import { DateTime, Effect, Schema } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
 import { testEffect } from "./lib/effect"
 
-const BASE = "c851dd742d"
-const NATIVE = "9bbb8ce18c80f099e0e448775f59d965ead40a21"
+const BASE = "v2.4.3-merge"
+const NATIVE = "4e517ca4987fd57daffef1b47dd16c31c165b114"
 const capture = process.env.CP075_ALLOW_CAPTURE
 const emitting = capture !== undefined
 const filename = process.env.CP075_ALLOW_GOLDEN ?? path.join(import.meta.dir, "fixture", "session-refusal-allow.json")
 const Fingerprint = Schema.Struct({ prepared: Schema.String, body: Schema.String })
 const Golden = Schema.Struct({
-  format: Schema.Literal(1),
+  format: Schema.Literal(3),
   base: Schema.Literal(BASE),
   calibration: Schema.Struct({ policy: Schema.String, guarded: Schema.String }),
   cases: Schema.Array(Schema.Struct({ name: Schema.String, ...Fingerprint.fields })),
 })
 const NativeGolden = Schema.Struct({
-  format: Schema.Literal(2),
+  format: Schema.Literal(3),
   nativeSHA: Schema.Literal(NATIVE),
   calibration: Schema.Struct({
     guarded: Schema.Literal("undefined"),
@@ -92,16 +93,15 @@ const projection = (request: LLMRequest, body: unknown) => {
     typeof route.endpoint.path === "function" ? route.endpoint.path({ request, body }) : route.endpoint.path
   expect(resolved).toBe(`${AnthropicMessages.PATH}?beta=true`)
   return {
-    ...LLMRequest.input(request),
+    ...Object.fromEntries(Object.entries(request).filter(([key]) => key !== "model" && key !== "fetch")),
     model: {
-      ...LanguageModel.input(request.model),
+      ...Object.fromEntries(Object.entries(request.model).filter(([key]) => key !== "route")),
       route: {
         id: route.id,
         provider: route.provider,
         providerMetadataKey: route.providerMetadataKey,
         protocol: route.protocol,
         endpoint: { ...route.endpoint, path: { kind: typeof route.endpoint.path, value: resolved } },
-        defaults: route.defaults,
         sanitizer: route.sanitizer,
         transport: route.transport.id,
         url: Endpoint.render(route.endpoint, { request, body }).href,
@@ -135,19 +135,21 @@ const run = (sample: (typeof samples)[number], mutant: boolean, tails = true) =>
       // CP-ocp-108: no setting now means refuse, so the recorded "default-allow" sample keeps its name and bytes but opts
       // in explicitly. The notices field never reaches the request, so its golden is unchanged.
       const model = sample.user ? { ...resolved, notices } : { ...resolved, notices: { requestOnly: "allow" as const } }
-      if (!emitting) expect(SessionNotice.policy(model)).toEqual({ requestOnly: "allow", source: "user" })
+      expect(SessionNotice.policy(model)).toEqual({ requestOnly: "allow", source: "user" })
       yield* hooks.register(
         "session",
         "context",
         (event) =>
           Effect.sync(() => {
             calls.context++
-            expect(event.notices).toEqual(emitting ? undefined : { requestOnly: "allow", source: "user" })
-            expect(typeof event.declare).toBe(emitting ? "undefined" : "function")
+            expect(event.notices).toEqual({ requestOnly: "allow", source: "user" })
+            expect(typeof event.declare).toBe("function")
             event.declare?.([])
-            event.messages[0] = new Message({
-              ...event.messages[0]!,
-              content: [...event.messages[0]!.content, Message.text(mutant ? "CONTROL mutation" : "kept mutation")],
+            const first = event.messages[0]!
+            if (first.role !== "user") throw new Error("wrong fixture")
+            event.messages[0] = new UserMessage({
+              ...first,
+              content: [...first.content, Message.text(mutant ? "CONTROL mutation" : "kept mutation")],
             })
             event.messages.push(Message.make({ id: "msg_plugin_added", role: "user", content: "plugin addition" }))
             if (tails) event.tail?.push(Message.make({ id: "msg_plugin_tail", role: "user", content: "plugin tail" }))
@@ -178,7 +180,6 @@ const run = (sample: (typeof samples)[number], mutant: boolean, tails = true) =>
             name: "echo",
             description: "original tool",
             inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-            metadata: { fixture: "tool-data" },
           }),
         ],
         execute: () => Effect.die("golden must not execute tools"),
@@ -203,7 +204,12 @@ const run = (sample: (typeof samples)[number], mutant: boolean, tails = true) =>
           Message.make({ id: "msg_answer", role: "assistant", content: "prior answer" }),
           Message.make({ id: "msg_update", role: "system", content: "stored instruction update" }),
           Message.make({ id: "msg_last", role: "user", content: "later user input" }),
-          Message.make({ id: "msg_once", role: "user", content: "existing flagged input", requestOnly: tails ? true : undefined }),
+          Message.make({
+            id: "msg_once",
+            role: "user",
+            content: "existing flagged input",
+            requestOnly: tails ? true : undefined,
+          }),
         ],
         tail: tails ? [Message.make({ id: "msg_core_tail", role: "user", content: "core tail" })] : undefined,
       })
@@ -245,9 +251,7 @@ it.effect(
     Effect.gen(function* () {
       const hooks = yield* PluginHooks.Service
       const calibration = { policy: typeof SessionNotice.policy, guarded: typeof hooks.triggerGuarded }
-      expect(calibration).toEqual(
-        emitting ? { policy: "undefined", guarded: "undefined" } : { policy: "function", guarded: "function" },
-      )
+      expect(calibration).toEqual({ policy: "function", guarded: "function" })
       const cases: Array<{ name: string; prepared: string; body: string }> = []
       for (const sample of samples) {
         const first = yield* run(sample, false)
@@ -258,25 +262,25 @@ it.effect(
         cases.push({ name: sample.name, ...first })
       }
       if (capture !== undefined) {
-        yield* Effect.promise(() => emit(capture, { format: 1, base: BASE, calibration, cases }))
+        yield* Effect.promise(() => emit(capture, { format: 3, base: BASE, calibration, cases }))
         return
       }
       expect(path.isAbsolute(filename)).toBe(true)
       const golden = Schema.decodeUnknownSync(Golden)(
         JSON.parse(yield* Effect.promise(() => fs.readFile(filename, "utf8"))),
       )
-      expect(golden.calibration).toEqual({ policy: "undefined", guarded: "undefined" })
+      expect(golden.calibration).toEqual({ policy: "function", guarded: "function" })
       expect(cases).toEqual([...golden.cases])
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   30_000,
 )
 
-// Pure 9bbb has neither Input.tail / context.tail nor Message.requestOnly. This arm uses their actual common
-// input surface: msg_once stays ordinary and neither tail producer runs. Nothing is removed from the OUTPUT.
-// The original test above still runs with tails=true and compares its ENTIRE unchanged ede71 ACF golden,
-// including all three request-only IDs, both tails, the lowered body and the changed-plugin opposites.
+// Pure upstream v2.4.3 has neither Input.tail / context.tail nor a requestOnly field on its messages. This arm uses
+// their actual common input surface: msg_once stays ordinary and neither tail producer runs. Nothing is removed from
+// the OUTPUT. The test above still runs with tails=true and compares its ENTIRE ACF golden, including all three
+// request-only IDs, both tails, the lowered body and the changed-plugin opposites.
 it.effect(
-  "T-3 allow native-common primary requests match physically captured pure 9bbb bytes",
+  "T-3 allow native-common primary requests match physically captured pure upstream v2.4.3 bytes",
   () =>
     Effect.gen(function* () {
       expect(emitting).toBe(false)

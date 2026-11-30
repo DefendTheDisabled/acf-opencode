@@ -31,29 +31,36 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/st
 // releasing a shared semaphore resumes the waiting object's fiber inside the
 // releasing object's I/O context, where its first storage call is rejected as
 // cross-object I/O.
-const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>) =>
+// Only a database file the user opens imports their legacy auth.json; in-memory and injected databases belong to
+// embedders and tests, which must not pick up the user's credentials.
+const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
       const db = yield* makeDatabase
+      // An injected Durable Object client may run under a non-workerd module condition in tests.
+      const durableObject = EffectDrizzleSqlite.managesTransactionsNatively(db.$client)
 
-      if (supportsTuningPragmas) {
+      if (supportsTuningPragmas && !durableObject) {
+        // ACF: CP-ocp-120 - the journal mode SQLite settled on decides the busy wait below.
         const journal = yield* db.get<{ journal_mode?: unknown }>("PRAGMA journal_mode = WAL")
         yield* db.run("PRAGMA synchronous = NORMAL")
         // ACF: CP-ocp-120 - SQLite's own busy wait holds the JavaScript thread, so in WAL mode it
         // stays short and the database session waits out the rest of a lock asynchronously
         // (LockWait). SQLite can stay in another journal mode, where a reader can hold up a COMMIT,
-        // which is not retried; such a database keeps the 5 s wait and no retry.
+        // which is not retried; such a database keeps the 5 s wait and no retry. Until this point the
+        // connection has the official driver's own 5 s wait, which it sets before switching to WAL as
+        // it opens the file (ACF's earlier driver set none there): boot can still hold the thread for
+        // up to 5 s on a locked file. From here on a WAL database uses the 25 ms path.
         const wal = journal?.journal_mode === "wal"
         yield* db.run(`PRAGMA busy_timeout = ${wal ? LockWait.ATTEMPT_MS : 5000}`)
         if (wal) LockWait.enable(db.$client)
         yield* db.run("PRAGMA cache_size = -64000")
-        yield* db.run("PRAGMA wal_checkpoint(PASSIVE)")
       }
       // Durable Object SQLite always enforces foreign keys and rejects the pragma.
-      if (supportsForeignKeyToggle) yield* db.run("PRAGMA foreign_keys = ON")
+      if (supportsForeignKeyToggle && !durableObject) yield* db.run("PRAGMA foreign_keys = ON")
       const semaphore = yield* lock
-      yield* semaphore.withPermit(DatabaseMigration.apply(db))
+      yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials }))
 
       return { db }
     }).pipe(Effect.orDie),
@@ -75,9 +82,10 @@ export function layer(options: Options = { path: ":memory:" }) {
   return Layer.unwrap(
     Effect.gen(function* () {
       const provide = (filename: string) =>
-        databaseLayer(filename === ":memory:" ? Semaphore.make(1) : Effect.succeed(lockFor(filename))).pipe(
-          Layer.provide(sqliteLayer({ filename })),
-        )
+        (filename === ":memory:"
+          ? databaseLayer(Semaphore.make(1))
+          : databaseLayer(Effect.succeed(lockFor(filename)), true)
+        ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)
       const file = isAbsolute(filename) ? filename : join((yield* Global.Service).data, filename)

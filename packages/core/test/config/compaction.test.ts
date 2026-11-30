@@ -6,6 +6,7 @@ import { Config } from "@opencode/core/config"
 import { ConfigCompactionPlugin } from "@opencode/core/config/plugin/compaction"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
+import { Flag } from "@opencode/core/flag"
 import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -39,15 +40,18 @@ const config = Config.testLayer()
 const it = testEffect(
   Layer.merge(
     config,
-    AppNodeBuilder.build(LayerNode.group([SessionCompaction.node, SessionModelRequest.node, Config.node, Bus.node]), [
-      llmClient.replace(
-        Layer.mock(LLMClient.Service)({
-          stream: () => Stream.make(LLMEvent.textDelta({ id: "summary", text: "## Objective\n- summary" })),
-        }),
-      ),
-      Config.node.replace(config),
-      Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/tmp") })),
-    ]),
+    AppNodeBuilder.build(
+      LayerNode.group([SessionCompaction.node, SessionModelRequest.node, Config.node, Flag.node, Bus.node]),
+      [
+        llmClient.replace(
+          Layer.mock(LLMClient.Service)({
+            stream: () => Stream.make(LLMEvent.textDelta({ id: "summary", text: "## Objective\n- summary" })),
+          }),
+        ),
+        Config.node.replace(config),
+        Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/tmp") })),
+      ],
+    ),
   ),
 )
 describe("ConfigCompactionPlugin.Plugin", () => {
@@ -65,10 +69,14 @@ describe("ConfigCompactionPlugin.Plugin", () => {
       ])
       yield* ConfigCompactionPlugin.Plugin.effect(host({ event: { subscribe: () => bus.subscribe(Event.Updated) } }))
       const settings = yield* compaction.settings
-      expect(settings).toEqual({ auto: false, buffer: 20_000, keep: 15_000, precompute: false })
+      // ACF: V2-48. Upstream #64290 (edd88bd3fe) runs background compaction by default: `background: true` replaces B's
+      // `precompute: false`, and ACF keeps that default. ACF's V2-48 gate vetoes native compaction for a session the
+      // context owner manages, whatever this setting says; session-compaction.test.ts pins that veto (the "Part2 gate"
+      // tests). This test pins only the folded settings and their detached copy.
+      expect(settings).toEqual({ auto: false, buffer: 20_000, keep: 15_000, background: true })
       expect(SessionCompaction.ceiling(limit, settings.buffer)).toBe(80_000)
       Object.assign(settings, { auto: true, buffer: 0 })
-      expect(yield* compaction.settings).toEqual({ auto: false, buffer: 20_000, keep: 15_000, precompute: false })
+      expect(yield* compaction.settings).toEqual({ auto: false, buffer: 20_000, keep: 15_000, background: true })
     }),
   )
 
@@ -124,7 +132,8 @@ describe("ConfigCompactionPlugin.Plugin", () => {
           inputID: SessionMessage.ID.make("msg_compaction_manual"),
         }),
       ).toEqual({ status: "completed" })
-      expect(Option.getOrThrow(yield* Fiber.join(ended)).metadata?.keepID).toBe(messages[1].id)
+      // `keep: 0` retains nothing; the default would keep the latest exchange.
+      expect(Option.getOrThrow(yield* Fiber.join(ended)).metadata?.keepID).toBeUndefined()
 
       yield* config.setEntries([
         new Document({

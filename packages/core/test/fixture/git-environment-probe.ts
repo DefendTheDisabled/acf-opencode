@@ -2,6 +2,7 @@ import path from "path"
 import { Effect, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Bus } from "@opencode/core/bus"
+import { Environment } from "@opencode/core/environment/index"
 import { Git } from "@opencode/core/git"
 import { Location } from "@opencode/core/location"
 import { VcsGitPlugin } from "@opencode/core/plugin/vcs/git"
@@ -86,9 +87,11 @@ const vcs = () => {
       ? {}
       : { vcs: { type: "git", store: AbsolutePath.make(path.join(input.project!, ".git")) } }),
   })
-  const layer = LayerNode.compile(LayerNode.group([Vcs.node, Bus.node, Location.node, AppProcess.node, FSUtil.node]), {
-    replacements: [Location.node.replace(Layer.succeed(Location.Service, Location.Service.of(value)))],
-  })
+  // The Git plugin registers only in the host's own environment, which it now reads as `Environment.Service`.
+  const layer = LayerNode.compile(
+    LayerNode.group([Vcs.node, Bus.node, Environment.node, Location.node, AppProcess.node, FSUtil.node]),
+    { replacements: [Location.node.replace(Layer.succeed(Location.Service, Location.Service.of(value)))] },
+  )
   return Effect.gen(function* () {
     const service = yield* Vcs.Service
     const context = host()

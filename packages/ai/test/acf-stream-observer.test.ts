@@ -3,7 +3,7 @@
 import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import * as TestClock from "effect/testing/TestClock"
-import { ai, HttpOptions, LLMRequest } from "../src/effect.js"
+import { ai } from "../src/effect.js"
 import { Auth, LLMClient, type StreamOptions } from "../src/route.js"
 import * as AnthropicMessages from "../src/protocols/anthropic-messages.js"
 import { it } from "./lib/effect.js"
@@ -33,9 +33,7 @@ const frames = sseEvents(
   { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
   { type: "message_stop" },
 )
-const request = LLMRequest.update(ai.request({ model, prompt: "hi" }), {
-  http: new HttpOptions({ query: { trace: "on" }, body: { temperature: 0.5 } }),
-})
+const request = ai.request({ model, prompt: "hi", http: { query: { trace: "on" }, body: { temperature: 0.5 } } })
 const upstream = () => {
   const sent: Array<{ url: string; body: string }> = []
   const layer = dynamicResponse((input) =>
@@ -120,7 +118,7 @@ describe("stream-options observer", () => {
           } as never,
         })
         .model({ id: "claude-opus-5-5" })
-      const faulting = LLMRequest.update(request, { model: opaque })
+      const faulting = { ...request, model: opaque }
       const plain = upstream()
       const control = yield* LLMClient.generate(faulting).pipe(Effect.provide(plain.layer))
       const observed = upstream()

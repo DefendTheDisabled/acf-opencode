@@ -9,9 +9,8 @@ governs.** This file adds only what is particular to the fork.
 ACF notice.
 - Their architecture, code style, testing and check rules apply here too.
 - For contributions to the fork, this file and [SECURITY.md](SECURITY.md) take their place wherever they differ. That
-  covers the Bun version, branches, branch names, commit and pull request rules (including issue links and the
-  animated `### Visual` SVG), `dev:live`, templates, Discord, the automated issue checks, and where to report
-  vulnerabilities.
+  covers the Bun version, branches, branch names, commit and pull request rules (including issue links), `dev:live`,
+  templates, Discord, the automated issue checks, and where to report vulnerabilities.
 
 ## Is it ours or upstream's?
 
@@ -22,12 +21,13 @@ ACF changes only part of OpenCode. A problem in code ACF has not changed belongs
 
   ```bash
   git remote add upstream https://github.com/anomalyco/opencode.git
-  git fetch upstream tag v2.2.5 --no-tags   # the base ACF-CHANGES.md names
-  git diff v2.2.5 -- path/to/file           # no output: ACF has not changed this file
+  git fetch upstream tag v2.4.3 --no-tags   # the base ACF-CHANGES.md names
+  git diff v2.4.3 HEAD -- path/to/file      # no output: your committed file matches upstream's
   ```
 
-  A difference can also be an upstream fix the fork carries ahead of its base; ACF-CHANGES.md lists those under
-  *Upstream fixes applied ahead of the base*.
+  No output means only that this file is unchanged; behaviour can still differ through other files it uses. A difference
+  can also be an upstream fix the fork carries ahead of its base; ACF-CHANGES.md lists those under *Upstream fixes
+  applied ahead of the base*.
 - To check behaviour on upstream, run that release from its own checkout with its own empty folders and database,
   never ones ACF has opened. For example, set the folders and database as the
   [first-run guide](../docs/acf/first-run.md) does, with a new folder in place of `ACF_HOME`, and skip its skill
@@ -138,8 +138,8 @@ threat model. In short:
 
 ## Checks
 
-- **Bun:** 1.4.4 or a later 1.x release, as the README's [Requirements](../README.md#requirements) say, not the 1.3
-  that the root `CONTRIBUTING.md` names. Some tests need Node.js on `PATH`.
+- **Bun:** 1.4.4 or a later 1.x release, as the README's [Requirements](../README.md#requirements) say. Some tests
+  need Node.js on `PATH`.
 - **Run tests from the package folder you changed, never from the repository root**, through the package's `test`
   script, which adds the package's own settings (in `packages/core`, a separate home and config folders, with provider
   keys removed from the environment):
@@ -211,8 +211,7 @@ These replace the *Branch Names* and *Commits and PR Titles* sections of upstrea
   - use `type(scope): summary`, like upstream and ACF's own history, with `feat`, `fix`, `docs`, `chore`, `refactor`
     or `test`; the scope is optional;
   - the body says what changed, why and where, and cites the issue as `#N`.
-- **Captures, not animations:** for terminal UI changes, attach before-and-after screenshots or text captures. The
-  `### Visual` SVG is not used here.
+- **Captures:** for terminal UI changes, attach before-and-after screenshots or text captures.
 - **Linking the issue:** write `Issue: #N`, not `Closes #N`, since pull requests here are closed rather than merged.
 
 **How an accepted change lands: applied at the source.** The maintainer, [@NamedIdentity](https://github.com/NamedIdentity),

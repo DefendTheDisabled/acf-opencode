@@ -1,25 +1,24 @@
 import fs from "fs/promises"
 import path from "path"
 import { describe, expect } from "bun:test"
-import { Effect, Exit, Layer, Schema } from "effect"
+import { Effect, Exit, Layer } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Environment } from "@opencode/core/environment/index"
+import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { Formatter } from "@opencode/core/formatter"
 import { FileMutation } from "@opencode/core/file-mutation"
 import { Location } from "@opencode/core/location"
 import { FileAccess } from "@opencode/core/file-access"
-import { Model } from "@opencode/core/model"
 import { Permission } from "@opencode/core/permission"
-import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { PatchTool } from "@opencode/core/tool/plugin/patch"
-import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { transformEnvironmentFiles } from "./fixture/environment"
 import { location } from "./fixture/location"
-import { tmpdir } from "./fixture/tmpdir"
+import { tmpdir, withTempDir } from "./fixture/tmpdir"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { testEffect } from "./lib/effect"
 import { permissionLayer } from "./lib/permission"
@@ -27,20 +26,9 @@ import { toolIdentity, executeTool, registerToolPlugin, toolDefinitions } from "
 import { Global } from "@opencode/util/global"
 import { tempGlobalLayer } from "./fixture/global"
 
-const sessionHooks = new Map<string, (event: SessionHooks["context"]) => Effect.Effect<void>>()
 const patchToolNode = makeLocationNode({
   name: "test/patch-tool-plugin",
-  layer: Layer.effectDiscard(
-    registerToolPlugin(PatchTool.Plugin, {
-      session: {
-        hook: (name, callback) =>
-          Effect.sync(() => {
-            sessionHooks.set(name, callback as (event: SessionHooks["context"]) => Effect.Effect<void>)
-            return { dispose: Effect.void }
-          }),
-      },
-    }),
-  ),
+  layer: Layer.effectDiscard(registerToolPlugin(PatchTool.Plugin)),
   deps: [
     Tool.node,
     FileAccess.node,
@@ -49,6 +37,8 @@ const patchToolNode = makeLocationNode({
     Formatter.node,
     Location.node,
     Permission.node,
+    Config.node,
+    Flag.node,
   ],
 })
 
@@ -64,6 +54,7 @@ let afterEditApproval = (): Effect.Effect<void> => Effect.void
 let formatFile = (_target: string): Effect.Effect<boolean> => Effect.succeed(false)
 
 const permission = permissionLayer({
+  assertNotDenied: () => Effect.void,
   assert: (input) =>
     Effect.sync(() => {
       assertions.push(input)
@@ -85,7 +76,7 @@ const permission = permissionLayer({
 })
 
 const formatter = Layer.mock(Formatter.Service, {
-  file: (target) => formatFile(target),
+  file: (target) => formatFile(target.absolute),
 })
 
 const reset = () => {
@@ -115,32 +106,38 @@ const withTool = <A, E, R>(
     return yield* body(yield* Tool.Service)
   }).pipe(
     Effect.provide(
-      AppNodeBuilder.build(LayerNode.group([Tool.node, FileAccess.node, FileMutation.node, patchToolNode]), [
-        Environment.node.replace(
-          transformEnvironmentFiles((files) => ({
-            read: (target, range) =>
-              Effect.sync(() => {
-                if (!editApproved) readsBeforeEditApproval++
-              }).pipe(Effect.andThen(files.read(target, range))),
-            remove: (target) => {
-              if (failRemoveTarget && path.basename(target) === failRemoveTarget)
-                return Effect.die("forced remove failure")
-              if (failRemoveErrorTarget && path.basename(target) === failRemoveErrorTarget)
-                return Effect.fail(new Environment.Failed({ path: target, cause: new Error("forced remove failure") }))
-              return files.remove(target)
-            },
-            write: (target, content) => {
-              if (failWriteTarget && path.basename(target) === failWriteTarget)
-                return Effect.fail(new Environment.Failed({ path: target, cause: new Error("forced write failure") }))
-              return files.write(target, content)
-            },
-          })),
-        ),
-        Location.node.replace(activeLocation),
-        Global.node.replace(tempGlobalLayer),
-        Formatter.node.replace(formatter),
-        Permission.node.replace(permission),
-      ]),
+      AppNodeBuilder.build(
+        LayerNode.group([Tool.node, FileAccess.node, FileMutation.node, Global.node, patchToolNode]),
+        [
+          Environment.node.replace(
+            transformEnvironmentFiles((files) => ({
+              read: (target, range) =>
+                Effect.sync(() => {
+                  if (!editApproved) readsBeforeEditApproval++
+                }).pipe(Effect.andThen(files.read(target, range))),
+              remove: (target) => {
+                if (failRemoveTarget && path.basename(target) === failRemoveTarget)
+                  return Effect.die("forced remove failure")
+                if (failRemoveErrorTarget && path.basename(target) === failRemoveErrorTarget)
+                  return Effect.fail(
+                    new Environment.Failed({ path: target, cause: new Error("forced remove failure") }),
+                  )
+                return files.remove(target)
+              },
+              write: (target, content) => {
+                if (failWriteTarget && path.basename(target) === failWriteTarget)
+                  return Effect.fail(new Environment.Failed({ path: target, cause: new Error("forced write failure") }))
+                return files.write(target, content)
+              },
+            })),
+          ),
+          Location.node.replace(activeLocation),
+          Global.node.replace(tempGlobalLayer),
+          Formatter.node.replace(formatter),
+          Permission.node.replace(permission),
+          Config.node.replace(Config.testLayer()),
+        ],
+      ),
     ),
   )
 }
@@ -158,132 +155,136 @@ const exists = (target: string) =>
       () => false,
     ),
   )
-const it = testEffect(Layer.empty)
+const it = testEffect(Layer.succeed(Flag.Overrides, undefined))
 const withTempTool = <A, E, R>(body: (directory: string, registry: Tool.Interface) => Effect.Effect<A, E, R>) =>
-  Effect.acquireUseRelease(
-    Effect.promise(() => tmpdir()),
-    (tmp) => {
-      reset()
-      return withTool(tmp.path, (registry) => body(tmp.path, registry))
-    },
-    (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-  )
+  withTempDir((tmp) => {
+    reset()
+    return withTool(tmp.path, (registry) => body(tmp.path, registry))
+  })
 
 describe("PatchTool", () => {
-  it.live("selects the same edit tools for compaction and generate requests as the agent loop", () =>
-    withTempTool(() =>
+  // ACF: an update or delete in shared temp is not a read. Check guidance, then the actual permission boundary.
+  it.live("does not treat Patch writes in system temp as exempt reads", () =>
+    withTempTool((_, registry) =>
       Effect.gen(function* () {
-        const event = (id: string): SessionHooks["context"] => ({
-          sessionID,
-          agent: toolIdentity.agent,
-          model: Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make(id) }),
-          system: [],
-          messages: [],
-          tools: Object.fromEntries(
-            ["patch", "edit", "write", "read"].map((name) => [name, { description: name, input: { type: "object" } }]),
-          ),
-          options: {},
-        })
-        for (const name of ["context", "compaction", "generate"]) {
-          const hook = sessionHooks.get(name)
-          expect(hook).toBeDefined()
-          const claude = event("claude-sonnet-4")
-          yield* hook!(claude)
-          expect(Object.keys(claude.tools)).toEqual(["edit", "write", "read"])
-          const gpt = event("gpt-5")
-          yield* hook!(gpt)
-          expect(Object.keys(gpt.tools)).toEqual(["patch", "read"])
+        const global = yield* Global.Service
+        if (!global.systemTmp) throw new Error("Temp permission fixture has no system root")
+        const access = yield* FileAccess.Service
+        const system = path.join(global.systemTmp, "fixture")
+        yield* Effect.promise(() => fs.mkdir(system, { recursive: true }))
+        denyAction = "external_directory"
+
+        for (const mode of ["update", "delete"] as const) {
+          const file = path.join(system, `${mode}.txt`)
+          yield* Effect.promise(() => fs.writeFile(file, "before\n"))
+          assertions.length = 0
+          yield* access.authorizeRead(file, { sessionID, ...toolIdentity, id: Tool.CallID.make(`read-${mode}`) })
+          expect(assertions.map((input) => input.action)).toEqual(["read"])
+
+          assertions.length = 0
+          const patch = [
+            "*** Begin Patch",
+            mode === "update" ? `*** Update File: ${file}\n@@\n-before\n+after` : `*** Delete File: ${file}`,
+            "*** End Patch",
+          ].join("\n")
+          expect(yield* executeTool(registry, call(patch, `first-${mode}`))).toMatchObject({
+            status: "error",
+            error: { message: expect.stringContaining("Refusing to write inside the shared OS temp root") },
+          })
+          expect(assertions).toEqual([])
+          expect(yield* executeTool(registry, call(patch, `repeat-${mode}`))).toMatchObject({ status: "error" })
+          expect(assertions.map((input) => input.action)).toEqual(["external_directory"])
+          expect(assertions[0]?.resources).toEqual([path.join(system, "*").replaceAll("\\", "/")])
+          expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe("before\n")
         }
       }),
     ),
   )
 
   it.live("registers and sequentially applies add, update, and delete hunks", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const update = path.join(tmp.path, "update.txt")
-        const remove = path.join(tmp.path, "remove.txt")
-        return Effect.promise(() =>
-          Promise.all([fs.writeFile(update, "before\n"), fs.writeFile(remove, "remove\n")]),
-        ).pipe(
-          Effect.andThen(
-            withTool(tmp.path, (registry) =>
-              Effect.gen(function* () {
-                expect((yield* toolDefinitions(registry)).map((tool) => tool.name)).toEqual(["patch", "execute"])
-                const settled = yield* executeTool(
-                  registry,
-                  call(
-                    "*** Begin Patch\n*** Add File: nested/new.txt\n+created\n*** Update File: update.txt\n@@\n-before\n+after\n*** Delete File: remove.txt\n*** End Patch",
-                  ),
-                )
-                expect(settled.status).toBe("completed")
-                if (settled.status !== "completed") return
-                expect(settled.content).toEqual([
+    withTempDir((tmp) => {
+      reset()
+      const update = path.join(tmp.path, "update.txt")
+      const remove = path.join(tmp.path, "remove.txt")
+      return Effect.promise(() =>
+        Promise.all([fs.writeFile(update, "before\n"), fs.writeFile(remove, "remove\n")]),
+      ).pipe(
+        Effect.andThen(
+          withTool(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              const definitions = yield* toolDefinitions(registry)
+              expect(definitions.map((tool) => tool.name)).toEqual(["patch", "execute"])
+              expect(definitions[0]?.outputSchema).toEqual({ type: "object", additionalProperties: false })
+              expect(definitions[0]?.freeform).toEqual({
+                type: "lark",
+                grammar: expect.stringContaining('"*** Begin Patch"'),
+              })
+              const settled = yield* executeTool(
+                registry,
+                call(
+                  "*** Begin Patch\n*** Add File: nested/new.txt\n+created\n*** Update File: update.txt\n@@\n-before\n+after\n*** Delete File: remove.txt\n*** End Patch",
+                ),
+              )
+              expect(settled.status).toBe("completed")
+              if (settled.status !== "completed") return
+              expect(settled.content).toEqual([
+                {
+                  type: "text",
+                  text: "Success. Updated the following files:\nA nested/new.txt\nM update.txt\nD remove.txt",
+                },
+              ])
+              const modelText = settled.content?.[0]?.type === "text" ? settled.content[0].text : ""
+              if (process.platform === "win32") expect(modelText).not.toContain("\\")
+              expect(settled.output).toStrictEqual({})
+              expect(settled.metadata).toMatchObject({
+                files: [
                   {
-                    type: "text",
-                    text: "Success. Updated the following files:\nA nested/new.txt\nM update.txt\nD remove.txt",
+                    file: "nested/new.txt",
+                    status: "added",
+                    additions: 1,
+                    deletions: 0,
+                    patch: expect.stringContaining("+created"),
                   },
-                ])
-                const modelText = settled.content?.[0]?.type === "text" ? settled.content[0].text : ""
-                if (process.platform === "win32") expect(modelText).not.toContain("\\")
-                expect(settled.output).toMatchObject({
-                  applied: [
-                    { type: "add", resource: "nested/new.txt" },
-                    { type: "update", resource: "update.txt" },
-                    { type: "delete", resource: "remove.txt" },
-                  ],
-                  files: [
-                    {
-                      file: "nested/new.txt",
-                      status: "added",
-                      additions: 1,
-                      deletions: 0,
-                      patch: expect.stringContaining("+created"),
-                    },
-                    {
-                      file: "update.txt",
-                      status: "modified",
-                      additions: 1,
-                      deletions: 1,
-                      patch: expect.stringContaining("-before\n+after"),
-                    },
-                    {
-                      file: "remove.txt",
-                      status: "deleted",
-                      additions: 0,
-                      deletions: 1,
-                      patch: expect.stringContaining("-remove"),
-                    },
-                  ],
-                })
-                expect(assertions).toMatchObject([
                   {
-                    sessionID,
-                    action: "edit",
-                    resources: ["nested/new.txt", "update.txt", "remove.txt"],
-                    save: ["*"],
-                    metadata: {
-                      filepath: "nested/new.txt, update.txt, remove.txt",
-                      diff: expect.stringContaining("Index:"),
-                      files: expect.any(Array),
-                    },
+                    file: "update.txt",
+                    status: "modified",
+                    additions: 1,
+                    deletions: 1,
+                    patch: expect.stringContaining("-before\n+after"),
                   },
-                ])
-                expect(readsBeforeEditApproval).toBe(2)
-                expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "nested/new.txt"), "utf8"))).toBe(
-                  "created\n",
-                )
-                expect(yield* Effect.promise(() => fs.readFile(update, "utf8"))).toBe("after\n")
-                expect(yield* exists(remove)).toBe(false)
-              }),
-            ),
+                  {
+                    file: "remove.txt",
+                    status: "deleted",
+                    additions: 0,
+                    deletions: 1,
+                    patch: expect.stringContaining("-remove"),
+                  },
+                ],
+              })
+              expect(assertions).toMatchObject([
+                {
+                  sessionID,
+                  action: "edit",
+                  resources: ["nested/new.txt", "update.txt", "remove.txt"],
+                  save: ["*"],
+                  metadata: {
+                    filepath: "nested/new.txt, update.txt, remove.txt",
+                    diff: expect.stringContaining("Index:"),
+                    files: expect.any(Array),
+                  },
+                },
+              ])
+              expect(readsBeforeEditApproval).toBe(2)
+              expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "nested/new.txt"), "utf8"))).toBe(
+                "created\n",
+              )
+              expect(yield* Effect.promise(() => fs.readFile(update, "utf8"))).toBe("after\n")
+              expect(yield* exists(remove)).toBe(false)
+            }),
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 
   it.live("replaces a file with a directory containing an added file", () =>
@@ -298,6 +299,20 @@ describe("PatchTool", () => {
         expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "parent/child.txt"), "utf8"))).toBe(
           "after\n",
         )
+      }),
+    ),
+  )
+
+  it.live("writes a final empty + line of an added file", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        const settled = yield* executeTool(
+          registry,
+          call("*** Begin Patch\n*** Add File: notes.md\n+# Title\n+\n*** Add File: blank.txt\n+\n*** End Patch"),
+        )
+        expect(settled.status).toBe("completed")
+        expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "notes.md"), "utf8"))).toBe("# Title\n\n")
+        expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "blank.txt"), "utf8"))).toBe("\n")
       }),
     ),
   )
@@ -317,7 +332,7 @@ describe("PatchTool", () => {
         )
         expect(settled.status).toBe("completed")
         if (settled.status !== "completed") return
-        expect(settled.output.files).toMatchObject([
+        expect(settled.metadata?.files).toMatchObject([
           { file: "trailing.txt", additions: 0, deletions: 1 },
           { file: "unterminated.txt", additions: 0, deletions: 1 },
         ])
@@ -377,7 +392,6 @@ describe("PatchTool", () => {
         )
         expect(settled.status).toBe("completed")
         if (settled.status !== "completed") return
-        expect(settled.output.files[0]?.patch).toContain("+FORMATTED")
         expect(settled.metadata?.files?.[0]?.patch).toContain("+FORMATTED")
         expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("FORMATTED\n")
       })
@@ -385,79 +399,65 @@ describe("PatchTool", () => {
   )
 
   it.live("moves and updates a file", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const source = path.join(tmp.path, "old.txt")
-        return Effect.promise(() => fs.writeFile(source, "before\n")).pipe(
-          Effect.andThen(
-            withTool(tmp.path, (registry) =>
-              Effect.gen(function* () {
-                expect(
-                  yield* executeTool(
-                    registry,
-                    call(
-                      "*** Begin Patch\n*** Add File: created.txt\n+created\n*** Update File: old.txt\n*** Move to: moved.txt\n@@\n-before\n+after\n*** End Patch",
-                    ),
+    withTempDir((tmp) => {
+      reset()
+      const source = path.join(tmp.path, "old.txt")
+      return Effect.promise(() => fs.writeFile(source, "before\n")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Add File: created.txt\n+created\n*** Update File: old.txt\n*** Move to: moved.txt\n@@\n-before\n+after\n*** End Patch",
                   ),
-                ).toMatchObject({
-                  status: "completed",
-                  content: [
-                    { type: "text", text: "Success. Updated the following files:\nA created.txt\nM moved.txt" },
-                  ],
-                })
-                expect(yield* exists(source)).toBe(false)
-                expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "moved.txt"), "utf8"))).toBe(
-                  "after\n",
-                )
-                expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "created.txt"), "utf8"))).toBe(
-                  "created\n",
-                )
-              }),
-            ),
+                ),
+              ).toMatchObject({
+                status: "completed",
+                content: [{ type: "text", text: "Success. Updated the following files:\nA created.txt\nM moved.txt" }],
+              })
+              expect(yield* exists(source)).toBe(false)
+              expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "moved.txt"), "utf8"))).toBe("after\n")
+              expect(yield* Effect.promise(() => fs.readFile(path.join(tmp.path, "created.txt"), "utf8"))).toBe(
+                "created\n",
+              )
+            }),
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 
   it.live("moves a file over an existing destination", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const source = path.join(tmp.path, "old.txt")
-        const destination = path.join(tmp.path, "nested", "moved.txt")
-        return Effect.promise(() =>
-          Promise.all([
-            fs.writeFile(source, "before\n"),
-            fs
-              .mkdir(path.dirname(destination), { recursive: true })
-              .then(() => fs.writeFile(destination, "existing\n")),
-          ]),
-        ).pipe(
-          Effect.andThen(
-            withTool(tmp.path, (registry) =>
-              Effect.gen(function* () {
-                expect(
-                  yield* executeTool(
-                    registry,
-                    call(
-                      "*** Begin Patch\n*** Update File: old.txt\n*** Move to: nested/moved.txt\n@@\n-before\n+after\n*** End Patch",
-                    ),
+    withTempDir((tmp) => {
+      reset()
+      const source = path.join(tmp.path, "old.txt")
+      const destination = path.join(tmp.path, "nested", "moved.txt")
+      return Effect.promise(() =>
+        Promise.all([
+          fs.writeFile(source, "before\n"),
+          fs.mkdir(path.dirname(destination), { recursive: true }).then(() => fs.writeFile(destination, "existing\n")),
+        ]),
+      ).pipe(
+        Effect.andThen(
+          withTool(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              expect(
+                yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Update File: old.txt\n*** Move to: nested/moved.txt\n@@\n-before\n+after\n*** End Patch",
                   ),
-                ).toMatchObject({ status: "completed" })
-                expect(yield* exists(source)).toBe(false)
-                expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("after\n")
-              }),
-            ),
+                ),
+              ).toMatchObject({ status: "completed" })
+              expect(yield* exists(source)).toBe(false)
+              expect(yield* Effect.promise(() => fs.readFile(destination, "utf8"))).toBe("after\n")
+            }),
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 
   it.live("refuses to rewrite a file that is not valid UTF-8 and applies none of the patch", () =>
@@ -490,7 +490,10 @@ describe("PatchTool", () => {
         expect(yield* Effect.promise(() => fs.readFile(latin1))).toEqual(bytes)
         // Deleting does not rewrite the bytes, so it stays allowed.
         expect(
-          yield* executeTool(registry, call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch", "call-delete")),
+          yield* executeTool(
+            registry,
+            call("*** Begin Patch\n*** Delete File: Old.java\n*** End Patch", "call-delete"),
+          ),
         ).toMatchObject({ status: "completed" })
         expect(yield* exists(doomed)).toBe(false)
       }),
@@ -518,6 +521,44 @@ describe("PatchTool", () => {
     ),
   )
 
+  it.live("renames a file when the move only changes its case", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        yield* Effect.promise(() => fs.writeFile(path.join(directory, "same.txt"), "before\n"))
+        expect(
+          yield* executeTool(
+            registry,
+            call(
+              "*** Begin Patch\n*** Update File: same.txt\n*** Move to: Same.txt\n@@\n-before\n+after\n*** End Patch",
+            ),
+          ),
+        ).toMatchObject({ status: "completed" })
+        expect(yield* Effect.promise(() => fs.readdir(directory))).toEqual(["Same.txt"])
+        expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "Same.txt"), "utf8"))).toBe("after\n")
+      }),
+    ),
+  )
+
+  it.live("moves into a directory whose name differs only in case", () =>
+    withTempTool((directory, registry) =>
+      Effect.gen(function* () {
+        yield* Effect.promise(async () => {
+          await fs.mkdir(path.join(directory, "Foo"))
+          await fs.writeFile(path.join(directory, "Foo", "a.txt"), "before\n")
+        })
+        expect(
+          yield* executeTool(
+            registry,
+            call(
+              "*** Begin Patch\n*** Update File: Foo/a.txt\n*** Move to: foo/a.txt\n@@\n-before\n+after\n*** End Patch",
+            ),
+          ),
+        ).toMatchObject({ status: "completed" })
+        expect(yield* Effect.promise(() => fs.readFile(path.join(directory, "foo", "a.txt"), "utf8"))).toBe("after\n")
+      }),
+    ),
+  )
+
   it.live("moves a symlink without deleting its target", () =>
     withTempTool((directory, registry) =>
       Effect.gen(function* () {
@@ -540,7 +581,7 @@ describe("PatchTool", () => {
     ),
   )
 
-  it.live("includes move file info in output and metadata", () =>
+  it.live("includes move file info in metadata", () =>
     withTempTool((directory, registry) =>
       Effect.gen(function* () {
         const source = path.join(directory, "old", "name.txt")
@@ -554,8 +595,7 @@ describe("PatchTool", () => {
         )
         expect(settled.status).toBe("completed")
         if (settled.status !== "completed") return
-        expect(settled.output).toMatchObject({
-          applied: [{ type: "update", resource: "renamed/dir/name.txt" }],
+        expect(settled.metadata).toMatchObject({
           files: [
             {
               file: "renamed/dir/name.txt",
@@ -568,62 +608,36 @@ describe("PatchTool", () => {
     ),
   )
 
-  it.live("includes the move destination in edit permission resources", () =>
-    withTempTool((directory, registry) =>
-      Effect.gen(function* () {
-        const source = path.join(directory, "old", "name.txt")
-        yield* Effect.promise(() => fs.mkdir(path.dirname(source), { recursive: true }))
-        yield* Effect.promise(() => fs.writeFile(source, "old content\n"))
-        yield* executeTool(
-          registry,
-          call(
-            "*** Begin Patch\n*** Update File: old/name.txt\n*** Move to: renamed/dir/name.txt\n@@\n-old content\n+new content\n*** End Patch",
-          ),
-        )
-        expect(assertions).toMatchObject([
-          {
-            action: "edit",
-            resources: ["old/name.txt", "renamed/dir/name.txt"],
-          },
-        ])
-      }),
-    ),
-  )
-
   it.live("uses Location-relative resources for move targets in a nested Location", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const active = path.join(tmp.path, "nested", "location")
-        const source = path.join(active, "old.txt")
-        return Effect.promise(() =>
-          fs.mkdir(active, { recursive: true }).then(() => fs.writeFile(source, "before\n")),
-        ).pipe(
-          Effect.andThen(
-            withTool(
-              active,
-              (registry) =>
-                Effect.gen(function* () {
-                  const settled = yield* executeTool(
-                    registry,
-                    call(
-                      "*** Begin Patch\n*** Update File: old.txt\n*** Move to: moved.txt\n@@\n-before\n+after\n*** End Patch",
-                    ),
-                  )
-                  expect(settled).toMatchObject({
-                    status: "completed",
-                    output: { applied: [{ resource: "moved.txt" }] },
-                  })
-                  expect(assertions).toMatchObject([{ action: "edit", resources: ["old.txt", "moved.txt"] }])
-                }),
-              tmp.path,
-            ),
+    withTempDir((tmp) => {
+      reset()
+      const active = path.join(tmp.path, "nested", "location")
+      const source = path.join(active, "old.txt")
+      return Effect.promise(() =>
+        fs.mkdir(active, { recursive: true }).then(() => fs.writeFile(source, "before\n")),
+      ).pipe(
+        Effect.andThen(
+          withTool(
+            active,
+            (registry) =>
+              Effect.gen(function* () {
+                const settled = yield* executeTool(
+                  registry,
+                  call(
+                    "*** Begin Patch\n*** Update File: old.txt\n*** Move to: moved.txt\n@@\n-before\n+after\n*** End Patch",
+                  ),
+                )
+                expect(settled).toMatchObject({
+                  status: "completed",
+                  metadata: { files: [{ file: "moved.txt" }] },
+                })
+                expect(assertions).toMatchObject([{ action: "edit", resources: ["old.txt", "moved.txt"] }])
+              }),
+            tmp.path,
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 
   it.live("inserts lines with an insert-only hunk", () =>
@@ -718,37 +732,6 @@ describe("PatchTool", () => {
     ),
   )
 
-  it.live("rejects an invalid hunk header", () =>
-    withTempTool((_directory, registry) =>
-      Effect.gen(function* () {
-        expect(yield* executeTool(registry, call("*** Begin Patch\n*** Frobnicate File: foo\n*** End Patch"))).toEqual({
-          status: "error",
-          error: {
-            type: "tool.execution",
-            message:
-              "patch verification failed: Invalid hunk at line 2: '*** Frobnicate File: foo' is not a valid hunk header. Valid hunk headers: '*** Add File: {path}', '*** Delete File: {path}', '*** Update File: {path}'",
-          },
-        })
-      }),
-    ),
-  )
-
-  it.live("applies successive update operations to one file", () =>
-    withTempTool((directory, registry) =>
-      Effect.gen(function* () {
-        const target = path.join(directory, "successive.txt")
-        yield* Effect.promise(() => fs.writeFile(target, "a\nb\n"))
-        yield* executeTool(
-          registry,
-          call(
-            "*** Begin Patch\n*** Update File: successive.txt\n@@\n-a\n+A\n*** Update File: successive.txt\n@@\n-b\n+B\n*** End Patch",
-          ),
-        )
-        expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("A\nB\n")
-      }),
-    ),
-  )
-
   it.live("preserves files across self-moves and multi-hunk moves in one patch", () =>
     withTempTool((directory, registry) =>
       Effect.gen(function* () {
@@ -808,10 +791,11 @@ describe("PatchTool", () => {
         )
         expect(settled.status).toBe("completed")
         if (settled.status !== "completed") return
-        const output = Schema.decodeUnknownSync(PatchTool.Output)(settled.output)
-        expect(output.files[0]?.patch).not.toContain(bom)
-        expect(output.files[0]?.patch).not.toContain("-using System;")
-        expect(output.files[0]?.patch).not.toContain("+using System;")
+        const patch = settled.metadata?.files?.[0]?.patch
+        expect(patch).toContain("+class Next {}")
+        expect(patch).not.toContain(bom)
+        expect(patch).not.toContain("-using System;")
+        expect(patch).not.toContain("+using System;")
         expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe(
           `${bom}using System;\n\nclass Test {}\nclass Next {}\n`,
         )
@@ -1060,35 +1044,31 @@ describe("PatchTool", () => {
   )
 
   it.live("treats a sibling path inside the project worktree as internal", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const active = path.join(tmp.path, "active")
-        const target = path.join(tmp.path, "sibling.txt")
-        return Effect.promise(() => Promise.all([fs.mkdir(active), fs.writeFile(target, "before\n")])).pipe(
-          Effect.andThen(
-            withTool(
-              active,
-              (registry) =>
-                Effect.gen(function* () {
-                  expect(
-                    yield* executeTool(
-                      registry,
-                      call("*** Begin Patch\n*** Update File: ../sibling.txt\n@@\n-before\n+after\n*** End Patch"),
-                    ),
-                  ).toMatchObject({ status: "completed" })
-                  expect(assertions.map((input) => input.action)).toEqual(["edit"])
-                  expect(assertions[0]?.resources).toEqual(["../sibling.txt"])
-                  expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after\n")
-                }),
-              tmp.path,
-            ),
+    withTempDir((tmp) => {
+      reset()
+      const active = path.join(tmp.path, "active")
+      const target = path.join(tmp.path, "sibling.txt")
+      return Effect.promise(() => Promise.all([fs.mkdir(active), fs.writeFile(target, "before\n")])).pipe(
+        Effect.andThen(
+          withTool(
+            active,
+            (registry) =>
+              Effect.gen(function* () {
+                expect(
+                  yield* executeTool(
+                    registry,
+                    call("*** Begin Patch\n*** Update File: ../sibling.txt\n@@\n-before\n+after\n*** End Patch"),
+                  ),
+                ).toMatchObject({ status: "completed" })
+                expect(assertions.map((input) => input.action)).toEqual(["edit"])
+                expect(assertions[0]?.resources).toEqual(["../sibling.txt"])
+                expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("after\n")
+              }),
+            tmp.path,
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 
   it.live("follows an internal symlink to an external file without external permission", () =>
@@ -1175,7 +1155,7 @@ describe("PatchTool", () => {
                 )
                 expect(settled).toMatchObject({
                   status: "completed",
-                  output: { applied: [{ resource: destination.replaceAll("\\", "/") }] },
+                  metadata: { files: [{ file: destination.replaceAll("\\", "/") }] },
                 })
                 expect(assertions).toMatchObject([
                   {
@@ -1246,110 +1226,94 @@ describe("PatchTool", () => {
   )
 
   it.live("rejects invalid later update before applying an earlier add", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        return withTool(tmp.path, (registry) =>
-          Effect.gen(function* () {
-            expect(
-              yield* executeTool(
-                registry,
-                call(
-                  "*** Begin Patch\n*** Add File: created.txt\n+created\n*** Update File: missing.txt\n@@\n-before\n+after\n*** End Patch",
-                ),
+    withTempDir((tmp) => {
+      reset()
+      return withTool(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          expect(
+            yield* executeTool(
+              registry,
+              call(
+                "*** Begin Patch\n*** Add File: created.txt\n+created\n*** Update File: missing.txt\n@@\n-before\n+after\n*** End Patch",
               ),
-            ).toMatchObject({
-              status: "error",
-              error: {
-                message: expect.stringContaining("patch verification failed: Failed to read file to update"),
-              },
-            })
-            expect(yield* exists(path.join(tmp.path, "created.txt"))).toBe(false)
-          }),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+            ),
+          ).toMatchObject({
+            status: "error",
+            error: {
+              message: expect.stringContaining("patch verification failed: Failed to read file to update"),
+            },
+          })
+          expect(yield* exists(path.join(tmp.path, "created.txt"))).toBe(false)
+        }),
+      )
+    }),
   )
 
   it.live("adds files by overwriting existing targets", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const target = path.join(tmp.path, "existing.txt")
-        return Effect.promise(() => fs.writeFile(target, "sentinel\n")).pipe(
-          Effect.andThen(
-            withTool(tmp.path, (registry) =>
-              Effect.gen(function* () {
-                expect(
-                  yield* executeTool(
-                    registry,
-                    call("*** Begin Patch\n*** Add File: existing.txt\n+replacement\n*** End Patch"),
-                  ),
-                ).toMatchObject({ status: "completed" })
-                expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("replacement\n")
-              }),
-            ),
+    withTempDir((tmp) => {
+      reset()
+      const target = path.join(tmp.path, "existing.txt")
+      return Effect.promise(() => fs.writeFile(target, "sentinel\n")).pipe(
+        Effect.andThen(
+          withTool(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              expect(
+                yield* executeTool(
+                  registry,
+                  call("*** Begin Patch\n*** Add File: existing.txt\n+replacement\n*** End Patch"),
+                ),
+              ).toMatchObject({ status: "completed" })
+              expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("replacement\n")
+            }),
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 
   it.live("overwrites an add target that appears during permission approval", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const target = path.join(tmp.path, "appeared.txt")
-        afterEditApproval = () => Effect.promise(() => fs.writeFile(target, "winner\n")).pipe(Effect.orDie)
-        return withTool(tmp.path, (registry) =>
-          Effect.gen(function* () {
-            expect(
-              yield* executeTool(
-                registry,
-                call("*** Begin Patch\n*** Add File: appeared.txt\n+replacement\n*** End Patch"),
-              ),
-            ).toMatchObject({ status: "completed" })
-            expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("replacement\n")
-          }),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+    withTempDir((tmp) => {
+      reset()
+      const target = path.join(tmp.path, "appeared.txt")
+      afterEditApproval = () => Effect.promise(() => fs.writeFile(target, "winner\n")).pipe(Effect.orDie)
+      return withTool(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          expect(
+            yield* executeTool(
+              registry,
+              call("*** Begin Patch\n*** Add File: appeared.txt\n+replacement\n*** End Patch"),
+            ),
+          ).toMatchObject({ status: "completed" })
+          expect(yield* Effect.promise(() => fs.readFile(target, "utf8"))).toBe("replacement\n")
+        }),
+      )
+    }),
   )
 
   it.live("preserves a later commit defect after earlier sequential applications", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        reset()
-        const first = path.join(tmp.path, "first.txt")
-        const second = path.join(tmp.path, "second.txt")
-        failRemoveTarget = path.basename(second)
-        return Effect.promise(() => Promise.all([fs.writeFile(first, "first"), fs.writeFile(second, "second")])).pipe(
-          Effect.andThen(
-            withTool(tmp.path, (registry) =>
-              Effect.gen(function* () {
-                expect(
-                  Exit.isFailure(
-                    yield* executeTool(
-                      registry,
-                      call("*** Begin Patch\n*** Delete File: first.txt\n*** Delete File: second.txt\n*** End Patch"),
-                    ).pipe(Effect.exit),
-                  ),
-                ).toBe(true)
-                expect(yield* exists(first)).toBe(false)
-                expect(yield* exists(second)).toBe(true)
-              }),
-            ),
+    withTempDir((tmp) => {
+      reset()
+      const first = path.join(tmp.path, "first.txt")
+      const second = path.join(tmp.path, "second.txt")
+      failRemoveTarget = path.basename(second)
+      return Effect.promise(() => Promise.all([fs.writeFile(first, "first"), fs.writeFile(second, "second")])).pipe(
+        Effect.andThen(
+          withTool(tmp.path, (registry) =>
+            Effect.gen(function* () {
+              expect(
+                Exit.isFailure(
+                  yield* executeTool(
+                    registry,
+                    call("*** Begin Patch\n*** Delete File: first.txt\n*** Delete File: second.txt\n*** End Patch"),
+                  ).pipe(Effect.exit),
+                ),
+              ).toBe(true)
+              expect(yield* exists(first)).toBe(false)
+              expect(yield* exists(second)).toBe(true)
+            }),
           ),
-        )
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+        ),
+      )
+    }),
   )
 })

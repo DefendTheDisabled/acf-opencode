@@ -1,5 +1,14 @@
 import { DEFAULT_BASE_URL, emits } from "./protocols/anthropic-marker.js"
-import { Message, type ContentPart, type LLMRequest } from "./schema/messages.js"
+import {
+  AssistantMessage,
+  SystemMessage,
+  ToolMessage,
+  UserMessage,
+  type ContentPart,
+  type LLMRequest,
+  type Message,
+} from "./schema/messages.js"
+import type { CacheHint } from "./schema/options.js"
 
 /** ACF: CP-ocp-126. A compile-local key survives tool-history normalization; an array offset would not. */
 export type CacheAnchorKey = { readonly message: NonNullable<Message["id"]> } | { readonly toolResult: string }
@@ -73,9 +82,23 @@ export const moveCacheAnchor = (
   const part = target.content[position.part]
   if (!part || !emits(part, target.role) || part.cache !== undefined) return
 
-  const content = target.content.slice()
-  content[position.part] = { ...part, cache: donor.cache }
   const result = messages.slice()
-  result[position.message] = new Message({ ...target, content })
+  result[position.message] = cachedAt(target, position.part, donor.cache)
   return { system: [{ ...donor, cache: undefined }, ...system.slice(1)], messages: result }
+}
+
+// v2.4.3 splits Message by role; rebuild the target's own class, as `cache-policy.ts` `cachePartAt` does.
+const cachedAt = (message: Message, index: number, cache: CacheHint): Message => {
+  const at = <Part extends ContentPart>(content: ReadonlyArray<Part>) =>
+    content.map((part, i) => (i === index ? { ...part, cache } : part))
+  switch (message.role) {
+    case "system":
+      return new SystemMessage({ ...message, content: at(message.content) })
+    case "user":
+      return new UserMessage({ ...message, content: at(message.content) })
+    case "assistant":
+      return new AssistantMessage({ ...message, content: at(message.content) })
+    case "tool":
+      return new ToolMessage({ ...message, content: at(message.content) })
+  }
 }

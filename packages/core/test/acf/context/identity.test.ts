@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { Media, Message } from "@opencode/ai/effect"
+import { AssistantMessage, Media, Message, UserMessage } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -72,7 +72,8 @@ test("identity application never labels an inserted or same-ID replacement objec
   )
   const labels = plan(selected, ordinals(selected), template)
   const original = converted.messages[0]!
-  const replaced = new Message({ ...original, content: [Message.text("replacement")] })
+  if (original.role !== "user") throw new Error("wrong fixture")
+  const replaced = new UserMessage({ ...original, content: [Message.text("replacement")] })
   const inserted = Message.user("inserted")
   const messages = ContextIdentity.apply(
     [inserted, replaced, ...converted.messages.slice(1)],
@@ -227,7 +228,8 @@ for (const policy of ["allow", "refuse"] as const)
       yield* hooks.register("session", "context", (event) =>
         Effect.sync(() => {
           const first = event.messages[0]!
-          event.messages[0] = new Message({ ...first, content: [Message.text("replaced by hook")] })
+          if (first.role !== "user") throw new Error("wrong fixture")
+          event.messages[0] = new UserMessage({ ...first, content: [Message.text("replaced by hook")] })
           event.messages.splice(1, 0, Message.user("inserted by hook"))
           event.tail = [Message.user("tail")]
           // Under refuse the certified replacement gets the original source; additions remain unsourced.
@@ -363,5 +365,74 @@ for (const policy of ["allow", "refuse"] as const)
       const ids = result.request.messages.map((message) => message.id)
       expect(ids.indexOf(target.message.id)).toBeGreaterThan(ids.indexOf("msg_user"))
       expect(ids.indexOf(target.message.id)).toBeLessThan(ids.indexOf("msg_tail"))
+    }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+  )
+
+// Review R1: a certified plain hook result keeps its source through normalization. The aggregate assistant item of a
+// row with text and completed local calls is replaced by a plain record; only its paired result takes a tool label, so
+// no Core copy before `ai.request` rebuilds the aggregate. The user row carries stored metadata (upstream #63590).
+for (const policy of ["refuse-declared", "refuse-undeclared", "allow"] as const)
+  it.effect(`a plain hook replacement keeps its source only when certified (${policy})`, () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      const seen: unknown[] = []
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => {
+          seen.push(event.messages.find((message) => message.id === "msg_user")?.metadata)
+          const index = event.messages.findIndex((message) => message.id === "msg_tools")
+          const aggregate = event.messages[index]!
+          if (aggregate.role !== "assistant") throw new Error("wrong fixture")
+          event.messages[index] = { ...aggregate, content: [Message.text("edited"), ...aggregate.content.slice(1)] }
+          if (policy === "refuse-declared") event.declare?.(["msg_tools"])
+        }),
+      )
+      const selected = rows().filter((row) => row.message.id !== "msg_reasoning")
+      const stored = selected.map((row) =>
+        row.message.id === "msg_user" ? { ...row.message, metadata: { fixture: "stored" } } : row.message,
+      )
+      const labels = plan(selected, ordinals(selected), template)
+      const transcript = SessionModelRequest.baseTranscript({
+        // baseTranscript reads only the agent's system prompt.
+        agent: { system: "fixed agent" } as unknown as Parameters<
+          typeof SessionModelRequest.baseTranscript
+        >[0]["agent"],
+        model,
+        tools: { definitions: [], execute: () => Effect.die("unused") },
+        initial: [],
+        messages: stored,
+        identities: true,
+        items: ContextIdentity.items(stored),
+        labels,
+      })
+      const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+      const prepared = yield* requests.primary({
+        session,
+        agent: Agent.ID.make("build"),
+        model,
+        system: transcript.system,
+        messages: transcript.messages,
+        sources: transcript.sources,
+        identities: transcript.identities,
+        labels,
+        notices: { requestOnly: policy === "allow" ? "allow" : "refuse", source: "user" },
+      })
+      expect(seen).toEqual([{ fixture: "stored" }])
+      const user = prepared.request.messages.find((message) => message.id === "msg_user")!
+      expect(user).toBeInstanceOf(UserMessage)
+      expect("metadata" in user).toBe(false)
+      expect(prepared.sources?.get(user)).toEqual({ row: SessionMessage.ID.make("msg_user") })
+      const aggregate = prepared.request.messages.find((message) => message.id === "msg_tools")!
+      expect(aggregate).toBeInstanceOf(AssistantMessage)
+      const edited = aggregate.content[0]?.type === "text" && aggregate.content[0].text === "edited"
+      expect(edited).toBe(policy !== "refuse-undeclared")
+      expect(prepared.sources?.get(aggregate)).toEqual(
+        policy === "allow" ? undefined : { row: SessionMessage.ID.make("msg_tools") },
+      )
+      const results = prepared.request.messages.filter((message) => message.role === "tool")
+      expect(results.length).toBeGreaterThan(0)
+      for (const result of results) expect(prepared.sources?.get(result)?.row).toBe(SessionMessage.ID.make("msg_tools"))
+      expect(results.map((result) => prepared.sources?.get(result)?.item).filter((item) => item !== undefined)).toEqual(
+        results.length === 2 ? [1, 2] : [],
+      )
     }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
   )

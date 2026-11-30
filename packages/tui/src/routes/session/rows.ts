@@ -54,7 +54,7 @@ export async function completeGroupBoundary(input: {
 export function createSessionRows(
   sessionID: Accessor<string>,
   onSynced?: (sessionID: string) => void,
-  onError?: (message: string) => void,
+  options: { beforePublish?: () => void; onError?: (message: string) => void } = {},
 ) {
   const data = useData()
   const client = useClient()
@@ -118,6 +118,13 @@ export function createSessionRows(
     )
   }
 
+  const loadOlder = (id: string, active: () => boolean) =>
+    data.session.message.loadMore(id, {
+      beforePublish: () => {
+        if (active()) options.beforePublish?.()
+      },
+    })
+
   createEffect(() => {
     const pending = pendingPermissions()
     setRows(
@@ -132,6 +139,7 @@ export function createSessionRows(
       if (status !== "connected") return
       const controller = new AbortController()
       onCleanup(() => abort(controller))
+      const active = () => !controller.signal.aborted && sessionID() === id
       rebuild()
       void data.session.pending.sync(id).catch(() => undefined)
       void retrySessionSync(() => data.session.message.sync(id), controller.signal)
@@ -143,20 +151,20 @@ export function createSessionRows(
           while (!controller.signal.aborted && data.session.message.more(id)) {
             const oldest = data.session.message.list(id)[0]
             if (!oldest || !isCarriedCopy(oldest)) break
-            await data.session.message.loadMore(id)
+            await loadOlder(id, active)
           }
           await completeGroupBoundary({
             rows,
             messages: () => data.session.message.list(id).length,
             more: () => data.session.message.more(id),
-            loadMore: () => data.session.message.loadMore(id),
-            active: () => !controller.signal.aborted && sessionID() === id,
+            loadMore: () => loadOlder(id, active),
+            active,
           }).catch(() => undefined)
           if (!controller.signal.aborted) onSynced?.(id)
         })
         .catch((error) => {
           if (controller.signal.aborted) return
-          onError?.(errorMessage(error))
+          options.onError?.(errorMessage(error))
         })
     }),
   )
@@ -168,7 +176,7 @@ export function createSessionRows(
     const id = sessionID()
     const oldest = data.session.message.list(id)[0]
     if (!oldest || !isCarriedCopy(oldest) || !data.session.message.more(id)) return
-    void data.session.message.loadMore(id).catch(() => undefined)
+    void loadOlder(id, () => sessionID() === id).catch(() => undefined)
   })
 
   // Re-reduce when the revert boundary changes (stage/clear/commit). These reactions defer

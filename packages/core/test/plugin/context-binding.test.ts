@@ -20,7 +20,7 @@ it.effect(
       const integration = yield* Integration.Service
       const scope = yield* Effect.acquireRelease(Scope.make(), (scope) => Scope.close(scope, Exit.void))
       const foreign = yield* Effect.acquireRelease(Scope.make(), (scope) => Scope.close(scope, Exit.void))
-      const stock = yield* PluginHost.make({ list: () => Effect.succeed([]) })
+      const stock = yield* PluginHost.make({ list: () => Effect.succeed([]) }, "test")
       const plain = PluginHost.activation(stock, { pluginID: "plain", kv, integration }, scope)
       expect(stock.context).toBeUndefined()
       expect(plain.context).toBeUndefined()

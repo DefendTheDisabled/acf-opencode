@@ -40,7 +40,7 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { ToolOutput } from "@opencode/core/tool-output"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../../../ai/test/lib/http"
-import { frames, model, outputs } from "../../fixture/cache-hold"
+import { frames, info as catalogInfo, model, outputs } from "../../fixture/cache-hold"
 import { makePluginRunnerTestLayer } from "../../plugin/fixture"
 import { advance, drain } from "../../lib/clock"
 import { testEffect } from "../../lib/effect"
@@ -77,7 +77,11 @@ const layer = Layer.unwrap(
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(run.model) }),
+        Layer.mock(SessionRunnerModel.Service, {
+          // ACF: upstream v2.4.3 context preparation also calls select for the tool policy's catalog model.
+          select: () => Effect.sync(() => ({ info: catalogInfo(run.model), variant: run.model.ref.variant })),
+          resolve: () => Effect.sync(() => run.model),
+        }),
       ),
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([]) })),
     ]).pipe(Layer.provideMerge(Layer.succeed(Run, run)))
@@ -205,7 +209,7 @@ const setup = Effect.fn(function* (source: PluginSchema.Source = ICM) {
   const prompt = () =>
     sessions
       .prompt({ sessionID: session.id, text: "continue", resume: false })
-      .pipe(Effect.andThen(runner.drain({ sessionID: session.id, force: false })))
+      .pipe(Effect.andThen(runner.drain({ sessionID: session.id })))
   const input = { sessionID: session.id, parentID: session.parentID, agent: Agent.defaultID, model: run.model.ref }
   const handover: ContextOwnership.Handover = (sessionID, value) =>
     ContextHandover.handover(sessionID, value).pipe(
@@ -913,7 +917,7 @@ it.effect("a manual return without preparation cannot resurrect the handover's c
     const projects = f.calls.project
     const hooks = f.calls.preRender.length
     yield* f.sessions.compact({ sessionID: f.session.id })
-    yield* f.runner.drain({ sessionID: f.session.id, force: false })
+    yield* f.runner.drain({ sessionID: f.session.id })
     const returned = yield* meter(f)
     const rows = yield* ledger(f)
     expect(rows.rows.filter((row) => row.message.type === "compaction").at(-1)?.message).toMatchObject({

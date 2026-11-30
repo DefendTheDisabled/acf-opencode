@@ -2,7 +2,7 @@
 // prove what the consumer owns: the sender snapshot is the issuing header, unverified generations refuse, and a
 // profiled new session starts on the preflighted profile model.
 import { beforeEach, describe, expect } from "bun:test"
-import { Effect, RcMap } from "effect"
+import { Effect } from "effect"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Agent } from "@opencode/core/agent"
 import { Agent as AgentSchema } from "@opencode/schema/agent"
@@ -73,7 +73,7 @@ const starting = {
 const built = (where: Location.Ref) =>
   Effect.gen(function* () {
     const locations = yield* LocationServiceMap.Service
-    return yield* RcMap.has(locations.rcMap, LocationServiceMap.canonical(where))
+    return yield* locations.has(where)
   })
 
 const complete = (scoped: Effect.Success<ReturnType<typeof party>>["scoped"]) =>

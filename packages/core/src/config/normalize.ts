@@ -31,7 +31,7 @@ import type { ProfileAgent } from "../acf/profiles/agent.js"
 import { Agent as AgentSchema } from "@opencode/schema/agent"
 
 export interface Diagnostic {
-  readonly kind: "conflict" | "invalid" | "unsupported" | "deprecated"
+  readonly kind: "conflict" | "invalid" | "removed" | "unsupported" | "deprecated" // ACF: Warn on deprecated aliases.
   readonly path: readonly string[]
   readonly message: string
 }
@@ -166,6 +166,7 @@ export function normalize(input: unknown): Result {
     canonical(ConfigAgent.Info, ConfigMigrateV1.migrateAgent({ ...value, mode: "primary" })),
   )
   const migratedAgents = mergeMaps(legacyAgents, modeAgents, ["agents"], diagnostics)
+  // ACF: Preserve the explicit refusal for legacy definitions that attempt to declare a retirement.
   for (const entries of [input.agent, input.mode]) {
     if (!isRecord(entries)) continue
     for (const [id, item] of Object.entries(entries))
@@ -174,8 +175,15 @@ export function normalize(input: unknown): Result {
           unavailable: `Cannot resolve agent ${id}: superseded_by and unavailable require native agents syntax.`,
         }
   }
+  const native = ProfileConfig.withoutPermissions(ProfileConfig.entries(input.agents))
   const nativeAgents = decodeMap(
-    ProfileConfig.withoutPermissions(ProfileConfig.entries(input.agents)),
+    isRecord(native)
+      ? mapValues(native, (agent) =>
+          isRecord(agent) && agent.permissions !== undefined
+            ? { ...agent, permissions: renameTools(agent.permissions) }
+            : agent,
+        )
+      : native,
     ConfigAgent.Entry,
     ["agents"],
     diagnostics,
@@ -189,11 +197,12 @@ export function normalize(input: unknown): Result {
         path: ["agents", id, "cache_hold"],
         message: "cache_hold must be true or false; holding is off for this agent",
       })
+  // ACF: Keep the native definition if a model-permission map fails, and carry upstream's media rename into valid maps.
   for (const [id, item] of Object.entries(isRecord(input.agents) ? input.agents : {})) {
     if (!isRecord(item) || !Object.hasOwn(item, "model_permissions")) continue
     const rules = decodeEncoded(
       AgentSchema.ModelPermissions,
-      item.model_permissions,
+      isRecord(item.model_permissions) ? mapValues(item.model_permissions, renameTools) : item.model_permissions,
       ["agents", id, "model_permissions"],
       diagnostics,
     )
@@ -224,7 +233,13 @@ export function normalize(input: unknown): Result {
 
   const toolRules = migrateTools(input.tools, diagnostics)
   const permissionRules = migratePermissions(input.permission, diagnostics)
-  const nativePermissions = decodeList(input.permissions, Permission.Rule, ["permissions"], diagnostics, decodeEncoded)
+  const nativePermissions = decodeList(
+    renameTools(input.permissions),
+    Permission.Rule,
+    ["permissions"],
+    diagnostics,
+    decodeEncoded,
+  )
   const permissions = [...toolRules, ...permissionRules, ...nativePermissions]
   if (permissions.length || Array.isArray(input.permissions)) encoded.permissions = permissions
 
@@ -258,6 +273,7 @@ export function normalize(input: unknown): Result {
     enterprise: Info.fields.enterprise,
     username: Info.fields.username,
     timezone: Info.fields.timezone,
+    automations: Info.fields.automations,
     snapshots: Info.fields.snapshots,
     media: Info.fields.media,
     tool_output: Info.fields.tool_output,
@@ -357,7 +373,7 @@ function normalizeMcp(
           )
           return
         }
-        const server = decodeValue(ConfigMCPV1.Info, value, path, diagnostics)
+        const server = decodeValue(ConfigMCPV1.Info, camelCaseLegacyOAuth(value), path, diagnostics)
         if (server !== undefined)
           setOwn(legacyServers, name, canonical(ConfigMCP.Server, ConfigMigrateV1.migrateMcp(server)))
       })
@@ -371,6 +387,29 @@ function normalizeMcp(
   encoded.mcp = {
     ...(Object.keys(timeout).length ? { timeout } : {}),
     ...(Object.keys(servers).length ? { servers } : {}),
+  }
+}
+
+const LegacyOAuthKeys = new Map([
+  ["client_id", "clientId"],
+  ["client_secret", "clientSecret"],
+  ["callback_port", "callbackPort"],
+  ["redirect_uri", "redirectUri"],
+])
+
+// V1 spelled oauth keys in camelCase, and its schema drops the snake_case ones the current schema and docs use, which
+// leaves a configured client ID unused. A camelCase key wins when both are given.
+function camelCaseLegacyOAuth(value: unknown) {
+  if (!isRecord(value) || !isRecord(value.oauth)) return value
+  const oauth = value.oauth
+  return {
+    ...value,
+    oauth: Object.fromEntries(
+      Object.entries(oauth).map(([key, field]) => {
+        const camel = LegacyOAuthKeys.get(key)
+        return camel && !own(oauth, camel) ? [camel, field] : [key, field]
+      }),
+    ),
   }
 }
 
@@ -414,22 +453,36 @@ function normalizeCompaction(
   encoded: Record<string, unknown>,
   diagnostics: Diagnostic[],
 ) {
-  if (!own(input, "compaction")) return
-  if (!isRecord(input.compaction)) {
-    invalid(["compaction"], diagnostics)
+  const result: Record<string, unknown> = {}
+  // ACF: Preserve explicit choices across the background-summary default change; absence keeps the native default.
+  if (isRecord(input.experimental) && own(input.experimental, "background_compaction")) {
+    const path = ["experimental", "background_compaction"]
+    diagnostics.push({ kind: "deprecated", path, message: "deprecated setting: use compaction.background" })
+    const background = decodeEncoded(
+      ConfigCompaction.Info.fields.background,
+      input.experimental.background_compaction,
+      path,
+      diagnostics,
+    )
+    if (background !== undefined) result.background = background
+  }
+  const present = own(input, "compaction")
+  if (!present || !isRecord(input.compaction)) {
+    if (present) invalid(["compaction"], diagnostics)
+    if (Object.keys(result).length) encoded.compaction = result
     return
   }
   unsupportedIfPresent(input.compaction, "tail_turns", ["compaction", "tail_turns"], diagnostics)
   unsupportedIfPresent(input.compaction, "prune", ["compaction", "prune"], diagnostics)
-  const result: Record<string, unknown> = {}
-  if (own(input.compaction, "auto")) {
+  for (const key of ["auto", "background"] as const) {
+    if (!own(input.compaction, key)) continue
     const value = decodeEncoded(
-      ConfigCompaction.Info.fields.auto,
-      input.compaction.auto,
-      ["compaction", "auto"],
+      ConfigCompaction.Info.fields[key],
+      input.compaction[key],
+      ["compaction", key],
       diagnostics,
     )
-    if (value !== undefined) result.auto = value
+    if (value !== undefined) overlay(result, key, value, ["compaction", key], diagnostics)
   }
   const legacyTokens = own(input.compaction, "preserve_recent_tokens")
     ? decodeEncoded(
@@ -549,87 +602,6 @@ function normalizeExperimental(
       unsupportedExperimental.forEach((key) =>
         unsupportedIfPresent(experimental, key, ["experimental", key], diagnostics),
       )
-      if (own(experimental, "portable_shell_scanner")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.portable_shell_scanner,
-          experimental.portable_shell_scanner,
-          ["experimental", "portable_shell_scanner"],
-          diagnostics,
-        )
-        if (value !== undefined) result.portable_shell_scanner = value
-      }
-      if (own(experimental, "todo")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.todo,
-          experimental.todo,
-          ["experimental", "todo"],
-          diagnostics,
-        )
-        if (value !== undefined) result.todo = value
-      }
-      if (own(experimental, "fast_models")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.fast_models,
-          experimental.fast_models,
-          ["experimental", "fast_models"],
-          diagnostics,
-        )
-        if (value !== undefined) result.fast_models = value
-      }
-      if (own(experimental, "background_compaction")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.background_compaction,
-          experimental.background_compaction,
-          ["experimental", "background_compaction"],
-          diagnostics,
-        )
-        if (value !== undefined) result.background_compaction = value
-      }
-      if (own(experimental, "media_blob")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.media_blob,
-          experimental.media_blob,
-          ["experimental", "media_blob"],
-          diagnostics,
-        )
-        if (value !== undefined) result.media_blob = value
-      }
-      if (own(experimental, "image_generate")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.image_generate,
-          experimental.image_generate,
-          ["experimental", "image_generate"],
-          diagnostics,
-        )
-        if (value !== undefined) result.image_generate = value
-      }
-      if (own(experimental, "schedules")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.schedules,
-          experimental.schedules,
-          ["experimental", "schedules"],
-          diagnostics,
-        )
-        if (value !== undefined) result.schedules = value
-      }
-      if (own(experimental, "artifacts")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.artifacts,
-          experimental.artifacts,
-          ["experimental", "artifacts"],
-          diagnostics,
-        )
-        if (value !== undefined) result.artifacts = value
-      }
-      if (own(experimental, "subagent_depth")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.subagent_depth,
-          experimental.subagent_depth,
-          ["experimental", "subagent_depth"],
-          diagnostics,
-        )
-        if (value !== undefined) result.subagent_depth = value
-      }
       // ACF: CP-ocp-117. The async subagent protocol (CP-ocp-065/066) is always on; its old switch is ignored with a
       // warning so a configuration that still sets it keeps loading.
       if (own(experimental, "subagent_attached_return"))
@@ -638,17 +610,26 @@ function normalizeExperimental(
           path: ["experimental", "subagent_attached_return"],
           message: "ignored retired setting: the async subagent protocol is always on",
         })
-      if (own(experimental, "location_idle_timeout")) {
-        const value = decodeEncoded(
-          ConfigExperimental.Info.fields.location_idle_timeout,
-          experimental.location_idle_timeout,
-          ["experimental", "location_idle_timeout"],
-          diagnostics,
-        )
-        if (value !== undefined) result.location_idle_timeout = value
+      // ACF: Neither retired switch maps to `automations`; explain the new scope and the migration.
+      for (const key of ["automations", "schedules"]) {
+        if (!own(experimental, key)) continue
+        diagnostics.push({
+          kind: "removed",
+          path: ["experimental", key],
+          message:
+            'This experimental setting is ignored. Scheduled prompts are enabled by default. To disable them, set top-level "automations": false. This setting does not prevent migration of the old schedule table.',
+        })
       }
+      // `policies` merges into top-level `policies` in normalizePolicies.
+      Object.entries(ConfigExperimental.Info.fields).forEach(([key, schema]) => {
+        if (key === "policies" || !own(experimental, key)) return
+        const value = decodeEncoded(schema, experimental[key], ["experimental", key], diagnostics)
+        if (value !== undefined) result[key] = value
+      })
     }
   }
+  // ACF: An alias-only block moves to top level and cannot shadow earlier flags. A literal empty block retains the
+  // upstream meaning of a missing per-flag value in an explicitly higher-priority `experimental` block.
   if (Object.keys(result).length || (isRecord(input.experimental) && !Object.keys(input.experimental).length))
     encoded.experimental = result
 }
@@ -701,6 +682,16 @@ function migrateTools(value: unknown, diagnostics: Diagnostic[]) {
     if (enabled === undefined) return []
     return [{ action: ConfigMigrateV1.normalizeAction(action), resource: "*", effect: enabled ? "allow" : "deny" }]
   })
+}
+
+// Native rules may still name the media tools by their old experimental names.
+function renameTools(rules: unknown) {
+  if (!Array.isArray(rules)) return rules
+  return rules.map((rule) =>
+    isRecord(rule) && typeof rule.action === "string"
+      ? { ...rule, action: ConfigMigrateV1.renamedTool(rule.action) }
+      : rule,
+  )
 }
 
 function migratePermissions(value: unknown, diagnostics: Diagnostic[]) {
@@ -804,7 +795,7 @@ function diagnoseSelectionMap(value: unknown, path: string[], diagnostics: Diagn
 }
 
 function diagnoseSelection(value: Record<string, unknown>, path: string[], diagnostics: Diagnostic[]) {
-  const modelValid = typeof value.model === "string" && /^[^/#]+\/[^#]+$/.test(value.model)
+  const modelValid = typeof value.model === "string" && ConfigMigrateV1.modelSelection(value.model) !== undefined
   if (own(value, "model") && typeof value.model === "string" && !modelValid)
     diagnostics.push({
       kind: "unsupported",

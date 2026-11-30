@@ -53,7 +53,6 @@ async function draw(
           width,
           syntaxStyle: style,
           conceal: true,
-          internalBlockMode: "top-level",
           tableOptions: {
             style: "grid",
             cellPaddingX: options.padding?.x ?? 1,
@@ -97,7 +96,7 @@ async function draw(
   }
 }
 
-test("OpenTUI 0.8.0 table internals that table-cell.ts reads are still there and still match what is drawn", async () => {
+test("ACF: OpenTUI table internals used for path clicks still match drawn cells", async () => {
   using view = await draw(table)
   const grid = view.grid!
   expect(grid).toBeInstanceOf(TextTableRenderable)
@@ -105,6 +104,7 @@ test("OpenTUI 0.8.0 table internals that table-cell.ts reads are still there and
   expect(typeof internals.getCellAtLocalPosition).toBe("function")
   expect(Array.isArray(internals._cells)).toBe(true)
   expect(Array.isArray(internals._layout?.columnOffsets)).toBe(true)
+  expect(Array.isArray(internals._layout?.columnWidths)).toBe(true)
   expect(Array.isArray(internals._layout?.rowOffsets)).toBe(true)
   const cell = internals._cells[0][0]
   expect(typeof cell.textBufferView.getPlainText).toBe("function")
@@ -276,4 +276,23 @@ test("on a terminal that measures with wcwidth, clicks follow the cells it paint
   expect(await view.click(at - 1, y)).toBeUndefined()
   expect((await view.click(at, y))?.at(-1)).toBe(alpha)
   expect((await view.click(at + alpha.length - 1, y))?.at(-1)).toBe(alpha)
+})
+
+test("ACF: centered and right-aligned cells map only the drawn path, not alignment space", async () => {
+  const right = "C:\\work\\notes\\right.txt"
+  using view = await draw(
+    `| A wider header for the center column | A wider header for the right column |\n` +
+      `| :---: | ---: |\n| \`${alpha}\` | \`${right}\` |\n\nDone`,
+    { width: 100 },
+  )
+  expect(view.grid?.columnAlignments).toEqual(["center", "right"])
+  for (const file of [alpha, right]) {
+    const [x, y] = view.find(file)
+    expect(view.rows[y]![x - 2]).toBe(" ") // Alignment space, not just the fixed one-cell padding.
+    expect(await view.click(x - 2, y)).toBeUndefined()
+    expect(await view.click(x - 1, y)).toBeUndefined()
+    expect((await view.click(x, y))?.at(-1)).toBe(file)
+    expect((await view.click(x + file.length - 1, y))?.at(-1)).toBe(file)
+    expect(await view.click(x + file.length, y)).toBeUndefined()
+  }
 })

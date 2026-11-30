@@ -24,7 +24,7 @@ const it = testEffect(PluginTestLayer)
 
 it.live("Promise context stays absent on a host without the ACF domain", () =>
   Effect.gen(function* () {
-    const host = yield* PluginHost.make({ list: () => Effect.succeed([]) })
+    const host = yield* PluginHost.make({ list: () => Effect.succeed([]) }, "test")
     const seen: boolean[] = []
     yield* PluginPromise.fromPromise({
       id: "context-absent",
@@ -38,7 +38,7 @@ it.live("Promise context stays absent on a host without the ACF domain", () =>
 
 it.live("Promise context forwards all methods and hook values by reference and retains its activation Scope", () =>
   Effect.gen(function* () {
-    const host = yield* PluginHost.make({ list: () => Effect.succeed([]) })
+    const host = yield* PluginHost.make({ list: () => Effect.succeed([]) }, "test")
     const scope = yield* Scope.make()
     const captured: { input?: RegisterInput; api?: PromiseDomain; registration?: PromiseRegistration } = {}
     const calls: unknown[][] = []
@@ -115,7 +115,12 @@ it.live("Promise context forwards all methods and hook values by reference and r
     const parent = { parentID: undefined }
     expect(yield* input.owns(initial.sessionID, initial.agent, initial.model, parent)).toBe(true)
     yield* input.hooks.preRender(initial)
-    const request = ai.request({ model: LanguageModel.make({ id: "fixture", provider: "fixture", route: routes[0]! }) })
+    // The request is only a carrier the hooks must forward by reference; upstream v2.4 requires `messages` or `prompt`
+    // (an absent one used to normalize to an empty history, which is what `messages: []` gives).
+    const request = ai.request({
+      model: LanguageModel.make({ id: "fixture", provider: "fixture", route: routes[0]! }),
+      messages: [],
+    })
     const project: ProjectInput = {
       ...initial,
       assistantMessageID: SessionMessage.ID.make("msg_sdk"),

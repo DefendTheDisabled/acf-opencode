@@ -485,10 +485,9 @@ async function runInteractiveRuntime(input: RunRuntimeInput, deps: RunRuntimeDep
       ).catch(() => {})
       return true
     },
+    // ACF: V2-17 lets a session release its blocking subagent waits without stopping the branch.
     onBackground: () => {
-      if (!state.sessionID) {
-        return
-      }
+      if (!state.sessionID) return
 
       log?.write("send.background", { sessionID: state.sessionID })
       void state.sdk.session.background({ sessionID: state.sessionID }).catch(() => {})

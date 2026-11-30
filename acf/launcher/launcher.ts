@@ -1193,7 +1193,7 @@ function migrationLine(state: State, build: Build) {
   const day = Number.isNaN(at.getTime())
     ? record.at.slice(0, 10)
     : `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`
-  return `acf-rollback cannot return to ${describe(build)}: the database gained migrations (${record.ids.join(", ")}) in the update to ${by ? by.ref : record.by.slice(0, 10)} completed on ${day}, and ${build.ref} cannot open it. The launcher does not restore databases.`
+  return `acf-rollback cannot return to ${describe(build)}: the database gained migrations (${record.ids.join(", ")}) in the update to ${by ? by.ref : record.by.slice(0, 10)} completed on ${day}, and ${build.ref} does not know them. The launcher does not restore databases.`
 }
 
 async function switchTo(L: Layout, cfg: Config, state: State, verb: "apply" | "rollback" | "install", target: Build, options: Options) {
@@ -1422,9 +1422,9 @@ async function failed(
     const fix = `fix forward: run acf-update apply --migrate to try the same build again, or prepare a corrected build that carries these migrations (acf-update prepare <ref>) and then run acf-update apply --migrate.`
     return hold(
       forward && gained.length > 0
-        ? `ACF is stopped: the database gained migrations (${gained.join(", ")}) during this update, and the build you had cannot open it; ${fix}`
+        ? `ACF is stopped: the database gained migrations (${gained.join(", ")}) during this update, and the build you had does not know them; ${fix}`
         : forward
-          ? `ACF is stopped: the database carries migrations (${unknownToOld.join(", ")}) that the build you had cannot open; ${fix}`
+          ? `ACF is stopped: the database carries migrations (${unknownToOld.join(", ")}) that the build you had does not know; ${fix}`
           : `ACF is stopped: the build you had cannot start safely (${check}). Fix that, then run acf-update ${pending.verb === "rollback" ? "rollback" : "apply"} again or acf-update status.`,
     )
   }

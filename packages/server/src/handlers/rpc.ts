@@ -8,6 +8,8 @@ import { Api } from "../api"
 export const RpcHandler = HttpApiBuilder.group(Api, "server.rpc", (handlers) =>
   handlers.handle("rpc.call", ({ params, payload }) =>
     Effect.gen(function* () {
+      // ACF (e2): plugins register their RPC handlers at activation; wait for them before calling. Upstream removed
+      // handler waits (#62796); this one is unbounded, as it was before this merge.
       yield* Plugin.awaitActivation
       const rpc = yield* Rpc.Service
       const output = yield* rpc.call(params.rpcID, params.method, payload.input)

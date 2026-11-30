@@ -152,9 +152,10 @@ afterEach(async () => {
   resetSubagentSummaries()
 })
 
-const tree: Config.Info = { animations: false }
+// ACF: these tests exercise individual cards, not the activity grouping now selected by default (#63207).
+const tree: Config.Info = { animations: false, session: { verbosity: "medium" } }
 // ACF CP-ocp-101: the setting is gone; a cli.json that still carries it reaches the TUI with the key in place.
-const stale = { animations: false, session: { subagents: "panel" } } as unknown as Config.Info
+const stale = { ...tree, session: { ...tree.session, subagents: "panel" } } as unknown as Config.Info
 
 /** The card's title row and the row under it. */
 function rows(frame: string, title = "Inspect the cache") {

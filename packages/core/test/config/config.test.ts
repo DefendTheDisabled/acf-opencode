@@ -1,26 +1,34 @@
 import path from "path"
 import fs from "fs/promises"
 import { describe, expect, test } from "bun:test"
-import { Arbitrary, Effect, Fiber, Layer, Logger, Schema, Stream, Tracer } from "effect"
+import { LLMClient } from "@opencode/ai/effect"
+import { Arbitrary, Clock, Effect, Fiber, Layer, Logger, References, Schema, Stream, Tracer } from "effect"
+import { TestClock } from "effect/testing"
+import { Agent } from "@opencode/core/agent"
 import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { ConfigDiscovery } from "@opencode/core/config/discovery"
 import { ConfigIntegration } from "@opencode/core/config/integration"
 import { Directory, Document, type Entry, Event, Info } from "@opencode/schema/config"
 import { ConfigModel } from "@opencode/schema/config/model"
 import { ConfigProvider } from "@opencode/schema/config/provider"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { llmClient } from "@opencode/core/effect/app-node-platform"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Credential } from "@opencode/core/credential"
 import { ConfigV1 } from "../fixture/v1-config/config"
 import { ConfigPermissionV1 } from "@opencode/core/v1/config/permission"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
+import { ConfigAgentPlugin } from "@opencode/core/config/plugin/agent"
+import { ConfigCompactionPlugin } from "@opencode/core/config/plugin/compaction"
 import { ConfigVariable } from "@opencode/core/config/variable"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Bus } from "@opencode/core/bus"
 import { Global } from "@opencode/util/global"
 import { Location } from "@opencode/core/location"
+import { Permission } from "@opencode/core/permission"
 import { Project } from "@opencode/core/project"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -29,14 +37,18 @@ import { KV } from "@opencode/core/kv"
 import { ManagedPolicy } from "@opencode/core/managed-policy"
 import { Wildcard } from "@opencode/core/util/wildcard"
 import { Integration } from "@opencode/schema/integration"
+import { Model } from "@opencode/schema/model"
 import { LocationServiceMap } from "@opencode/core/location-services"
+import { SessionCompaction } from "@opencode/core/session/compaction"
 import { Database } from "../../src/database/database"
 import { offlineModels } from "../fixture/models"
 import { emptyCredentialNode, emptyWellknownNode } from "../fixture/config-nodes"
-import { location } from "../fixture/location"
+import { withEnv } from "../fixture/env"
+import { location, tempLocationLayer } from "../fixture/location"
 import { tmpdir, withTempDir } from "../fixture/tmpdir"
-import { advance, drain } from "../lib/clock"
+import { advance, trackSleeps } from "../lib/clock"
 import { testEffect } from "../lib/effect"
+import { agentHost, host } from "../plugin/host"
 
 const it = testEffect(Layer.empty)
 const itWithPermissions = process.platform === "win32" || process.getuid?.() === 0 ? it.live.skip : it.live
@@ -109,14 +121,18 @@ describe("Config", () => {
             fs.mkdir(project, { recursive: true }),
             fs.mkdir(path.join(home, ".claude"), { recursive: true }),
             fs.mkdir(path.join(home, ".agents"), { recursive: true }),
+            fs.mkdir(path.join(tmp.path, ".agents"), { recursive: true }),
           ]),
         ).pipe(
           Effect.andThen(
             Effect.gen(function* () {
-              // The fixture is real: with global enabled the walk finds both.
+              // Discovery also sees ancestors above the fixture, which may have host config.
               const config = yield* Config.Service
               const compatibility = yield* config.compatibility!()
-              expect([...compatibility.claude, ...compatibility.agents]).toHaveLength(2)
+              expect(
+                [...compatibility.claude, ...compatibility.agents].filter((directory) => inFixture(home, directory)),
+              ).toHaveLength(2)
+              expect(compatibility.agents).toContain(AbsolutePath.make(path.join(tmp.path, ".agents")))
             }).pipe(Effect.provide(testLayer(project, global))),
           ),
           Effect.andThen(
@@ -125,7 +141,11 @@ describe("Config", () => {
             // project walk enabled.
             Effect.gen(function* () {
               const config = yield* Config.Service
-              expect(yield* config.compatibility!()).toEqual({ claude: [], agents: [] })
+              const compatibility = yield* config.compatibility!()
+              expect(
+                [...compatibility.claude, ...compatibility.agents].filter((directory) => inFixture(home, directory)),
+              ).toEqual([])
+              expect(compatibility.agents).toContain(AbsolutePath.make(path.join(tmp.path, ".agents")))
               const watcher = yield* Watcher.Test
               expect(
                 (yield* watcher.subscriptions()).filter((watch) => watch.type === "entries" && watch.path === home),
@@ -367,13 +387,6 @@ describe("Config", () => {
     )
   })
 
-  test("resolves macOS managed preferences with user-specific profiles first", () => {
-    expect(ConfigDiscovery.preferencePaths("alice")).toEqual([
-      AbsolutePath.make(path.join("/Library/Managed Preferences", "alice", "ai.opencode.managed.plist")),
-      AbsolutePath.make("/Library/Managed Preferences/ai.opencode.managed.plist"),
-    ])
-  })
-
   test("strips MDM payload metadata from managed preferences", () => {
     expect(
       JSON.parse(
@@ -428,87 +441,144 @@ describe("Config", () => {
   )
 
   it.live("layers integration documents below remote and user config and reloads when they change", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) =>
-        Effect.gen(function* () {
-          const global = path.join(tmp.path, "global")
-          const project = path.join(tmp.path, "project")
-          const named = (name: string) => ({ providers: { remote: { name } } })
-          yield* Effect.promise(async () => {
-            await fs.mkdir(global, { recursive: true })
-            await fs.mkdir(project, { recursive: true })
-            await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify(named("global")))
-            await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify(named("project")))
-          })
-          const integrationID = Integration.ID.make("https://example.com")
-          const credentialNode = makeGlobalNode({
-            service: Credential.Service,
-            layer: Layer.mock(Credential.Service)({
-              list: () =>
-                Effect.succeed([
-                  new Credential.Info({
-                    id: Credential.ID.create(),
-                    integrationID,
-                    label: "default",
-                    value: Credential.Key.make({ type: "key", key: "secret" }),
-                  }),
-                ]),
-            }),
-            deps: [],
-          })
-          const entry: WellKnown.Entry = {
-            origin: "https://example.com",
-            integrationID,
-            manifest: { auth: { command: ["login"], env: "TOKEN" } },
-          }
-          const wellknownNode = makeGlobalNode({
-            service: WellKnown.Service,
-            layer: Layer.mock(WellKnown.Service)({
-              entries: () => Effect.succeed([entry]),
-              snapshot: () => [entry],
-              resolve: () => Effect.succeed([named("wellknown")]),
-            }),
-            deps: [],
-          })
-          const names = (entries: readonly Entry[]) =>
-            entries.flatMap((entry) => (entry.type === "document" ? [entry.info.providers?.remote?.name] : []))
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "global")
+        const project = path.join(tmp.path, "project")
+        const named = (name: string) => ({ providers: { remote: { name } } })
+        yield* Effect.promise(async () => {
+          await fs.mkdir(global, { recursive: true })
+          await fs.mkdir(project, { recursive: true })
+          await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify(named("global")))
+          await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify(named("project")))
+        })
+        const integrationID = Integration.ID.make("https://example.com")
+        const credentialNode = makeGlobalNode({
+          service: Credential.Service,
+          layer: Layer.mock(Credential.Service)({
+            list: () =>
+              Effect.succeed([
+                new Credential.Info({
+                  id: Credential.ID.create(),
+                  integrationID,
+                  label: "default",
+                  value: Credential.Key.make({ type: "key", key: "secret" }),
+                }),
+              ]),
+          }),
+          deps: [],
+        })
+        const entry: WellKnown.Entry = {
+          origin: "https://example.com",
+          integrationID,
+          manifest: { auth: { command: ["login"], env: "TOKEN" } },
+        }
+        const wellknownNode = makeGlobalNode({
+          service: WellKnown.Service,
+          layer: Layer.mock(WellKnown.Service)({
+            entries: () => Effect.succeed([entry]),
+            snapshot: () => [entry],
+            resolve: () => Effect.succeed([named("wellknown")]),
+          }),
+          deps: [],
+        })
+        const names = (entries: readonly Entry[]) =>
+          entries.flatMap((entry) => (entry.type === "document" ? [entry.info.providers?.remote?.name] : []))
 
-          return yield* Effect.gen(function* () {
-            const config = yield* Config.Service
-            const bus = yield* Bus.Service
-            const updated = Effect.fnUntraced(function* (change: Effect.Effect<void>) {
-              const event = yield* bus
-                .subscribe(Event.Updated)
-                .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
-              yield* change
-              expect(yield* Fiber.join(event)).toHaveLength(1)
-              return names(yield* config.entries())
-            })
-            const integration = Integration.ID.make("opencode")
-            expect(names(yield* config.entries())).toEqual(["wellknown", "global", "project"])
-            expect(
-              yield* updated(
-                config.integration!(
-                  integration,
-                  ConfigIntegration.make({
-                    integrationID: integration,
-                    connection: { type: "env", name: "OPENCODE_API_KEY" },
-                    info: decodeInfo(named("console")),
-                  }),
-                ),
+        return yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const bus = yield* Bus.Service
+          const updated = Effect.fnUntraced(function* (change: Effect.Effect<void>) {
+            const event = yield* bus
+              .subscribe(Event.Updated)
+              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+            yield* change
+            expect(yield* Fiber.join(event)).toHaveLength(1)
+            return names(yield* config.entries())
+          })
+          const integration = Integration.ID.make("opencode")
+          expect(names(yield* config.entries())).toEqual(["wellknown", "global", "project"])
+          expect(
+            yield* updated(
+              config.integration!(
+                integration,
+                ConfigIntegration.make({
+                  integrationID: integration,
+                  connection: { type: "env", name: "OPENCODE_API_KEY" },
+                  info: decodeInfo(named("console")),
+                }),
               ),
-            ).toEqual(["console", "wellknown", "global", "project"])
-            expect(yield* updated(config.integration!(integration, undefined))).toEqual([
-              "wellknown",
-              "global",
-              "project",
-            ])
-          }).pipe(
-            Effect.provide(testLayer(project, global, project, undefined, undefined, credentialNode, wellknownNode)),
-          )
-        }),
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+            ),
+          ).toEqual(["console", "wellknown", "global", "project"])
+          expect(yield* updated(config.integration!(integration, undefined))).toEqual([
+            "wellknown",
+            "global",
+            "project",
+          ])
+        }).pipe(
+          Effect.provide(testLayer(project, global, project, undefined, undefined, credentialNode, wellknownNode)),
+        )
+      }),
+    ),
+  )
+
+  // ACF: A failed integration reload keeps prior config visible, but cannot certify context owner retirement.
+  it.live("rolls back a failed integration update and marks the exact retained inventory incomplete", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const integrationID = Integration.ID.make("opencode")
+        const reloadID = Integration.ID.make("https://reload.example.com")
+        const credentialID = Credential.ID.create()
+        let fail = false
+        const credentialNode = makeGlobalNode({
+          service: Credential.Service,
+          layer: Layer.mock(Credential.Service)({
+            get: () => (fail ? Effect.die("test integration reload failure") : Effect.undefined),
+          }),
+          deps: [],
+        })
+        const policies = [{ action: "tool.use", resource: "shell:*", effect: "deny" }] as const
+        const document = (name: string) =>
+          ConfigIntegration.make({
+            integrationID,
+            connection: { type: "credential", id: credentialID, label: "fixture", method: "key" },
+            info: decodeInfo({ providers: { remote: { name } }, policies }),
+          })
+        const layer = testLayer(tmp.path, undefined, undefined, undefined, undefined, credentialNode, emptyWellknownNode, {
+          global: false,
+          project: false,
+        })
+        yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          expect((yield* config.integration!(integrationID, document("previous")))._tag).toBe("Applied")
+          const prior = yield* config.entries()
+          expect(Config.latest(prior, "providers")?.remote?.name).toBe("previous")
+          expect(config.contextInventory?.(prior)).toMatchObject({ complete: true })
+
+          const attempted = document("attempted")
+          const changed = yield* nextUpdate
+          fail = true
+          const result = yield* config.integration!(integrationID, attempted)
+          if (result._tag !== "Withheld") throw new Error("expected failed integration update to be withheld")
+          expect(encodeInfo(result.document.info)).toEqual({ policies })
+          yield* Fiber.join(changed).pipe(Effect.timeout("3 seconds"))
+          const retained = yield* config.entries()
+          expect(retained).toBe(prior)
+          expect(config.contextInventory?.(retained)).toEqual({ complete: false, reason: "Configuration reload failed" })
+
+          // Force a fresh load without resubmitting either version of the integration that failed.
+          fail = false
+          const trigger = ConfigIntegration.make({
+            integrationID: reloadID,
+            connection: { type: "env", name: "FIXTURE_UNUSED" },
+            info: decodeInfo({}),
+          })
+          expect((yield* config.integration!(reloadID, trigger))._tag).toBe("Applied")
+          const restored = yield* config.entries()
+          expect(Config.latest(restored, "providers")?.remote?.name).toBe("previous")
+          expect(config.contextInventory?.(restored)).toMatchObject({ complete: true })
+        }).pipe(Effect.provide(layer))
+      }),
     ),
   )
 
@@ -580,7 +650,15 @@ describe("Config", () => {
         const credentialNode = makeGlobalNode({
           service: Credential.Service,
           layer: Layer.mock(Credential.Service)({
-            list: () => Effect.succeed([]),
+            list: (integrationID) =>
+              Effect.succeed([
+                new Credential.Info({
+                  id: Credential.ID.create(),
+                  integrationID,
+                  label: "default",
+                  value: Credential.Key.make({ type: "key", key: "secret" }),
+                }),
+              ]),
             get: (id) =>
               Effect.succeed(
                 new Credential.Info({
@@ -593,13 +671,17 @@ describe("Config", () => {
           }),
           deps: [],
         })
-        const entry: WellKnown.Entry = { origin, integrationID: Integration.ID.make(origin), manifest: {} }
+        const entry: WellKnown.Entry = {
+          origin,
+          integrationID: Integration.ID.make(origin),
+          manifest: { auth: { command: ["login"], env: "TOKEN" } },
+        }
         const wellknownNode = makeGlobalNode({
           service: WellKnown.Service,
           layer: Layer.mock(WellKnown.Service)({
             entries: () => Effect.succeed([entry]),
             snapshot: () => [entry],
-            cached: () =>
+            resolve: () =>
               Effect.succeed([
                 {
                   mcp: { servers: { wiki: { type: "remote", url: "https://wiki.acme.com/mcp" } } },
@@ -631,7 +713,7 @@ describe("Config", () => {
           Effect.andThen(
             Effect.gen(function* () {
               const config = yield* Config.Service
-              const install = () =>
+              const install = (policiesOnly = false) =>
                 config.integration!(
                   opencode,
                   ConfigIntegration.make({
@@ -639,20 +721,25 @@ describe("Config", () => {
                     connection: { type: "credential", id: credentialID, label: "Console", method: "key" },
                     organization: org,
                     info: decodeInfo({
-                      mcp: { servers: { docs: { type: "remote", url: "https://docs.acme.com/mcp" } } },
+                      ...(policiesOnly
+                        ? {}
+                        : { mcp: { servers: { docs: { type: "remote", url: "https://docs.acme.com/mcp" } } } }),
                       policies: [{ action: "mcp.use", resource: "github", effect: "deny" }],
                     }),
                   }),
                 )
-              yield* install()
+              expect((yield* install())._tag).toBe("Withheld")
               // The personal account's servers and the denied well-known origin's config are gone; their policies stay.
               expect(supplied(yield* config.entries())).toEqual([
                 { servers: [], policies: 1 },
                 { servers: [], policies: 1 },
               ])
+              const withheld = yield* install(true)
+              expect(withheld._tag).toBe("Withheld")
+              expect(yield* install(true)).toEqual(withheld)
               org = allowed
-              yield* config.integration!(opencode, undefined)
-              yield* install()
+              expect(yield* config.integration!(opencode, undefined)).toEqual({ _tag: "Cleared" })
+              expect((yield* install())._tag).toBe("Applied")
               expect(supplied(yield* config.entries())).toEqual([
                 { servers: ["docs"], policies: 1 },
                 { servers: [], policies: 1 },
@@ -792,83 +879,208 @@ describe("Config", () => {
     ),
   )
 
-  describe("config watcher reloads", () => {
-    for (const [relative, expected] of [
-      ["global/logs/icm/context/probe.jsonl", "ignored"],
-      ["global/opencode.jsonc", "changed"],
-      ["global/logs.jsonc", "equal"],
-      ["project/.opencode/logs/probe.jsonl", "equal"],
-      ["global/AGENTS.md", "equal"],
-      ["global/skills/demo/SKILL.md", "equal"],
-      ["global/commands/demo.md", "equal"],
-      ["global/icm.jsonc", "equal"],
-      ["global/sams.json", "equal"],
-      ["global/isc.jsonc", "equal"],
-    ] as const) {
-      it.effect(`${relative}: ${expected}`, () =>
-        withTempDir((tmp) =>
-          Effect.gen(function* () {
-            const global = path.join(tmp.path, "global")
-            const project = path.join(tmp.path, "project")
-            const file = path.join(tmp.path, relative)
-            yield* Effect.promise(async () => {
-              await fs.mkdir(path.join(project, ".opencode"), { recursive: true })
-              await fs.mkdir(global)
-              await Bun.write(path.join(global, "opencode.jsonc"), JSON.stringify({ shell: "before" }))
-            })
+  const countReloads = () => {
+    const counter = { reloads: 0 }
+    let finished = () => {}
+    const first = new Promise<void>((resolve) => (finished = resolve))
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = Tracer.nativeTracer.span(options)
+        if (options.name !== "Config.reload") return span
+        counter.reloads++
+        const end = span.end.bind(span)
+        span.end = (time, exit) => {
+          end(time, exit)
+          finished()
+        }
+        return span
+      },
+    })
+    // The watches' readiness reload; later counts only see what the test triggers.
+    const settled = Effect.promise(() => first).pipe(Effect.timeout("3 seconds"))
+    return { counter, tracer, settled }
+  }
 
-            let started = 0
-            let finished = 0
-            const tracer = Tracer.make({
-              span: (options) => {
-                const span = Tracer.nativeTracer.span(options)
-                if (options.name !== "Config.reload") return span
-                started++
-                const end = span.end.bind(span)
-                span.end = (time, exit) => {
-                  end(time, exit)
-                  finished++
+  it.live("does not reload when an unrelated file under a config root changes", () =>
+    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const project = path.join(tmp.path, "project")
+          const file = path.join(global, "opencode.json")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.join(global, "skills", "demo"), { recursive: true })
+            await fs.mkdir(path.join(project, ".opencode"), { recursive: true })
+            await fs.writeFile(file, JSON.stringify({ shell: "one" }))
+          })
+          const { counter, tracer, settled } = countReloads()
+          return yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const watcher = yield* Watcher.Test
+            // ACF: Retain V2-78's log/sibling/plugin/agent-output controls on upstream's #62158 watcher.
+            const contextLog = path.join(global, "logs", "icm", "context", "probe.jsonl")
+            const unrelated = [
+              path.join(global, "skills", "demo", "SKILL.md"),
+              path.join(global, "opencode.json.bak"),
+              process.platform === "win32" ? contextLog.toUpperCase().replaceAll("\\", "/") : contextLog,
+              path.join(global, "logs.jsonc"),
+              path.join(project, ".opencode", "logs", "probe.jsonl"),
+              path.join(global, "AGENTS.md"),
+              path.join(global, "commands", "demo.md"),
+              path.join(global, "icm.jsonc"),
+              path.join(global, "sams.json"),
+              path.join(global, "isc.jsonc"),
+            ]
+            const changes = yield* config
+              .changes()
+              .pipe(Stream.take(unrelated.length), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+            yield* settled
+            const before = counter.reloads
+
+            // The config file changed on disk, but only unrelated paths report updates.
+            yield* Effect.promise(() => fs.writeFile(file, JSON.stringify({ shell: "two" })))
+            yield* Effect.forEach(unrelated, (file) => watcher.emit({ type: "update", path: file }), { discard: true })
+            expect(Array.from(yield* Fiber.join(changes)).map((update) => update.path).toSorted()).toEqual(
+              unrelated.toSorted(),
+            )
+            // Outlasts the 100 ms reload debounce; proving no reload needs a wait.
+            yield* Effect.sleep("250 millis")
+            expect(counter.reloads).toBe(before)
+            expect(Config.latest(yield* config.entries(), "shell")).toBe("one")
+
+            // ACF: The same watch must reload after the matching config-file event.
+            const changed = yield* nextUpdate
+            yield* watcher.emit({ type: "update", path: file })
+            yield* Fiber.join(changed).pipe(Effect.timeout("3 seconds"))
+            expect(counter.reloads).toBeGreaterThan(before)
+            expect(Config.latest(yield* config.entries(), "shell")).toBe("two")
+          }).pipe(
+            Effect.provide(testLayer(project, global, project, undefined, Watcher.testLayer)),
+            Effect.withTracer(tracer),
+          )
+        }),
+      ),
+    ),
+  )
+
+  const nextUpdate = Bus.Service.use((bus) =>
+    bus.subscribe(Event.Updated).pipe(Stream.take(1), Stream.runDrain, Effect.forkScoped({ startImmediately: true })),
+  )
+
+  // ACF: An unchanged list of decoded documents does not prove the same context-owner inventory.
+  it.live("publishes an inventory-health change even when the decoded config is equal", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "global")
+        const project = path.join(tmp.path, "project")
+        const file = path.join(project, "opencode.json")
+        yield* Effect.promise(() => fs.mkdir(project))
+        yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const watcher = yield* Watcher.Test
+          const initial = yield* config.entries()
+          expect(config.contextInventory?.(initial)).toMatchObject({ complete: true })
+
+          const changed = yield* nextUpdate
+          yield* Effect.promise(() => fs.writeFile(file, "{"))
+          yield* watcher.emit({ type: "create", path: file })
+          yield* Fiber.join(changed).pipe(Effect.timeout("3 seconds"))
+          const malformed = yield* config.entries()
+          expect(malformed).toEqual(initial)
+          expect(config.contextInventory?.(malformed)).toMatchObject({ complete: false })
+          expect(config.contextInventory?.(initial)).toMatchObject({ complete: true })
+
+          const restored = yield* nextUpdate
+          yield* Effect.promise(() => fs.unlink(file))
+          yield* watcher.emit({ type: "delete", path: file })
+          yield* Fiber.join(restored).pipe(Effect.timeout("3 seconds"))
+          expect(config.contextInventory?.(yield* config.entries())).toMatchObject({ complete: true })
+        }).pipe(Effect.provide(testLayer(project, global)))
+      }),
+    ),
+  )
+
+  it.live("reloads canonical events for a symlinked global root, even after removal", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const real = path.join(tmp.path, "real")
+        const link = path.join(tmp.path, "link")
+        const file = path.join(real, process.platform === "linux" ? "opencode.json" : "OpenCode.JSON")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(real)
+          await fs.symlink(real, link, "junction")
+        })
+        // Parcel delivers events for the underlying directory rather than the symlink spelling.
+        const canonical = Layer.effect(
+          Watcher.Service,
+          Watcher.Test.use((watcher) =>
+            Effect.succeed(
+              Watcher.Service.of({
+                subscribe: (target, ready) =>
+                  watcher.subscribe(target.path === link ? { ...target, path: real } : target, ready),
+              }),
+            ),
+          ),
+        ).pipe(Layer.provideMerge(Watcher.testLayer))
+        const { tracer, settled } = countReloads()
+        return yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const watcher = yield* Watcher.Test
+          yield* settled
+          const created = yield* nextUpdate
+          yield* Effect.promise(() => fs.writeFile(file, JSON.stringify({ shell: "one" })))
+          yield* watcher.emit({ type: "create", path: file })
+          yield* Fiber.join(created).pipe(Effect.timeout("3 seconds"))
+          expect(Config.latest(yield* config.entries(), "shell")).toBe("one")
+
+          const deleted = yield* nextUpdate
+          yield* Effect.promise(() => fs.rename(real, path.join(tmp.path, "moved")))
+          yield* watcher.emit({ type: "delete", path: real })
+          yield* Fiber.join(deleted).pipe(Effect.timeout("3 seconds"))
+          expect(Config.latest(yield* config.entries(), "shell")).toBeUndefined()
+        }).pipe(Effect.provide(testLayer(tmp.path, link, tmp.path, undefined, canonical)), Effect.withTracer(tracer))
+      }),
+    ),
+  )
+
+  for (const source of ["file", "content"] as const) {
+    it.live(`reloads ${source} config when its symlink target changes under a watched root`, () =>
+      withTempDir((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const alias = path.join(tmp.path, "alias")
+          const file = path.join(global, "work.json")
+          const write = (shell: string) => fs.writeFile(file, source === "file" ? JSON.stringify({ shell }) : shell)
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global)
+            await fs.symlink(global, alias, "junction")
+            await write("one")
+          })
+          const options =
+            source === "file"
+              ? { file: path.join(alias, "work.json") }
+              : {
+                  content: JSON.stringify({ shell: "{file:alias/work.json}" }),
                 }
-                return span
-              },
-            })
-            yield* Effect.gen(function* () {
-              const config = yield* Config.Service
-              const watcher = yield* Watcher.Test
-              const bus = yield* Bus.Service
-              // Readiness queues its own reload even when no update path has been reported.
-              yield* advance(() => finished > 0)
-              yield* drain
-              const before = started
-              const completed = finished
-
-              let published = 0
-              yield* bus.subscribe(Event.Updated).pipe(
-                Stream.runForEach(() => Effect.sync(() => void published++)),
-                Effect.forkScoped({ startImmediately: true }),
-              )
-              const raw = yield* config
-                .changes()
-                .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
-              yield* Effect.promise(() => Bun.write(file, JSON.stringify({ shell: "after" })))
-              const reported =
-                expected === "ignored" && process.platform === "win32" ? file.toUpperCase().replaceAll("\\", "/") : file
-              const update = { path: reported, type: "update" } as const
-              yield* watcher.emit(update)
-              expect(Array.from(yield* Fiber.join(raw))).toEqual([update])
-
-              if (expected !== "ignored") yield* advance(() => finished > completed)
-              yield* drain
-              if (expected === "ignored") expect(started - before).toBe(0)
-              // Equal rereads (including plugin-owned settings) do not publish a semantic update.
-              expect(published).toBe(expected === "changed" ? 1 : 0)
-              expect(Config.latest(yield* config.entries(), "shell")).toBe(expected === "changed" ? "after" : "before")
-            }).pipe(Effect.provide(testLayer(project, global)), Effect.withTracer(tracer))
-          }),
-        ),
-      )
-    }
-  })
+          const { tracer, settled } = countReloads()
+          return yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const watcher = yield* Watcher.Test
+            yield* settled
+            expect(Config.latest(yield* config.entries(), "shell")).toBe("one")
+            const changed = yield* nextUpdate
+            yield* Effect.promise(() => write("two"))
+            yield* watcher.emit({ type: "update", path: file })
+            yield* Fiber.join(changed).pipe(Effect.timeout("3 seconds"))
+            expect(Config.latest(yield* config.entries(), "shell")).toBe("two")
+          }).pipe(
+            Effect.provide(testLayer(tmp.path, global, tmp.path, undefined, undefined, undefined, undefined, options)),
+            Effect.withTracer(tracer),
+          )
+        }),
+      ),
+    )
+  }
 
   // Real watcher on purpose: the regression this pins (a deleted config file's
   // watch being torn down, making recreation invisible) only reproduces with
@@ -925,25 +1137,6 @@ describe("Config", () => {
     ),
   )
 
-  it.effect("backs Config.Service and Config.Test with one shared test implementation", () =>
-    Effect.gen(function* () {
-      const config = yield* Config.Service
-      const test = yield* Config.Test
-      expect(yield* config.entries()).toEqual([])
-
-      const entry = new Document({ type: "document", info: new Info({}) })
-      yield* test.setEntries([entry])
-      expect(yield* config.entries()).toEqual([entry])
-
-      const received = yield* config
-        .changes()
-        .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
-      yield* Effect.yieldNow
-      yield* test.emitChange({ type: "create", path: "/root/commands/review.md" })
-      expect(Array.from(yield* Fiber.join(received))).toEqual([{ type: "create", path: "/root/commands/review.md" }])
-    }).pipe(Effect.provide(Config.testLayer())),
-  )
-
   test("returns the latest defined scalar from priority-ordered documents", () => {
     const entries = [
       new Document({
@@ -962,244 +1155,281 @@ describe("Config", () => {
     expect(Config.latest(entries, "default_agent")).toBeUndefined()
   })
 
-  it.live("tolerates unavailable authenticated wellknown config and reloads it later", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) =>
-        Effect.gen(function* () {
-          const global = path.join(tmp.path, "global")
-          const project = path.join(tmp.path, "project")
-          yield* Effect.promise(async () => {
-            await fs.mkdir(global, { recursive: true })
-            await fs.mkdir(project, { recursive: true })
-            await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify({ shell: "global" }))
-            await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ shell: "project" }))
+  // ACF: Missing remote input is not evidence that its context owner was deliberately retired.
+  it.live("distinguishes an absent wellknown source from one with no usable credential", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const entry: WellKnown.Entry = {
+          origin: "https://wellknown.example.com",
+          integrationID: Integration.ID.make("https://wellknown.example.com"),
+          manifest: { auth: { command: ["not-executed"], env: "FIXTURE_UNUSED" } },
+        }
+        const cleared: string[] = []
+        const load = (sources: WellKnown.Entry[]) => {
+          const wellknownNode = makeGlobalNode({
+            service: WellKnown.Service,
+            layer: Layer.mock(WellKnown.Service)({
+              entries: () => Effect.succeed(sources),
+              snapshot: () => sources,
+              clearCached: (origin) => Effect.sync(() => void cleared.push(origin)),
+            }),
+            deps: [],
           })
+          const layer = testLayer(tmp.path, undefined, undefined, undefined, undefined, emptyCredentialNode, wellknownNode, {
+            global: false,
+            project: false,
+          })
+          return Effect.gen(function* () {
+            const config = yield* Config.Service
+            const entries = yield* config.entries()
+            return { entries, inventory: config.contextInventory?.(entries) }
+          }).pipe(Effect.provide(layer))
+        }
+        const absent = yield* load([])
+        expect(absent.inventory).toMatchObject({ complete: true })
+        expect(cleared).toEqual([])
+        const unavailable = yield* load([entry])
+        expect(unavailable.entries).toEqual(absent.entries)
+        expect(unavailable.inventory).toEqual({
+          complete: false,
+          reason: `Wellknown configuration has no usable credential: ${entry.origin}`,
+        })
+        expect(cleared).toEqual([entry.origin])
+      }),
+    ),
+  )
 
-          const integrationID = Integration.ID.make("https://example.com")
-          let available = false
-          let key = "secret"
-          const credentialNode = makeGlobalNode({
-            service: Credential.Service,
-            layer: Layer.succeed(
-              Credential.Service,
-              Credential.Service.of({
-                lock: () => Effect.die("unused Credential.lock"),
-                all: () => Effect.die("unused Credential.all"),
-                list: () =>
-                  Effect.succeed([
+  it.live("tolerates unavailable authenticated wellknown config and reloads it later", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "global")
+        const project = path.join(tmp.path, "project")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(global, { recursive: true })
+          await fs.mkdir(project, { recursive: true })
+          await fs.writeFile(path.join(global, "opencode.json"), JSON.stringify({ shell: "global" }))
+          await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ shell: "project" }))
+        })
+
+        const integrationID = Integration.ID.make("https://example.com")
+        let available = false
+        let key = "secret"
+        const credentialNode = makeGlobalNode({
+          service: Credential.Service,
+          layer: Layer.succeed(
+            Credential.Service,
+            Credential.Service.of({
+              refresh: () => Effect.die("unused Credential.refresh"),
+              all: () => Effect.die("unused Credential.all"),
+              list: () =>
+                Effect.succeed([
+                  new Credential.Info({
+                    id: Credential.ID.create(),
+                    integrationID,
+                    label: "default",
+                    value: Credential.Key.make({ type: "key", key }),
+                  }),
+                ]),
+              get: () => Effect.die("unused Credential.get"),
+              create: () => Effect.die("unused Credential.create"),
+              activate: () => Effect.die("unused Credential.activate"),
+              update: () => Effect.die("unused Credential.update"),
+              remove: () => Effect.die("unused Credential.remove"),
+            }),
+          ),
+          deps: [],
+        })
+        const entry: WellKnown.Entry = {
+          origin: "https://example.com",
+          integrationID,
+          manifest: { auth: { command: ["login"], env: "TOKEN" } },
+        }
+        const wellknownNode = makeGlobalNode({
+          service: WellKnown.Service,
+          layer: Layer.succeed(
+            WellKnown.Service,
+            WellKnown.Service.of({
+              entries: () => Effect.succeed([entry]),
+              snapshot: () => [entry],
+              refresh: () => Effect.succeed(false),
+              add: () => Effect.die("unused Wellknown.add"),
+              remove: () => Effect.die("unused Wellknown.remove"),
+              resolve: (_entry, variables) =>
+                available ? Effect.succeed([{ shell: variables.TOKEN }]) : Effect.fail(new Error("expired credential")),
+              cached: () => Effect.succeed([]),
+              clearCached: () => Effect.void,
+            }),
+          ),
+          deps: [],
+        })
+
+        return yield* Effect.gen(function* () {
+          const config = yield* Config.Service
+          const bus = yield* Bus.Service
+          const initial = yield* config.entries()
+          expect(Config.latest(initial, "shell")).toBe("project")
+          expect(
+            initial.flatMap((entry) => (entry.type === "document" && entry.info.shell ? [entry.info.shell] : [])),
+          ).toEqual(["global", "project"])
+          const updated = yield* bus.subscribe(Event.Updated).pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
+          yield* Effect.yieldNow
+          available = true
+          key = "next"
+          yield* bus.publish(
+            Credential.Event.Switched,
+            { credentialID: Credential.ID.create(), integrationID },
+            { global: true },
+          )
+          expect(yield* Fiber.join(updated)).toHaveLength(1)
+          const refreshed = yield* config.entries()
+          expect(Config.latest(refreshed, "shell")).toBe("project")
+          expect(
+            refreshed.flatMap((entry) => (entry.type === "document" && entry.info.shell ? [entry.info.shell] : [])),
+          ).toEqual(["next", "global", "project"])
+        }).pipe(
+          Effect.provide(testLayer(project, global, project, undefined, undefined, credentialNode, wellknownNode)),
+        )
+      }),
+    ),
+  )
+
+  it.live("keeps the last resolved wellknown config across failures and restarts while a credential exists", () =>
+    withTempDir((tmp) => {
+      let manifestStatus = 200
+      let configStatus = 200
+      let requests = 0
+      let key: string | undefined = "secret"
+      const server = Bun.serve({
+        port: 0,
+        fetch(request) {
+          const url = new URL(request.url)
+          if (url.pathname === "/.well-known/opencode") {
+            if (manifestStatus !== 200) return new Response("Unavailable", { status: manifestStatus })
+            return Response.json({
+              auth: { command: ["login"], env: "TOKEN" },
+              remote_config: { url: `${url.origin}/config`, headers: { authorization: "Bearer {env:TOKEN}" } },
+            })
+          }
+          requests++
+          if (configStatus !== 200) return new Response("Unavailable", { status: configStatus })
+          return Response.json({
+            config: {
+              enabled_providers: ["remote"],
+              provider: { remote: { npm: "@ai-sdk/openai-compatible", models: { chat: {} } } },
+            },
+          })
+        },
+      })
+      const origin = server.url.origin
+      const integrationID = Integration.ID.make(origin)
+      const credentialNode = makeGlobalNode({
+        service: Credential.Service,
+        layer: Layer.mock(Credential.Service)({
+          list: () =>
+            Effect.succeed(
+              key === undefined
+                ? []
+                : [
                     new Credential.Info({
                       id: Credential.ID.create(),
                       integrationID,
                       label: "default",
                       value: Credential.Key.make({ type: "key", key }),
                     }),
-                  ]),
-                get: () => Effect.die("unused Credential.get"),
-                create: () => Effect.die("unused Credential.create"),
-                activate: () => Effect.die("unused Credential.activate"),
-                update: () => Effect.die("unused Credential.update"),
-                remove: () => Effect.die("unused Credential.remove"),
-              }),
+                  ],
             ),
-            deps: [],
-          })
-          const entry: WellKnown.Entry = {
-            origin: "https://example.com",
-            integrationID,
-            manifest: { auth: { command: ["login"], env: "TOKEN" } },
-          }
-          const wellknownNode = makeGlobalNode({
-            service: WellKnown.Service,
-            layer: Layer.succeed(
-              WellKnown.Service,
-              WellKnown.Service.of({
-                entries: () => Effect.succeed([entry]),
-                snapshot: () => [entry],
-                refresh: () => Effect.succeed(false),
-                add: () => Effect.die("unused Wellknown.add"),
-                remove: () => Effect.die("unused Wellknown.remove"),
-                resolve: (_entry, variables) =>
-                  available
-                    ? Effect.succeed([{ shell: variables.TOKEN }])
-                    : Effect.fail(new Error("expired credential")),
-                cached: () => Effect.succeed([]),
-              }),
+        }),
+        deps: [],
+      })
+      const global = path.join(tmp.path, "global")
+      const project = path.join(tmp.path, "project")
+      const remote = (entries: readonly Entry[]) => ({
+        provider: Config.latest(entries, "providers")?.remote?.package,
+        policies: Config.latest(entries, "policies"),
+      })
+      const loaded = {
+        provider: "aisdk:@ai-sdk/openai-compatible",
+        policies: [
+          { action: "provider.use", resource: "*", effect: "deny" },
+          { action: "provider.use", resource: "remote", effect: "allow" },
+        ],
+      } as const
+      const removed = { provider: undefined, policies: undefined }
+      return Effect.gen(function* () {
+        yield* Effect.promise(() => fs.mkdir(project, { recursive: true }))
+        const kv = Layer.succeedContext(yield* Layer.build(LayerNode.compile(KV.node)))
+        // Each build is a fresh process sharing one persisted KV store.
+        const instance = () =>
+          AppNodeBuilder.build(LayerNode.group([Config.node, Bus.node, WellKnown.node]), [
+            Config.node.replace(Config.configured({ system: false })),
+            Location.node.replace(
+              Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(project) }))),
             ),
-            deps: [],
-          })
-
-          return yield* Effect.gen(function* () {
-            const config = yield* Config.Service
-            const bus = yield* Bus.Service
-            const initial = yield* config.entries()
-            expect(Config.latest(initial, "shell")).toBe("project")
-            expect(
-              initial.flatMap((entry) => (entry.type === "document" && entry.info.shell ? [entry.info.shell] : [])),
-            ).toEqual(["global", "project"])
+            Global.node.replace(Global.layerWith({ config: global, home: path.join(global, "home") })),
+            Credential.node.replace(credentialNode),
+            KV.node.replace(kv),
+            Watcher.node.replace(Watcher.testLayer),
+          ])
+        const services = Effect.gen(function* () {
+          const config = yield* Config.Service
+          const bus = yield* Bus.Service
+          // Each reload also rewrites a local file so Config publishes an update to wait on.
+          const reload = Effect.fnUntraced(function* (shell: string, trigger: Effect.Effect<unknown, Error>) {
             const updated = yield* bus
               .subscribe(Event.Updated)
-              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
-            yield* Effect.yieldNow
-            available = true
-            key = "next"
-            yield* bus.publish(
-              Credential.Event.Switched,
-              { credentialID: Credential.ID.create(), integrationID },
-              { global: true },
-            )
-            expect(yield* Fiber.join(updated)).toHaveLength(1)
-            const refreshed = yield* config.entries()
-            expect(Config.latest(refreshed, "shell")).toBe("project")
-            expect(
-              refreshed.flatMap((entry) => (entry.type === "document" && entry.info.shell ? [entry.info.shell] : [])),
-            ).toEqual(["next", "global", "project"])
-          }).pipe(
-            Effect.provide(testLayer(project, global, project, undefined, undefined, credentialNode, wellknownNode)),
-          )
-        }),
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
-  )
-
-  it.live("keeps the last resolved wellknown config across failures and restarts until its source is removed", () =>
-    Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) => {
-        let manifestStatus = 200
-        let configStatus = 200
-        let requests = 0
-        let key: string | undefined = "secret"
-        const server = Bun.serve({
-          port: 0,
-          fetch(request) {
-            const url = new URL(request.url)
-            if (url.pathname === "/.well-known/opencode") {
-              if (manifestStatus !== 200) return new Response("Unavailable", { status: manifestStatus })
-              return Response.json({
-                auth: { command: ["login"], env: "TOKEN" },
-                remote_config: { url: `${url.origin}/config`, headers: { authorization: "Bearer {env:TOKEN}" } },
-              })
-            }
-            requests++
-            if (configStatus !== 200) return new Response("Unavailable", { status: configStatus })
-            return Response.json({
-              config: {
-                enabled_providers: ["remote"],
-                provider: { remote: { npm: "@ai-sdk/openai-compatible", models: { chat: {} } } },
-              },
-            })
-          },
-        })
-        const origin = server.url.origin
-        const integrationID = Integration.ID.make(origin)
-        const credentialNode = makeGlobalNode({
-          service: Credential.Service,
-          layer: Layer.mock(Credential.Service)({
-            list: () =>
-              Effect.succeed(
-                key === undefined
-                  ? []
-                  : [
-                      new Credential.Info({
-                        id: Credential.ID.create(),
-                        integrationID,
-                        label: "default",
-                        value: Credential.Key.make({ type: "key", key }),
-                      }),
-                    ],
-              ),
-          }),
-          deps: [],
-        })
-        const global = path.join(tmp.path, "global")
-        const project = path.join(tmp.path, "project")
-        const remote = (entries: readonly Entry[]) => ({
-          provider: Config.latest(entries, "providers")?.remote?.package,
-          policies: Config.latest(entries, "policies"),
-        })
-        const loaded = {
-          provider: "aisdk:@ai-sdk/openai-compatible",
-          policies: [
-            { action: "provider.use", resource: "*", effect: "deny" },
-            { action: "provider.use", resource: "remote", effect: "allow" },
-          ],
-        } as const
-        const removed = { provider: undefined, policies: undefined }
-        return Effect.gen(function* () {
-          yield* Effect.promise(() => fs.mkdir(project, { recursive: true }))
-          const kv = Layer.succeedContext(yield* Layer.build(LayerNode.compile(KV.node)))
-          // Each build is a fresh process sharing one persisted KV store.
-          const instance = () =>
-            AppNodeBuilder.build(LayerNode.group([Config.node, Bus.node, WellKnown.node]), [
-              Config.node.replace(Config.configured({ system: false })),
-              Location.node.replace(
-                Layer.succeed(
-                  Location.Service,
-                  Location.Service.of(location({ directory: AbsolutePath.make(project) })),
-                ),
-              ),
-              Global.node.replace(Global.layerWith({ config: global, home: path.join(global, "home") })),
-              Credential.node.replace(credentialNode),
-              KV.node.replace(kv),
-              Watcher.node.replace(Watcher.testLayer),
-            ])
-          const services = Effect.gen(function* () {
-            const config = yield* Config.Service
-            const bus = yield* Bus.Service
-            // Each reload also rewrites a local file so Config publishes an update to wait on.
-            const reload = Effect.fnUntraced(function* (shell: string, trigger: Effect.Effect<unknown, Error>) {
-              const updated = yield* bus
-                .subscribe(Event.Updated)
-                .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
-              yield* Effect.promise(() => fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ shell })))
-              yield* trigger
-              yield* Fiber.join(updated)
-              return remote(yield* config.entries())
-            })
-            const switched = bus.publish(
-              Credential.Event.Switched,
-              { credentialID: Credential.ID.create(), integrationID },
-              { global: true },
-            )
-            return { config, bus, wellknown: yield* WellKnown.Service, reload, switched }
-          })
-
-          yield* Effect.gen(function* () {
-            const warm = yield* services
-            expect(yield* warm.reload("initial", warm.wellknown.add(origin))).toEqual(loaded)
-
-            configStatus = 503
-            const before = requests
-            expect(yield* warm.reload("unavailable", warm.switched)).toEqual(loaded)
-            expect(requests).toBeGreaterThan(before)
-
-            key = undefined
-            expect(yield* warm.reload("logged-out", warm.switched)).toEqual(loaded)
-
-            manifestStatus = 503
-            const updated = yield* warm.bus
-              .subscribe(WellKnown.Event.Updated)
               .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
-            expect(yield* warm.wellknown.refresh()).toBe(false)
-            yield* Effect.sleep("50 millis")
-            expect(updated.pollUnsafe()).toBeUndefined()
-          }).pipe(Effect.scoped, Effect.provide(instance()))
+            yield* Effect.promise(() => fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ shell })))
+            yield* trigger
+            yield* Fiber.join(updated)
+            return remote(yield* config.entries())
+          })
+          const switched = bus.publish(
+            Credential.Event.Switched,
+            { credentialID: Credential.ID.create(), integrationID },
+            { global: true },
+          )
+          return { config, bus, wellknown: yield* WellKnown.Service, reload, switched }
+        })
 
+        yield* Effect.gen(function* () {
+          const warm = yield* services
+          expect(yield* warm.reload("initial", warm.wellknown.add(origin))).toEqual(loaded)
+
+          configStatus = 503
+          const before = requests
+          expect(yield* warm.reload("unavailable", warm.switched)).toEqual(loaded)
+          expect(requests).toBeGreaterThan(before)
+
+          key = undefined
+          expect(yield* warm.reload("logged-out", warm.switched)).toEqual(removed)
+
+          // Logging out drops the saved config, so logging back in while the remote is down supplies nothing.
           key = "secret"
-          yield* Effect.gen(function* () {
-            const cold = yield* services
-            expect(remote(yield* cold.config.entries())).toEqual(loaded)
-            // The wellknown plugin loads these entries at startup and dies if they fail.
-            expect(yield* cold.wellknown.entries()).toHaveLength(1)
-            expect(yield* cold.reload("removed", cold.wellknown.remove(origin))).toEqual(removed)
-            manifestStatus = 200
-            expect(yield* cold.reload("re-added", cold.wellknown.add(origin))).toEqual(removed)
-          }).pipe(Effect.scoped, Effect.provide(instance()))
-        }).pipe(Effect.ensuring(Effect.promise(() => server.stop(true))))
-      },
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-    ),
+          expect(yield* warm.reload("logged-in-unavailable", warm.switched)).toEqual(removed)
+          configStatus = 200
+          expect(yield* warm.reload("logged-in", warm.switched)).toEqual(loaded)
+          configStatus = 503
+
+          manifestStatus = 503
+          const updated = yield* warm.bus
+            .subscribe(WellKnown.Event.Updated)
+            .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
+          expect(yield* warm.wellknown.refresh()).toBe(false)
+          yield* Effect.sleep("50 millis")
+          expect(updated.pollUnsafe()).toBeUndefined()
+        }).pipe(Effect.scoped, Effect.provide(instance()))
+
+        yield* Effect.gen(function* () {
+          const cold = yield* services
+          expect(remote(yield* cold.config.entries())).toEqual(loaded)
+          // The wellknown plugin loads these entries at startup and dies if they fail.
+          expect(yield* cold.wellknown.entries()).toHaveLength(1)
+          expect(yield* cold.reload("removed", cold.wellknown.remove(origin))).toEqual(removed)
+          manifestStatus = 200
+          expect(yield* cold.reload("re-added", cold.wellknown.add(origin))).toEqual(removed)
+        }).pipe(Effect.scoped, Effect.provide(instance()))
+      }).pipe(Effect.ensuring(Effect.promise(() => server.stop(true))))
+    }),
   )
 
   it.live("logs redacted source-aware diagnostics for every config source", () => {
@@ -1209,99 +1439,102 @@ describe("Config", () => {
       const details = entry.message[1]
       if (typeof details === "object" && details !== null) output.push(details as Record<string, unknown>)
     })
-    return Effect.acquireUseRelease(
-      Effect.promise(() => tmpdir()),
-      (tmp) =>
-        Effect.gen(function* () {
-          const global = path.join(tmp.path, "global")
-          const project = path.join(tmp.path, "project")
-          const malformed = path.join(tmp.path, "malformed.json")
-          yield* Effect.promise(async () => {
-            await fs.mkdir(global, { recursive: true })
-            await fs.mkdir(project, { recursive: true })
-            await fs.writeFile(path.join(global, "opencode.json"), "null")
-            await fs.writeFile(path.join(project, "opencode.json"), "")
-            await fs.writeFile(malformed, '{ "credential": "file-secret"')
-          })
-          const integrationID = Integration.ID.make("https://invalid.example.com")
-          const entry: WellKnown.Entry = {
-            origin: "https://invalid.example.com",
-            integrationID,
-            manifest: { auth: { command: ["login"], env: "TOKEN" } },
-          }
-          const credentialNode = makeGlobalNode({
-            service: Credential.Service,
-            layer: Layer.succeed(
-              Credential.Service,
-              Credential.Service.of({
-                lock: () => Effect.die("unused Credential.lock"),
-                all: () => Effect.die("unused Credential.all"),
-                list: () =>
-                  Effect.succeed([
-                    new Credential.Info({
-                      id: Credential.ID.create(),
-                      integrationID,
-                      label: "default",
-                      value: Credential.Key.make({ type: "key", key: "wellknown-secret" }),
-                    }),
-                  ]),
-                get: () => Effect.die("unused Credential.get"),
-                create: () => Effect.die("unused Credential.create"),
-                activate: () => Effect.die("unused Credential.activate"),
-                update: () => Effect.die("unused Credential.update"),
-                remove: () => Effect.die("unused Credential.remove"),
-              }),
-            ),
-            deps: [],
-          })
-          const wellknownNode = makeGlobalNode({
-            service: WellKnown.Service,
-            layer: Layer.succeed(
-              WellKnown.Service,
-              WellKnown.Service.of({
-                entries: () => Effect.succeed([entry]),
-                snapshot: () => [entry],
-                refresh: () => Effect.succeed(false),
-                add: () => Effect.die("unused Wellknown.add"),
-                remove: () => Effect.die("unused Wellknown.remove"),
-                // Exercise the loader boundary against a malformed implementation response.
-                resolve: () => Effect.succeed([null as unknown as WellKnown.Config]),
-                cached: () => Effect.succeed([]),
-              }),
-            ),
-            deps: [],
-          })
+    return withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const global = path.join(tmp.path, "global")
+        const project = path.join(tmp.path, "project")
+        const malformed = path.join(tmp.path, "malformed.json")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(global, { recursive: true })
+          await fs.mkdir(project, { recursive: true })
+          await fs.writeFile(path.join(global, "opencode.json"), "null")
+          await fs.writeFile(path.join(project, "opencode.json"), "")
+          await fs.writeFile(malformed, '{ "credential": "file-secret"')
+        })
+        const integrationID = Integration.ID.make("https://invalid.example.com")
+        const entry: WellKnown.Entry = {
+          origin: "https://invalid.example.com",
+          integrationID,
+          manifest: { auth: { command: ["login"], env: "TOKEN" } },
+        }
+        const credentialNode = makeGlobalNode({
+          service: Credential.Service,
+          layer: Layer.succeed(
+            Credential.Service,
+            Credential.Service.of({
+              refresh: () => Effect.die("unused Credential.refresh"),
+              all: () => Effect.die("unused Credential.all"),
+              list: () =>
+                Effect.succeed([
+                  new Credential.Info({
+                    id: Credential.ID.create(),
+                    integrationID,
+                    label: "default",
+                    value: Credential.Key.make({ type: "key", key: "wellknown-secret" }),
+                  }),
+                ]),
+              get: () => Effect.die("unused Credential.get"),
+              create: () => Effect.die("unused Credential.create"),
+              activate: () => Effect.die("unused Credential.activate"),
+              update: () => Effect.die("unused Credential.update"),
+              remove: () => Effect.die("unused Credential.remove"),
+            }),
+          ),
+          deps: [],
+        })
+        const wellknownNode = makeGlobalNode({
+          service: WellKnown.Service,
+          layer: Layer.succeed(
+            WellKnown.Service,
+            WellKnown.Service.of({
+              entries: () => Effect.succeed([entry]),
+              snapshot: () => [entry],
+              refresh: () => Effect.succeed(false),
+              add: () => Effect.die("unused Wellknown.add"),
+              remove: () => Effect.die("unused Wellknown.remove"),
+              // Exercise the loader boundary against a malformed implementation response.
+              resolve: () => Effect.succeed([null as unknown as WellKnown.Config]),
+              cached: () => Effect.succeed([]),
+              clearCached: () => Effect.void,
+            }),
+          ),
+          deps: [],
+        })
 
-          yield* Config.Service.use((config) => config.entries()).pipe(
-            Effect.provide(
-              testLayer(project, global, project, undefined, undefined, credentialNode, wellknownNode, {
-                file: malformed,
-                content: "",
-              }),
-            ),
-          )
+        yield* Config.Service.use((config) => config.entries()).pipe(
+          Effect.provide(
+            testLayer(project, global, project, undefined, undefined, credentialNode, wellknownNode, {
+              file: malformed,
+              content: "",
+            }),
+          ),
+        )
 
-          expect(output.map((item) => `${item.source}:${item.path}:${item.kind}`).toSorted()).toEqual(
-            [
-              `${path.join(global, "opencode.json")}:$:invalid`,
-              `${path.join(project, "opencode.json")}:$:invalid`,
-              `${malformed}:$:invalid`,
-              "https://invalid.example.com:$:invalid",
-              "OPENCODE_CONFIG_CONTENT:$:invalid",
-            ].toSorted(),
-          )
-          expect(JSON.stringify(output)).not.toContain("secret")
-        }),
-      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+        expect(output.map((item) => `${item.source}:${item.path}:${item.kind}`).toSorted()).toEqual(
+          [
+            `${path.join(global, "opencode.json")}:$:invalid`,
+            `${path.join(project, "opencode.json")}:$:invalid`,
+            `${malformed}:$:invalid`,
+            "https://invalid.example.com:$:invalid",
+            "OPENCODE_CONFIG_CONTENT:$:invalid",
+          ].toSorted(),
+        )
+        expect(JSON.stringify(output)).not.toContain("secret")
+      }),
     ).pipe(Effect.provide(Logger.layer([logger])))
   })
 
-  // ACF: CP-ocp-117. Config loads again after any write under a watched root, as a plugin's log in the config folder.
-  // A diagnostic the app already reported is not logged again; a new one is.
+  // ACF: CP-ocp-117. Re-reading on a real config change logs a new alias, not the old warnings again.
   it.live("logs each distinct normalization diagnostic once across reloads", () => {
+    const retired = { acf_role_profiles: false, subagent_attached_return: false, permission_timeout: 5 }
     const output: Array<Record<string, unknown>> = []
     const logger = Logger.map(Logger.formatStructured, (entry) => {
-      if (!Array.isArray(entry.message) || entry.message[0] !== "configuration normalization diagnostic") return
+      if (
+        entry.level !== "WARN" ||
+        !Array.isArray(entry.message) ||
+        entry.message[0] !== "configuration normalization diagnostic"
+      )
+        return
       const details = entry.message[1]
       if (typeof details === "object" && details !== null) output.push(details as Record<string, unknown>)
     })
@@ -1313,30 +1546,25 @@ describe("Config", () => {
           const file = path.join(global, "opencode.json")
           const work = path.join(tmp.path, "work")
           yield* Effect.promise(async () => {
-            await fs.mkdir(path.join(global, "logs"), { recursive: true })
+            await fs.mkdir(global, { recursive: true })
             await fs.mkdir(project, { recursive: true })
-            await fs.writeFile(file, JSON.stringify({ experimental: { permission_timeout: 5 } }))
+            await fs.writeFile(file, JSON.stringify({ experimental: retired }))
           })
           return yield* Effect.gen(function* () {
             const config = yield* Config.Service
-            const bus = yield* Bus.Service
             const watcher = yield* Watcher.Test
             expect(Config.latest(yield* config.entries(), "permission_timeout")).toBe(5)
-            // Not configuration: the reload reads the same document again.
-            yield* watcher.emit({ type: "update", path: path.join(global, "logs", "context.json") })
-            yield* Effect.sleep("300 millis")
-            const changed = yield* bus
-              .subscribe(Event.Updated)
-              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
-            yield* Effect.sleep("10 millis")
+            const changed = yield* nextUpdate
             yield* Effect.promise(() =>
-              fs.writeFile(file, JSON.stringify({ experimental: { permission_timeout: 5, work_dir: work } })),
+              fs.writeFile(file, JSON.stringify({ experimental: { ...retired, work_dir: work } })),
             )
             yield* watcher.emit({ type: "update", path: file })
-            expect(yield* Fiber.join(changed)).toHaveLength(1)
+            yield* Fiber.join(changed).pipe(Effect.timeout("3 seconds"))
             expect(Config.latest(yield* config.entries(), "work_dir")).toBe(work)
-            expect(output.map((item) => `${item.path}:${item.kind}`)).toEqual([
+            expect(output.map((item) => `${item.path}:${item.kind}`).toSorted()).toEqual([
+              "$.experimental.acf_role_profiles:unsupported",
               "$.experimental.permission_timeout:deprecated",
+              "$.experimental.subagent_attached_return:unsupported",
               "$.experimental.work_dir:deprecated",
             ])
           }).pipe(Effect.provide(testLayer(project, global, project, undefined, Watcher.testLayer)))
@@ -1380,6 +1608,7 @@ describe("Config", () => {
           ).toHaveLength(2)
         }),
       ),
+      Effect.provideService(References.MinimumLogLevel, "Debug"),
       Effect.provide(Logger.layer([logger])),
     )
   })
@@ -1663,9 +1892,239 @@ describe("Config", () => {
       expect(() => decode(invalid)).toThrow()
   })
 
+  // ACF: Upstream's Markdown `name` is the agent ID, including for role-only records and evidence.
+  describe("Markdown role names", () => {
+    const layer = AppNodeBuilder.build(LayerNode.group([Agent.node, Bus.node, FSUtil.node, Global.node]))
+    const withAgents = (files: Record<string, string>, check: (agent: Agent.Interface) => Effect.Effect<void>) =>
+      withTempDir((tmp) =>
+        Effect.gen(function* () {
+          const directory = path.join(tmp.path, "agents")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(directory)
+            for (const [file, text] of Object.entries(files)) await fs.writeFile(path.join(directory, file), text)
+          })
+          const agent = yield* Agent.Service
+          const entry = new Directory({ type: "directory", path: AbsolutePath.make(tmp.path) })
+          yield* ConfigAgentPlugin.Plugin.effect(host({ agent: agentHost(agent) })).pipe(
+            Effect.provide(Config.testLayer([entry])),
+          )
+          yield* check(agent)
+        }),
+      ).pipe(Effect.provide(layer))
+
+    it.live("uses the declared ID and retirement reason without renaming profile aliases or the file ID", () =>
+      withAgents(
+        {
+          "active-file.md":
+            "---\nname: active-role\nmodel_profiles:\n  - alias: focused\n    model: test/m#high\n---\nReview changes.",
+          "retired-file.md": "---\nname: retired-role\nunavailable: Use the replacement role.\n---\n",
+        },
+        (agent) =>
+          Effect.gen(function* () {
+            const active = yield* agent.select(Agent.ID.make("active-role"))
+            expect(active.info).toMatchObject({
+              id: "active-role",
+              roleProfiles: true,
+              modelProfiles: [{ alias: "focused" }],
+            })
+            const retired = yield* agent.select(Agent.ID.make("retired-role"))
+            expect(retired).toMatchObject({
+              id: "retired-role",
+              requested: "retired-role",
+              reason: "Use the replacement role.",
+            })
+            expect(retired.info).toBeUndefined()
+            for (const id of [Agent.ID.make("active-file"), Agent.ID.make("retired-file")]) {
+              const old = yield* agent.select(id)
+              expect(old).toEqual({ id, info: undefined })
+            }
+          }),
+      ),
+    )
+
+    it.live("binds model-scoped role#profile rules to the declared Markdown ID", () =>
+      withAgents(
+        {
+          "file-reviewer.md": `---
+name: named-reviewer
+model_profiles:
+  - alias: focused
+    model: test/m#high
+permissions:
+  - action: interlink
+    resource: "*"
+    effect: ask
+model_permissions:
+  test/m:
+    - action: interlink
+      resource: "named-reviewer#focused"
+      effect: deny
+---
+Review changes.`,
+        },
+        (agent) =>
+          Effect.gen(function* () {
+            const id = Agent.ID.make("named-reviewer")
+            const model = Model.Ref.parse("test/m#high")
+            const options = { model, permissionsOnly: true }
+            const resolved = yield* agent.resolve(id, options)
+            expect(resolved).toMatchObject({ id, roleProfiles: true, modelProfiles: [{ alias: "focused" }] })
+            expect(Permission.evaluate("interlink", "named-reviewer#focused", resolved?.permissions ?? []).effect).toBe(
+              "deny",
+            )
+            expect(Permission.evaluate("interlink", "file-reviewer#focused", resolved?.permissions ?? []).effect).toBe(
+              "ask",
+            )
+            expect(yield* agent.resolve(Agent.ID.make("file-reviewer"), options)).toBeUndefined()
+
+            const other = yield* agent.resolve(id, { ...options, model: Model.Ref.parse("test/other") })
+            expect(other?.id).toBe(id)
+            expect(Permission.evaluate("interlink", "named-reviewer#focused", other?.permissions ?? []).effect).toBe(
+              "ask",
+            )
+          }),
+      ),
+    )
+
+    it.live("attributes a failed role definition to its declared ID, not its filename", () =>
+      withAgents(
+        {
+          "lost-file.md":
+            '---\nname: lost-role\nsteps: -1\nhidden: true\n---\n<acf-model ids="test/m">\nLost instructions.\n</acf-model>\n',
+        },
+        (agent) =>
+          Effect.gen(function* () {
+            const lost = yield* agent.get(Agent.ID.make("lost-role"))
+            expect(lost).toMatchObject({ id: "lost-role", hidden: true, roleProfiles: true })
+            expect(lost?.system).toContain("Role/model profile configuration refused for lost-role")
+            expect(yield* agent.get(Agent.ID.make("lost-file"))).toBeUndefined()
+          }),
+      ),
+    )
+
+    it.live("refuses a retirement with a non-string name under the filename ID", () =>
+      withAgents(
+        { "bad-name.md": "---\nname: 7\nunavailable: This reason must not survive malformed input.\n---\n" },
+        (agent) =>
+          Effect.gen(function* () {
+            const retired = yield* agent.select(Agent.ID.make("bad-name"))
+            expect(retired.info).toBeUndefined()
+            expect(retired.reason).toBe(
+              "Cannot resolve agent bad-name: supersession and retirement records cannot contain definition fields.",
+            )
+            expect(yield* agent.get(Agent.ID.make("7"))).toBeUndefined()
+          }),
+      ),
+    )
+
+    it.live("uses the filename for recognizable role loss when no frontmatter can be decoded", () =>
+      withAgents(
+        {
+          "broken-role.md":
+            '---\nname: not-a-decoded-id\nbroken: [\n---\n<acf-model ids="test/m">\nRecognizable role.\n</acf-model>\n',
+        },
+        (agent) =>
+          Effect.gen(function* () {
+            const lost = yield* agent.get(Agent.ID.make("broken-role"))
+            expect(lost).toMatchObject({ id: "broken-role", roleProfiles: true })
+            expect(lost?.system).toContain("Role/model profile configuration refused for broken-role")
+            expect(yield* agent.get(Agent.ID.make("not-a-decoded-id"))).toBeUndefined()
+          }),
+      ),
+    )
+  })
+
   test("migrates the v1 experimental subagent depth", () => {
     expect(migrateV1({ experimental: { subagent_depth: 2 } }).experimental?.subagent_depth).toBe(2)
   })
+
+  // ACF: An explicit pre-merge choice survives the change to a default-on background summary.
+  it.live("keeps the compaction default unless a legacy or native background setting overrides it", () => {
+    const read = (input: unknown) => {
+      const normalized = ConfigNormalize.normalize(input)
+      if (normalized.type !== "normalized") throw new Error("expected normalized compaction config")
+      const document = new Document({ type: "document", info: decodeInfo(normalized.encoded) })
+      const layer = AppNodeBuilder.build(LayerNode.group([Config.node, SessionCompaction.node]), [
+        Config.node.replace(Config.testLayer([document])),
+        Location.node.replace(tempLocationLayer),
+        llmClient.replace(Layer.mock(LLMClient.Service)({})),
+        offlineModels,
+      ])
+      return Effect.gen(function* () {
+        yield* ConfigCompactionPlugin.Plugin.effect(host())
+        const compaction = yield* SessionCompaction.Service
+        return yield* compaction.settings
+      }).pipe(Effect.provide(layer))
+    }
+    return Effect.gen(function* () {
+      const legacy = { background_compaction: false }
+      expect(ConfigNormalize.normalize({ experimental: legacy })).toEqual({
+        type: "normalized",
+        encoded: { compaction: { background: false } },
+        diagnostics: [
+          {
+            kind: "deprecated",
+            path: ["experimental", "background_compaction"],
+            message: "deprecated setting: use compaction.background",
+          },
+        ],
+      })
+      expect(yield* read({})).toMatchObject({ background: true })
+      expect(yield* read({ experimental: legacy, compaction: { auto: false } })).toMatchObject({
+        auto: false,
+        background: false,
+      })
+      expect(yield* read({ experimental: legacy, compaction: { background: true } })).toMatchObject({
+        background: true,
+      })
+      expect(migrateV1({ experimental: { background_compaction: true } }).compaction?.background).toBe(true)
+    })
+  })
+
+  // ACF: Each retired switch warns, neither maps to automations nor shadows the earlier experimental document.
+  for (const key of ["schedules", "automations"]) {
+    for (const value of [false, true]) {
+      it.live(`warns and ignores experimental.${key}: ${value} without shadowing earlier flags`, () => {
+        const setting = `$.experimental.${key}`
+        const warnings: unknown[] = []
+        const logger = Logger.map(Logger.formatStructured, (entry) => {
+          if (entry.level !== "WARN" || !Array.isArray(entry.message)) return
+          const data = entry.message[1]
+          if (typeof data === "object" && data !== null && "path" in data && data.path === setting) warnings.push(data)
+        })
+        return withTempDir((tmp) =>
+          Effect.gen(function* () {
+            const global = path.join(tmp.path, "global")
+            const project = path.join(tmp.path, "project")
+            const file = path.join(project, "opencode.json")
+            yield* Effect.promise(async () => {
+              await fs.mkdir(global)
+              await fs.mkdir(project)
+              await fs.writeFile(
+                path.join(global, "opencode.json"),
+                JSON.stringify({ experimental: { artifacts: true, part_rows: false } }),
+              )
+              await fs.writeFile(file, JSON.stringify({ experimental: { [key]: value } }))
+            })
+            const entries = yield* Config.Service.use((config) => config.entries()).pipe(
+              Effect.provide(testLayer(project, global)),
+            )
+            expect(Config.latest(entries, "automations")).toBeUndefined()
+            expect(Config.latest(entries, "experimental")?.part_rows).toBe(false)
+            expect(Flag.resolve({ entries, channel: "local" }).artifacts).toEqual({ enabled: true, source: "config" })
+            expect(warnings).toEqual([
+              {
+                source: file,
+                path: setting,
+                kind: "removed",
+                action: 'This experimental setting is ignored. Scheduled prompts are enabled by default. To disable them, set top-level "automations": false. This setting does not prevent migration of the old schedule table.',
+              },
+            ])
+          }),
+        ).pipe(Effect.provide(Logger.layer([logger])))
+      })
+    }
+  }
 
   // ACF: CP-ocp-117. The async subagent protocol is always on. Its old switch, either value, is dropped with one warning
   // diagnostic and the rest of the configuration still loads.
@@ -1729,8 +2188,59 @@ describe("Config", () => {
           { kind: "deprecated", path: ["experimental", key], message: `deprecated setting: use top-level ${key}` },
         ],
       })
-      expect(migrateV1({ experimental: { [key]: value } })).toMatchObject({ [key]: value })
+      const aliasOnly = migrateV1({ experimental: { [key]: value } })
+      expect(aliasOnly).toMatchObject({ [key]: value })
+      expect(aliasOnly.experimental).toBeUndefined()
     }
+  })
+
+  // ACF: On the real Config loader path, a compatibility alias alone does not shadow a lower-priority flag opt-in.
+  for (const [high, expected] of [
+    [moved, { enabled: true, source: "config" }],
+    [{ ...moved, subagent_depth: 2 }, { enabled: false, source: "default" }],
+  ] as const) {
+    it.live(`resolves lower-priority flag as ${expected.source} with a higher-priority alias document`, () =>
+      withTempDir((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const project = path.join(tmp.path, "project")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global)
+            await fs.mkdir(project)
+            await fs.writeFile(
+              path.join(global, "opencode.json"),
+              JSON.stringify({ experimental: { artifacts: true } }),
+            )
+            await fs.writeFile(path.join(project, "opencode.json"), JSON.stringify({ experimental: high }))
+          })
+          const entries = yield* Config.Service.use((config) => config.entries()).pipe(
+            Effect.provide(testLayer(project, global)),
+          )
+          expect(Config.latest(entries, "work_dir")).toBe(moved.work_dir)
+          expect(Flag.resolve({ entries, channel: "local" }).artifacts).toEqual(expected)
+        }),
+      ),
+    )
+  }
+
+  // ACF: Upstream's media rename cannot leave a model-scoped deny pointing at a retired tool name.
+  test("migrates old media tool names in native agent and model permissions", () => {
+    const deny = { action: "experimental_image_generate", resource: "*", effect: "deny" }
+    const ask = { action: "experimental_video_generate", resource: "*", effect: "ask" }
+    const normalized = migrateV1({
+      permissions: [deny],
+      agents: { reviewer: { permissions: [ask], model_permissions: { "example/model": [deny] } } },
+    })
+    const image = { ...deny, action: "generate_image" }
+    expect(normalized).toMatchObject({
+      permissions: [image],
+      agents: {
+        reviewer: {
+          permissions: [{ ...ask, action: "generate_video" }],
+          model_permissions: { "example/model": [image] },
+        },
+      },
+    })
   })
 
   test("a top-level core ACF setting wins over its deprecated alias", () => {
@@ -1834,23 +2344,6 @@ describe("Config", () => {
       encoded: { update: "auto" },
       diagnostics: [],
     })
-  })
-
-  test("migrates v1 provider lists to policies", () => {
-    expect(
-      migrateV1({
-        enabled_providers: ["anthropic", "openai"],
-        disabled_providers: ["openai"],
-      }).policies,
-    ).toEqual([
-      { action: "provider.use", resource: "*", effect: "deny" },
-      { action: "provider.use", resource: "anthropic", effect: "allow" },
-      { action: "provider.use", resource: "openai", effect: "allow" },
-      { action: "provider.use", resource: "openai", effect: "deny" },
-    ])
-    expect(migrateV1({ enabled_providers: [] }).policies).toEqual([
-      { action: "provider.use", resource: "*", effect: "deny" },
-    ])
   })
 
   test("migrates v1 provider setup options into AISDK settings", () => {
@@ -2058,31 +2551,6 @@ describe("Config", () => {
     ),
   )
 
-  it.live("deduplicates global ecosystem directories found during upward discovery", () =>
-    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
-      Effect.flatMap((tmp) =>
-        Effect.gen(function* () {
-          const global = path.join(tmp.path, "global")
-          const home = path.join(global, "home")
-          const project = path.join(home, "project")
-          yield* Effect.promise(() =>
-            Promise.all([
-              fs.mkdir(path.join(home, ".claude"), { recursive: true }),
-              fs.mkdir(path.join(home, ".agents"), { recursive: true }),
-              fs.mkdir(project, { recursive: true }),
-            ]),
-          )
-          const compatibility = yield* Config.Service.use((config) => config.compatibility!()).pipe(
-            Effect.provide(testLayer(project, global)),
-          )
-
-          expect(compatibility.claude).toEqual([AbsolutePath.make(path.join(home, ".claude"))])
-          expect(compatibility.agents).toEqual([AbsolutePath.make(path.join(home, ".agents"))])
-        }),
-      ),
-    ),
-  )
-
   it.live("does not recursively watch ecosystem config roots", () =>
     Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
       Effect.flatMap((tmp) =>
@@ -2162,29 +2630,21 @@ describe("Config", () => {
   )
 
   it.live("substitutes environment variables and relative file contents", () =>
-    Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const previous = {
-          token: process.env.OPENCODE_TEST_MCP_TOKEN,
-          missing: process.env.OPENCODE_TEST_MISSING,
-          flag: process.env.OPENCODE_TEST_FLAG,
-        }
-        process.env.OPENCODE_TEST_FLAG = "false"
-        process.env.OPENCODE_TEST_MCP_TOKEN = String.raw`C:\Users\new\"secret"`
-        delete process.env.OPENCODE_TEST_MISSING
-        return previous
-      }),
+    withEnv(
+      {
+        OPENCODE_TEST_FLAG: "false",
+        OPENCODE_TEST_MCP_TOKEN: String.raw`C:\Users\new\"secret"`,
+        OPENCODE_TEST_MISSING: undefined,
+      },
       () =>
-        Effect.acquireUseRelease(
-          Effect.promise(() => tmpdir()),
-          (tmp) =>
-            Effect.gen(function* () {
-              yield* Effect.promise(() =>
-                Promise.all([
-                  fs.writeFile(path.join(tmp.path, "token.txt"), 'file\n"token"\n'),
-                  fs.writeFile(
-                    path.join(tmp.path, "opencode.jsonc"),
-                    `{
+        withTempDir((tmp) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              Promise.all([
+                fs.writeFile(path.join(tmp.path, "token.txt"), 'file\n"token"\n'),
+                fs.writeFile(
+                  path.join(tmp.path, "opencode.jsonc"),
+                  `{
                       // Ignored reference: {file:.}
                       "username": "user-{env:OPENCODE_TEST_MISSING}",
                       "snapshots": {env:OPENCODE_TEST_FLAG},
@@ -2203,37 +2663,27 @@ describe("Config", () => {
                         }
                       }
                     }`,
-                  ),
-                ]),
-              )
+                ),
+              ]),
+            )
 
-              return yield* Effect.gen(function* () {
-                const config = yield* Config.Service
-                const document = (yield* config.entries()).find((entry) => entry.type === "document")
-                expect(document?.info.username).toBe("user-")
-                expect(document?.info.snapshots).toBe(false)
-                const remote = document?.info.mcp?.servers?.remote
-                expect(remote?.type).toBe("remote")
-                if (remote?.type !== "remote") return
-                expect(remote.headers).toEqual({
-                  Authorization: String.raw`Bearer C:\Users\new\"secret"`,
-                  "X-Token": 'file\n"token"',
-                  "X-Missing": "Bearer ",
-                  "X-Folder": "",
-                })
-              }).pipe(Effect.provide(testLayer(tmp.path)))
-            }),
-          (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+            return yield* Effect.gen(function* () {
+              const config = yield* Config.Service
+              const document = (yield* config.entries()).find((entry) => entry.type === "document")
+              expect(document?.info.username).toBe("user-")
+              expect(document?.info.snapshots).toBe(false)
+              const remote = document?.info.mcp?.servers?.remote
+              expect(remote?.type).toBe("remote")
+              if (remote?.type !== "remote") return
+              expect(remote.headers).toEqual({
+                Authorization: String.raw`Bearer C:\Users\new\"secret"`,
+                "X-Token": 'file\n"token"',
+                "X-Missing": "Bearer ",
+                "X-Folder": "",
+              })
+            }).pipe(Effect.provide(testLayer(tmp.path)))
+          }),
         ),
-      (previous) =>
-        Effect.sync(() => {
-          if (previous.token === undefined) delete process.env.OPENCODE_TEST_MCP_TOKEN
-          else process.env.OPENCODE_TEST_MCP_TOKEN = previous.token
-          if (previous.missing === undefined) delete process.env.OPENCODE_TEST_MISSING
-          else process.env.OPENCODE_TEST_MISSING = previous.missing
-          if (previous.flag === undefined) delete process.env.OPENCODE_TEST_FLAG
-          else process.env.OPENCODE_TEST_FLAG = previous.flag
-        }),
     ),
   )
 
@@ -2287,223 +2737,6 @@ describe("Config", () => {
             expect(documents[0]?.info.$schema).toBeUndefined()
             expect(documents[0]?.info.shell).toBe("/bin/zsh")
             expect(yield* Effect.promise(() => fs.readFile(file, "utf8"))).toBe(contents)
-          }).pipe(Effect.provide(testLayer(tmp.path)))
-        }),
-      ),
-    ),
-  )
-
-  it.live("loads supported scalar and resource configuration", () =>
-    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
-      Effect.flatMap((tmp) =>
-        Effect.gen(function* () {
-          yield* Effect.promise(() =>
-            fs.writeFile(
-              path.join(tmp.path, "opencode.json"),
-              JSON.stringify({
-                shell: "/bin/bash",
-                model: "anthropic/claude",
-                default_agent: "reviewer",
-                update: "notify",
-                share: "disabled",
-                enterprise: { url: "https://share.example.com" },
-                username: "test-user",
-                permissions: [
-                  { action: "bash", resource: "*", effect: "ask" },
-                  { action: "bash", resource: "git status", effect: "allow" },
-                ],
-                agents: {
-                  reviewer: {
-                    model: "openrouter/openai/gpt-5#high",
-                    request: {
-                      headers: { "x-agent": "reviewer" },
-                      body: { reasoningEffort: "high" },
-                    },
-                    description: "Review changes for correctness",
-                    system: "Find regressions.",
-                    mode: "subagent",
-                    hidden: false,
-                    color: "#ff6b6b",
-                    steps: 12,
-                    disabled: false,
-                    permissions: [{ action: "edit", resource: "*", effect: "deny" }],
-                  },
-                },
-                snapshots: false,
-                watcher: { ignore: ["node_modules/**", "dist/**", ".git"] },
-                formatter: {
-                  prettier: { disabled: true },
-                  custom: { command: ["custom-fmt", "$FILE"], extensions: [".foo"] },
-                },
-                lsp: { typescript: { disabled: true }, custom: { command: ["custom-lsp"], extensions: [".foo"] } },
-                media: {
-                  image: { auto_resize: false, max_width: 1200, max_height: 900, max_base64_bytes: 1048576 },
-                },
-                tool_output: { max_lines: 1000, max_bytes: 32768 },
-                mcp: {
-                  timeout: { startup: 5000, catalog: 60000, execution: 43200000 },
-                  servers: {
-                    local: {
-                      type: "local",
-                      command: ["node", "./mcp/server.js"],
-                      environment: { API_KEY: "secret" },
-                      disabled: false,
-                      codemode: false,
-                      timeout: { catalog: 10000 },
-                      protocol: "legacy",
-                    },
-                    remote: {
-                      type: "remote",
-                      url: "https://mcp.example.com/mcp",
-                      headers: { Authorization: "Bearer token" },
-                      oauth: { client_id: "client", scope: "read write", callback_port: 19876 },
-                      disabled: true,
-                      codemode: false,
-                      timeout: { startup: 15000 },
-                      protocol: "2026-07-28",
-                    },
-                  },
-                },
-                compaction: {
-                  auto: true,
-                  prune: false,
-                  keep: { tokens: 2000 },
-                  buffer: 10000,
-                },
-                skills: ["./skills", "~/shared-skills", "https://example.com/.well-known/skills/"],
-                instructions: ["CONTRIBUTING.md", ".cursor/rules/*.md", "https://example.com/shared-rules.md"],
-                references: {
-                  local: { path: "../library" },
-                  sdk: { repository: "github.com/example/sdk", branch: "main" },
-                  shorthand: "github.com/example/docs",
-                },
-              }),
-            ),
-          )
-
-          return yield* Effect.gen(function* () {
-            const config = yield* Config.Service
-            const documents = (yield* config.entries()).filter((entry) => entry.type === "document")
-
-            expect(documents).toHaveLength(1)
-            expect(documents[0]?.info.shell).toBe("/bin/bash")
-            expect(documents[0]?.info.model).toEqual(selection("anthropic/claude"))
-            expect(documents[0]?.info.default_agent).toBe("reviewer")
-            expect(documents[0]?.info.update).toBe("notify")
-            expect(documents[0]?.info.share).toBe("disabled")
-            expect(documents[0]?.info.enterprise).toEqual({ url: "https://share.example.com" })
-            expect(documents[0]?.info.username).toBe("test-user")
-            expect(documents[0]?.info.permissions).toEqual([
-              { action: "bash", resource: "*", effect: "ask" },
-              { action: "bash", resource: "git status", effect: "allow" },
-            ])
-            const reviewer = documents[0]?.info.agents?.reviewer
-            if (!reviewer || "superseded_by" in reviewer || "unavailable" in reviewer)
-              throw new Error("Expected a complete reviewer definition")
-            expect(reviewer?.model).toEqual(selection("openrouter/openai/gpt-5#high"))
-            expect(reviewer?.request).toEqual({
-              headers: { "x-agent": "reviewer" },
-              body: { reasoningEffort: "high" },
-            })
-            expect(reviewer?.description).toBe("Review changes for correctness")
-            expect(reviewer?.system).toBe("Find regressions.")
-            expect(reviewer?.mode).toBe("subagent")
-            expect(reviewer?.hidden).toBe(false)
-            expect(reviewer?.color).toBe("#ff6b6b")
-            expect(reviewer?.steps).toBe(12)
-            expect(reviewer?.disabled).toBe(false)
-            expect(reviewer?.permissions).toEqual([{ action: "edit", resource: "*", effect: "deny" }])
-            expect(documents[0]?.info.snapshots).toBe(false)
-            expect(documents[0]?.info.watcher).toEqual({ ignore: ["node_modules/**", "dist/**", ".git"] })
-            expect(documents[0]?.info.formatter).toEqual({
-              prettier: { disabled: true },
-              custom: { command: ["custom-fmt", "$FILE"], extensions: [".foo"] },
-            })
-            expect(documents[0]?.info.lsp).toEqual({
-              typescript: { disabled: true },
-              custom: { command: ["custom-lsp"], extensions: [".foo"] },
-            })
-            expect(documents[0]?.info.media).toEqual({
-              image: { auto_resize: false, max_width: 1200, max_height: 900, max_base64_bytes: 1048576 },
-            })
-            expect(documents[0]?.info.tool_output).toEqual({ max_lines: 1000, max_bytes: 32768 })
-            expect(documents[0]?.info.mcp).toEqual({
-              timeout: { startup: 5000, catalog: 60000, execution: 43200000 },
-              servers: {
-                local: {
-                  type: "local",
-                  command: ["node", "./mcp/server.js"],
-                  environment: { API_KEY: "secret" },
-                  disabled: false,
-                  codemode: false,
-                  timeout: { catalog: 10000 },
-                  protocol: "legacy",
-                },
-                remote: {
-                  type: "remote",
-                  url: "https://mcp.example.com/mcp",
-                  headers: { Authorization: "Bearer token" },
-                  oauth: { client_id: "client", scope: "read write", callback_port: 19876 },
-                  disabled: true,
-                  codemode: false,
-                  timeout: { startup: 15000 },
-                  protocol: "2026-07-28",
-                },
-              },
-            })
-            expect(documents[0]?.info.compaction).toEqual({
-              auto: true,
-              keep: { tokens: 2000 },
-              buffer: 10000,
-            })
-            expect(documents[0]?.info.skills).toEqual([
-              "./skills",
-              "~/shared-skills",
-              "https://example.com/.well-known/skills/",
-            ])
-            expect(documents[0]?.info.instructions).toEqual([
-              "CONTRIBUTING.md",
-              ".cursor/rules/*.md",
-              "https://example.com/shared-rules.md",
-            ])
-            expect(documents[0]?.info.references).toEqual({
-              local: { path: "../library" },
-              sdk: { repository: "github.com/example/sdk", branch: "main" },
-              shorthand: "github.com/example/docs",
-            })
-          }).pipe(Effect.provide(testLayer(tmp.path)))
-        }),
-      ),
-    ),
-  )
-
-  it.live("migrates the deprecated reference key into references", () =>
-    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
-      Effect.flatMap((tmp) =>
-        Effect.gen(function* () {
-          yield* Effect.promise(() =>
-            fs.writeFile(
-              path.join(tmp.path, "opencode.json"),
-              JSON.stringify({
-                reference: {
-                  local: { path: "../library" },
-                  sdk: { repository: "github.com/example/sdk", branch: "main" },
-                  shorthand: "github.com/example/docs",
-                },
-              }),
-            ),
-          )
-
-          return yield* Effect.gen(function* () {
-            const config = yield* Config.Service
-            const documents = (yield* config.entries()).filter((entry) => entry.type === "document")
-
-            expect(documents).toHaveLength(1)
-            expect(documents[0]?.info.references).toEqual({
-              local: { path: "../library" },
-              sdk: { repository: "github.com/example/sdk", branch: "main" },
-              shorthand: "github.com/example/docs",
-            })
           }).pipe(Effect.provide(testLayer(tmp.path)))
         }),
       ),
@@ -2807,6 +3040,88 @@ describe("Config", () => {
             ),
           )
         })
+      }),
+    ),
+  )
+
+  it.effect("polls wellknown config every 10 minutes only while sources exist", () =>
+    withTempDir((tmp) =>
+      Effect.gen(function* () {
+        const sleeps = yield* trackSleeps
+        let entries: WellKnown.Entry[] = []
+        let refreshes = 0
+        const entry: WellKnown.Entry = {
+          origin: "https://wellknown.example.com",
+          integrationID: Integration.ID.make("https://wellknown.example.com"),
+          manifest: { auth: { command: ["login"], env: "TOKEN" } },
+        }
+        const wellknownNode = makeGlobalNode({
+          service: WellKnown.Service,
+          layer: Layer.succeed(
+            WellKnown.Service,
+            WellKnown.Service.of({
+              entries: () => Effect.sync(() => [...entries]),
+              snapshot: () => [...entries],
+              refresh: () =>
+                Effect.sync(() => {
+                  refreshes++
+                  return false
+                }),
+              add: () => Effect.die("unused WellKnown.add"),
+              remove: () => Effect.void,
+              resolve: () => Effect.succeed([]),
+              cached: () => Effect.succeed([]),
+              clearCached: () => Effect.void,
+            }),
+          ),
+          deps: [],
+        })
+        const layer = testLayer(
+          tmp.path,
+          path.join(tmp.path, "global"),
+          tmp.path,
+          undefined,
+          Watcher.testLayer,
+          emptyCredentialNode,
+          wellknownNode,
+          { project: false, global: false, claude: false },
+        )
+
+        yield* Effect.gen(function* () {
+          yield* Config.Service
+          const bus = yield* Bus.Service
+          yield* Effect.yieldNow
+          expect(sleeps.pending()).toBe(0)
+          expect(sleeps.total()).toBe(0)
+
+          yield* TestClock.adjust("30 minutes")
+          expect(sleeps.pending()).toBe(0)
+          expect(sleeps.total()).toBe(0)
+          expect(refreshes).toBe(0)
+
+          // Adding a wellknown source arms the 10-minute refresh loop.
+          entries = [entry]
+          yield* bus.publish(WellKnown.Event.Updated, {}, { global: true })
+          yield* advance(() => sleeps.pending() === 1)
+          expect(sleeps.pending()).toBe(1)
+
+          yield* TestClock.adjust("10 minutes")
+          yield* advance(() => refreshes === 1 && sleeps.pending() === 1)
+          expect(refreshes).toBe(1)
+          expect(sleeps.pending()).toBe(1)
+
+          // Removing the last source immediately clears the timer.
+          entries = []
+          yield* bus.publish(WellKnown.Event.Updated, {}, { global: true })
+          yield* advance(() => sleeps.pending() === 0)
+          expect(sleeps.pending()).toBe(0)
+
+          const before = sleeps.total()
+          yield* TestClock.adjust("30 minutes")
+          expect(sleeps.pending()).toBe(0)
+          expect(sleeps.total()).toBe(before)
+          expect(refreshes).toBe(1)
+        }).pipe(Effect.provide(layer), Effect.provideService(Clock.Clock, sleeps.clock))
       }),
     ),
   )

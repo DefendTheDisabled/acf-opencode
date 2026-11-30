@@ -85,7 +85,7 @@ describe("cache-hold config and optional plugin call", () => {
         yield* config.emitChange({ type: "update", path: "cache-hold-test.json" })
         yield* bus.publish(Event.Updated, {})
         yield* TestClock.adjust(0)
-        const host = yield* PluginHost.make({ list: () => Effect.succeed([]) })
+        const host = yield* PluginHost.make({ list: () => Effect.succeed([]) }, "test")
         const first = yield* holds.acquire(current.root.id)
         if (!first) return yield* Effect.die("config did not enable")
         first.observe(observation())

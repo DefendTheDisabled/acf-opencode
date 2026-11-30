@@ -164,7 +164,9 @@ const request = Effect.fn("InterlinkTest.request")(function* (from: Party) {
     Effect.provide(from.scoped),
   )
   const session = yield* service.session(from.session.id)
-  const snapshot = yield* from.registry.snapshot(Permission.merge(agent!.permissions, session?.permissions ?? []))
+  const snapshot = yield* from.registry.snapshot(
+    Permission.Policy.fromRules(agent!.permissions, session?.permissions ?? []),
+  )
   const hooks = yield* PluginHooks.Service.pipe(Effect.provide(from.scoped))
   const offered = snapshot.definitions.map((definition) => definition.name)
   const trigger = (names: readonly string[]) =>

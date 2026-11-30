@@ -3,16 +3,16 @@ import { ai, Message, ToolFailure } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Auth } from "@opencode/ai/route"
 import { compileRequest } from "@opencode/ai/testing"
-import { DateTime, Effect, Option, Stream, Types } from "effect"
+import { DateTime, Deferred, Effect, Option, Stream, Types } from "effect"
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { ToolHooks } from "@opencode/plugin/effect/tool"
 import { Agent } from "@opencode/core/agent"
 import { Environment } from "@opencode/core/environment/index"
 import { Event } from "@opencode/schema/event"
-import { Model } from "@opencode/core/model"
+import { Model } from "@opencode/schema/model"
 import { PlanPlugin } from "@opencode/core/plugin/plan"
 import { Permission } from "@opencode/core/permission"
-import { Provider } from "@opencode/core/provider"
+import { Provider } from "@opencode/schema/provider"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -37,16 +37,20 @@ const agentSelected = (agent: Agent.ID, previous: Agent.ID): SessionEvent.AgentS
   data: { sessionID, agent, previous },
 })
 
-/** Runs the plan plugin against stubbed domains, capturing persisted reminders and the context hook. */
-const run = Effect.fnUntraced(function* (events: ReadonlyArray<SessionEvent.AgentSelected> = []) {
-  const persisted = new Array<string>()
+/** ACF: capture the Plan conversation notices; the built-in agent has no second copy in the system prefix. */
+const run = Effect.fnUntraced(function* (
+  events: ReadonlyArray<SessionEvent.AgentSelected> = [],
+  permissions: Agent.Info["permissions"] = [],
+) {
+  const persisted: string[] = []
+  const delivered = yield* Deferred.make<void>()
   let contextHook: ((input: SessionContext) => Effect.Effect<void>) | undefined
   let toolHook: ((input: ToolHooks["execute.after"]) => Effect.Effect<void>) | undefined
   const defaults = Agent.Info.default(plan)
-  const planAgent = {
+  const planAgent: Types.DeepMutable<Agent.Info> = {
     ...defaults,
-    permissions: [...defaults.permissions],
-  } satisfies Types.DeepMutable<Agent.Info>
+    permissions: [...defaults.permissions, ...permissions],
+  }
   const driver = Environment.makeMemoryDriver()
   yield* PlanPlugin.Plugin.effect(
     host({
@@ -80,42 +84,44 @@ const run = Effect.fnUntraced(function* (events: ReadonlyArray<SessionEvent.Agen
           return Effect.succeed({ dispose: Effect.void })
         },
       },
-      event: {
-        subscribe: () => Stream.fromIterable(events),
-      },
+      event: { subscribe: () => Stream.fromIterable(events) },
       session: {
         hook: (name, callback) => {
           if (name === "context") contextHook = callback as (input: SessionContext) => Effect.Effect<void>
           return Effect.succeed({ dispose: Effect.void })
         },
-        synthetic: (input) => {
-          persisted.push(input.text)
-          return Effect.succeed(
-            SessionInbox.Synthetic.make({
+        synthetic: (input) =>
+          Effect.gen(function* () {
+            persisted.push(input.text)
+            if (events.length > 0 && persisted.length === events.length) yield* Deferred.succeed(delivered, undefined)
+            return SessionInbox.Synthetic.make({
               id: SessionMessage.ID.make("msg_plan_test"),
               sessionID,
               time: { created: DateTime.makeUnsafe(0) },
               type: "synthetic",
               payload: { text: input.text },
               delivery: "steer",
-            }),
-          )
-        },
+            })
+          }),
       },
     }),
   ).pipe(
     Effect.provideService(Global.Service, Global.Service.of({ ...Global.make(), home })),
-    Effect.provideService(
-      Environment.Service,
-      Environment.Service.of({ files: Environment.makeFiles(driver), spawner: driver.spawner }),
-    ),
+    Effect.provideService(Environment.Service, Environment.make(Environment.localID, driver)),
   )
   if (!contextHook) return yield* Effect.die("plan plugin did not register a context hook")
   if (!toolHook) return yield* Effect.die("plan plugin did not register a tool hook")
-  return { persisted, contextHook, toolHook, files: Environment.makeFiles(driver), planAgent }
+  return {
+    persisted,
+    delivered: Deferred.await(delivered),
+    contextHook,
+    toolHook,
+    files: Environment.makeFiles(driver),
+    planAgent,
+  }
 })
 
-const request = (agent: Agent.ID, messages: Array<Message>): SessionContext => ({
+const request = (agent: Agent.ID, messages: Message[]): SessionContext => ({
   sessionID,
   agent,
   model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test") },
@@ -129,6 +135,7 @@ type ToolErrorEvent = Extract<ToolHooks["execute.after"], { readonly status: "er
 
 const toolError = (tool: "edit" | "write" | "patch", error: Tool.Error): ToolErrorEvent => ({
   tool,
+  codemode: false,
   input: {},
   sessionID,
   agent: plan,
@@ -137,16 +144,6 @@ const toolError = (tool: "edit" | "write" | "patch", error: Tool.Error): ToolErr
   status: "error",
   error,
 })
-
-const settle = (persisted: ReadonlyArray<string>, expected: number, remaining = 1000): Effect.Effect<void, Error> =>
-  Effect.gen(function* () {
-    if (persisted.length >= expected) return
-    if (remaining === 0) {
-      return yield* Effect.fail(new Error(`Timed out waiting for ${expected} reminders, saw ${persisted.length}`))
-    }
-    yield* Effect.promise(() => Bun.sleep(1))
-    yield* settle(persisted, expected, remaining - 1)
-  })
 
 /** The exact reminder texts, derived from plugin behavior rather than duplicated here. */
 const reminders = Effect.gen(function* () {
@@ -175,13 +172,16 @@ describe("plan plugin reminders", () => {
 
   it.effect("injects enter and leave reminders on agent switches", () =>
     Effect.gen(function* () {
-      const { persisted } = yield* run([agentSelected(plan, build), agentSelected(build, plan)])
-      yield* settle(persisted, 2)
+      const { persisted, delivered, planAgent } = yield* run([agentSelected(plan, build), agentSelected(build, plan)])
+      yield* delivered
+      expect(persisted).toHaveLength(2)
       expect(persisted[0]).toContain("You are in Plan mode")
       expect(persisted[0]).toContain("Do not create or update plan files unless the user explicitly asks you to")
       expect(persisted[0]).toContain(planDirectory)
       expect(persisted[0]).toContain("Do not modify any other files")
       expect(persisted[1]).toContain("NO LONGER in Plan mode")
+      expect(planAgent.system).toBeUndefined()
+      expect(planAgent.instructions).toBeUndefined()
     }),
   )
 
@@ -275,13 +275,14 @@ describe("plan plugin mutations", () => {
     }),
   )
 
-  it.effect("allows external directories without asking", () =>
+  it.effect("keeps the host's external-directory Ask in Plan mode", () =>
     Effect.gen(function* () {
-      const { planAgent } = yield* run()
+      // Place the host Ask after default agent rules but before Plan's edits, so even a later Plan allow fails this check.
+      const { planAgent } = yield* run([], [{ action: "external_directory", resource: "*", effect: "ask" }])
       expect(
-        Permission.evaluate("external_directory", path.join(planDirectory, "*"), planAgent.permissions).effect,
-      ).toBe("allow")
-      expect(Permission.evaluate("external_directory", "/outside/*", planAgent.permissions).effect).toBe("allow")
+        Permission.evaluate("external_directory", path.join(planDirectory, "work.md"), planAgent.permissions).effect,
+      ).toBe("ask")
+      expect(Permission.evaluate("external_directory", "/outside/work.md", planAgent.permissions).effect).toBe("ask")
     }),
   )
 

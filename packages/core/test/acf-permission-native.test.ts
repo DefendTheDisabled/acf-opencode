@@ -75,7 +75,7 @@ const setup = (input: { timeout?: number; continued?: boolean } = { timeout: 1 }
     ])
     yield* session()
     yield* rules([])
-    const host = yield* PluginHost.make(yield* Plugin.Service)
+    const host = yield* PluginHost.make(yield* Plugin.Service, "test")
     yield* AcfPermission.Plugin.effect(host)
     return { host, permission: yield* Permission.Service, tools: yield* Tool.Service }
   })

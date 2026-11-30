@@ -1,6 +1,6 @@
 export * as ShellParse from "./parse.js"
 
-import { Effect, Result } from "effect"
+import { Effect, Result, Schema } from "effect"
 import fs from "fs"
 import os from "os"
 import path from "path"
@@ -11,6 +11,7 @@ import { Wildcard } from "../util/wildcard.js"
 type Part = { type: string; text: string; raw: string; unquotedTilde?: boolean }
 type Argument = { text: string; literal: boolean; unsavable?: true }
 const CWD = new Set(["cd", "chdir", "popd", "pushd", "push-location", "set-location"])
+// ACF: CP-ocp-062 reviews operands of declared filesystem commands, not only directory changes.
 const FILES = new Set([
   "rm",
   "cp",
@@ -46,7 +47,8 @@ const CMD_FILES = new Set([
 const PS_LIST = new Set(["get-childitem", "gci", "ls", "dir"])
 const POWERSHELL_PATH_FLAG_RE =
   /^-(?:p(?:ath|at|a)?|lp|l(?:i(?:t(?:e(?:r(?:a(?:l(?:p(?:a(?:t(?:h)?)?)?)?)?)?)?)?)?)?|psp(?:a(?:t(?:h)?)?)?):?$/i
-const POWERSHELL_LITERAL_FLAG_RE = /^-(?:lp|l(?:i(?:t(?:e(?:r(?:a(?:l(?:p(?:a(?:t(?:h)?)?)?)?)?)?)?)?)?)?|psp(?:a(?:t(?:h)?)?)?):?$/i
+const POWERSHELL_LITERAL_FLAG_RE =
+  /^-(?:lp|l(?:i(?:t(?:e(?:r(?:a(?:l(?:p(?:a(?:t(?:h)?)?)?)?)?)?)?)?)?)?|psp(?:a(?:t(?:h)?)?)?):?$/i
 const POWERSHELL_STACK_FLAG_RE = /^-(?:stack(?:name|nam|na|n)?|st):?$/i
 // ACF CP-ocp-062: Copy-Item/Move-Item -Destination names a path, and PowerShell reads it literally.
 const POWERSHELL_DESTINATION_FLAG_RE = /^-destination:?$/i
@@ -58,13 +60,21 @@ export type Result = {
 }
 
 /**
- * ACF CP-ocp-062 options for the agent shell tool.
+ * `home: null` leaves machine-relative tilde expansion to that machine.
+ * ACF CP-ocp-062 options for the permission scan:
  * - env: the invocation's post-hook environment, used for PowerShell `$env:` expansion.
  * - paths: report filesystem operands in `paths` (DD-1 exact named scopes and file-operand review). A caller that
- *   only reads `directories`, such as scheduled-prompt checks, must leave it off: every directory operand then stays in
- *   `directories`, as natively.
+ *   only reads `directories` leaves it off: every directory operand then stays in `directories`, as natively.
  */
-type Options = { env?: NodeJS.ProcessEnv; paths?: boolean }
+type Options = { readonly home?: string | null; readonly env?: NodeJS.ProcessEnv; readonly paths?: boolean }
+
+export class OpaqueError extends Schema.TaggedError<OpaqueError>()("ShellParse.OpaqueError", {
+  reason: Schema.String,
+}) {
+  override get message() {
+    return `Portable shell scanner cannot analyze command: ${this.reason}`
+  }
+}
 
 const ARITY: Record<string, number> = {
   cat: 1,
@@ -207,7 +217,14 @@ const ARITY: Record<string, number> = {
 }
 const PREFIX_LENGTH = Math.max(...Object.values(ARITY))
 
-export function scan(command: string, shell: string, cwd: string, options?: Options): Effect.Effect<Result, Error> {
+export function scan(
+  command: string,
+  shell: string,
+  cwd: string,
+  options: Options = {},
+): Effect.Effect<Result, OpaqueError> {
+  // A machine's home is not this server's, so `~` there is left as written for locating to resolve on that machine.
+  const home = options.home === null ? undefined : (options.home ?? os.homedir())
   return Effect.suspend(() => {
     const powershell = ShellSelect.ps(shell)
     const shellName = ShellSelect.name(shell)
@@ -215,8 +232,7 @@ export function scan(command: string, shell: string, cwd: string, options?: Opti
     const scanned = powershell
       ? ShellScan.scanPowerShell(command)
       : ShellScan.scan(command, shellName === "bash" || shellName === "zsh" ? shellName : "posix")
-    if (scanned.kind === "opaque")
-      return Effect.fail(new Error(`Portable shell scanner cannot analyze command: ${scanned.reason}`))
+    if (scanned.kind === "opaque") return Effect.fail(new OpaqueError({ reason: scanned.reason }))
 
     const output: Result = { commands: [], directories: [] }
     for (const item of scanned.commands) {
@@ -229,7 +245,8 @@ export function scan(command: string, shell: string, cwd: string, options?: Opti
         output.commands.push({ resource: item.resource, save: `${head}${separator}*` })
         continue
       }
-      const words = item.redirectWordCount === undefined ? item.rawWords : item.rawWords.slice(0, item.redirectWordCount)
+      const words =
+        item.redirectWordCount === undefined ? item.rawWords : item.rawWords.slice(0, item.redirectWordCount)
       // Bare statement-head foreach blocks act as PowerShell control flow rather than cmdlet invocations.
       if (
         powershell &&
@@ -271,9 +288,9 @@ export function scan(command: string, shell: string, cwd: string, options?: Opti
       // cmd, like PowerShell, has case-insensitive heads and no POSIX builtin/command wrappers.
       const directoryCommand = unwrapDirectoryCommand(powershell ? words : item.rawWords, parts, powershell || cmd)
       if (directoryCommand) {
-        const resolved = directoryArgs(directoryCommand, powershell, cwd, shell, options)
+        const resolved = directoryArgs(directoryCommand, powershell, cwd, shell, home, options)
         for (const arg of resolved.args) {
-          const selected = options?.paths ? operand(arg, cmd) : []
+          const selected = options.paths ? operand(arg, cmd) : []
           // ACF CP-ocp-062 DD-1: a wildcard or a literal metacharacter keeps its complete named scope.
           if (selected.some((entry) => entry.kind === "pattern" || entry.literal)) {
             ;(output.paths ??= []).push(
@@ -287,8 +304,10 @@ export function scan(command: string, shell: string, cwd: string, options?: Opti
       }
       // ACF CP-ocp-062: static file operands get file-access review in addition to the shell permission.
       const head = powershell || cmd ? words[0]?.toLowerCase() : words[0]
-      if (options?.paths && (FILES.has(head) || (cmd && CMD_FILES.has(head)) || (powershell && PS_LIST.has(head)))) {
-        const paths = directoryArgs(parts, powershell, cwd, shell, options).args.flatMap((arg) => operand(arg, cmd))
+      if (options.paths && (FILES.has(head) || (cmd && CMD_FILES.has(head)) || (powershell && PS_LIST.has(head)))) {
+        const paths = directoryArgs(parts, powershell, cwd, shell, home, options).args.flatMap((arg) =>
+          operand(arg, cmd),
+        )
         if (paths.length) (output.paths ??= []).push(...paths)
       }
       const selected = prefix(words.slice(0, PREFIX_LENGTH))
@@ -527,7 +546,14 @@ function hasPowerShellDotWildcard(raw: string) {
   return false
 }
 
-function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell: string, options?: Options) {
+function directoryArgs(
+  command: Part[],
+  powershell: boolean,
+  cwd: string,
+  shell: string,
+  home: string | undefined,
+  options: Options,
+) {
   const head = command[0]?.text.toLowerCase() ?? ""
   if (head === "popd" || head === "pop-location") return { args: [], complete: false }
 
@@ -537,7 +563,7 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
     const operands = command.slice(1).filter((part) => {
       // ACF CP-ocp-062: in its operand mode, cmd switches (`dir /s`, `cd /d`) and chmod's `+x` modes are not paths.
       if (
-        options?.paths &&
+        options.paths &&
         ((cmd && part.text.startsWith("/")) || (command[0]?.text === "chmod" && part.text.startsWith("+")))
       )
         return false
@@ -551,7 +577,10 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
     })
     if (operands.length === 0) return { args: [], complete: false }
     const args = operands.flatMap((part): Argument[] => {
-      const text = part.text === "-" ? undefined : directoryArgument(part.text, false, cwd, shell, part.unquotedTilde)
+      const text =
+        part.text === "-"
+          ? undefined
+          : directoryArgument(part.text, false, cwd, shell, part.unquotedTilde ?? false, home)
       if (text === undefined) return []
       // Mixed quoting/escaping is not a static glob proof. Keep its name, but do not persist inferred breadth.
       const unsavable = !cmd && /['"\\]/.test(part.raw) && /[?*[]/.test(part.raw)
@@ -576,7 +605,7 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
       const value =
         !literalFlag && (hasPowerShellDotWildcard(part.raw) || part.text === "-" || part.text === "+")
           ? undefined
-          : directoryArgument(part.text, true, cwd, shell, false, options?.env)
+          : directoryArgument(part.text, true, cwd, shell, false, home, options.env)
       if (value) args.push({ text: value, literal: literalFlag })
       if (!value) complete = false
       pathFlag = false
@@ -588,7 +617,7 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
         complete = false
         return { args, complete }
       }
-      const destination = options?.paths === true && POWERSHELL_DESTINATION_FLAG_RE.test(part.text)
+      const destination = options.paths === true && POWERSHELL_DESTINATION_FLAG_RE.test(part.text)
       pathFlag = destination || POWERSHELL_PATH_FLAG_RE.test(part.text)
       literalFlag = destination || POWERSHELL_LITERAL_FLAG_RE.test(part.text)
       continue
@@ -597,7 +626,7 @@ function directoryArgs(command: Part[], powershell: boolean, cwd: string, shell:
     const value =
       hasPowerShellDotWildcard(part.raw) || (!endOfParameters && (part.raw === "-" || part.raw === "+"))
         ? undefined
-        : directoryArgument(part.text, true, cwd, shell, false, options?.env)
+        : directoryArgument(part.text, true, cwd, shell, false, home, options.env)
     if (value) args.push({ text: value, literal: false })
     if (!value) complete = false
   }
@@ -609,37 +638,60 @@ function directoryArgument(
   powershell: boolean,
   cwd: string,
   shell: string,
-  unquotedTilde = false,
+  unquotedTilde: boolean,
+  home: string | undefined,
   env?: NodeJS.ProcessEnv,
 ) {
-  if (!powershell) return expandKnownDirectory(value, false, cwd, unquotedTilde)
+  if (!powershell) return expandKnownDirectory(value, false, cwd, unquotedTilde, home)
   const quote = value[0]
   const text = (quote === '"' || quote === "'") && value.at(-1) === quote ? value.slice(1, -1) : value
 
   // PowerShell exposes environment variables through $env:NAME and provides these
-  // automatic directory variables. Expand only values we can determine without executing code.
+  // automatic directory variables. Expand only values we can determine without executing code: on a machine, whose
+  // variables this server does not know, only $PWD. What is left unexpanded keeps its `$` and stays unresolved.
+  if (home === undefined)
+    return expandKnownDirectory(
+      text.replace(/\$(?:\{PWD\}|PWD(?=$|[\\/]))/gi, () => cwd),
+      true,
+      cwd,
+      false,
+      home,
+    )
   return expandKnownDirectory(
     text
       .replace(/\$\{env:([^}]+)\}/gi, (_, key: string) => environment(key, env) ?? "")
       .replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (_, key: string) => environment(key, env) ?? "")
       .replace(/\$(?:\{(HOME|PWD|PSHOME)\}|(HOME|PWD|PSHOME)(?=$|[\\/]))/gi, (_, braced?: string, bare?: string) => {
         const key = (braced ?? bare ?? "").toUpperCase()
-        if (key === "HOME") return os.homedir()
+        if (key === "HOME") return home
         if (key === "PWD") return cwd
         return path.dirname(shell)
       }),
     true,
     cwd,
+    false,
+    home,
   )
 }
 
-function expandKnownDirectory(value: string, powershell: boolean, cwd: string, unquotedTilde = false) {
+function expandKnownDirectory(
+  value: string,
+  powershell: boolean,
+  cwd: string,
+  unquotedTilde: boolean,
+  home: string | undefined,
+) {
   // Unknown shell expressions cannot be resolved safely during permission analysis.
   if (value.includes("$") || value.includes("`") || (powershell && value.startsWith("("))) return
   const resolved = value.replaceAll("\0", "$")
-  if (resolved === "~") return os.homedir()
-  if (resolved.startsWith("~/") || (process.platform === "win32" && resolved.startsWith("~\\"))) {
-    return path.join(os.homedir(), resolved.slice(2))
+  if (resolved.startsWith("~")) {
+    // A machine's home is not this server's: leave `~` as written so locating resolves it on that machine. A quoted
+    // or escaped `~` is a directory of that name to `sh`, and `./` keeps locating from reading it as a home.
+    // PowerShell words carry no such flag and stay as written.
+    if (home === undefined) return unquotedTilde || powershell ? resolved : `./${resolved}`
+    if (resolved === "~") return home
+    if (resolved.startsWith("~/") || (process.platform === "win32" && resolved.startsWith("~\\")))
+      return path.join(home, resolved.slice(2))
   }
   if (unquotedTilde && process.platform !== "win32") {
     if (resolved === "~+") return cwd

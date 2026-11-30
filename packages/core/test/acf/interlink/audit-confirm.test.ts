@@ -18,6 +18,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionInboxTable } from "@opencode/core/session/sql"
 import { Tool } from "@opencode/core/tool"
+import { noToolCalls } from "../../lib/tool"
 import { allow, call, configuration, enabled, execution, location, metadata, party, step, withDir } from "./harness"
 
 const Table = InterlinkSql.InterlinkTable
@@ -173,6 +174,7 @@ for (const finisher of ["repeat", "reconcile", "boot"] as const)
             agent: Agent.ID.make("principal"),
             id: Tool.CallID.make("fault"),
             progress: () => Effect.void,
+            tool: noToolCalls,
           }),
         }
         const base = Clock.Clock.defaultValue()

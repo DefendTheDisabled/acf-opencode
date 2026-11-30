@@ -21,6 +21,8 @@ import { ContextView } from "@opencode/core/acf/context/view"
 import { ContextSessionTable } from "@opencode/core/acf/context/tables"
 import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionHistory } from "@opencode/core/session/history"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { toLLMMessagesWithSources } from "@opencode/core/session/runner/to-llm-message"
 import { BlobRefTable, SessionMessageTable } from "@opencode/core/session/sql"
 import { SessionStats } from "@opencode/core/session/stats"
 import { ContextFixture } from "./fixture"
@@ -59,6 +61,23 @@ const perform = Effect.fn(function* (f: Host, check: Effect.Effect<boolean> = Ef
 const all = (f: Host) => f.raw.messages({ sessionID: f.id, order: "asc" })
 const messages = (rows: readonly PresentedRow[], before?: SessionHistory.Presented) =>
   convert({ rows, labels: [], model: ContextFixture.model, items: before?.presentation?.items ?? new Map() }).messages
+// ACF: v2.4.3. Provider messages no longer carry stored metadata; request hooks read it from upstream's attach
+// (#63590), which `SessionModelRequest.baseTranscript` applies to the converted messages. With no labels this is
+// `convert` plus that attach, so the oracle compares what hooks see before and after a handover.
+const hooked = (rows: readonly PresentedRow[], before?: SessionHistory.Presented) => {
+  const presented = rows.map((row) => row.message)
+  return SessionModelRequest.withMetadata(
+    presented,
+    toLLMMessagesWithSources(
+      presented,
+      ContextFixture.model,
+      undefined,
+      true,
+      before?.presentation?.items ?? new Map(),
+      [],
+    ),
+  ).messages
+}
 const object = (value: unknown): value is Record<string, unknown> =>
   value !== null &&
   typeof value === "object" &&
@@ -67,7 +86,8 @@ const object = (value: unknown): value is Record<string, unknown> =>
 // Output arrays/scalars are never coerced or excluded, and content/provider metadata is never filtered.
 const sent = (rows: readonly PresentedRow[], before?: SessionHistory.Presented) => {
   const head = rows.find((row) => row.message.type === "compaction" && row.message.status === "completed")?.message.id
-  return messages(rows, before).map((message) => {
+  return hooked(rows, before).map((message) => {
+    // The byte checks in `lowered` prove the excluded fields never reach a provider body.
     const metadata = message.metadata
     const acf = metadata?.acf
     const fields = object(acf)
@@ -122,7 +142,7 @@ const lowered = Effect.fn(function* (rows: readonly PresentedRow[], before?: Ses
           model,
           messages: messages(rows, before),
           cache: "none",
-          generation: { maxTokens: 20 },
+          maxTokens: 20,
         }),
       )
       const bytes = JSON.stringify(request.body)
@@ -165,6 +185,26 @@ it.effect("the canonical oracle preserves output acf array values and container 
       ]
       expect(sent(rows)[0]?.metadata?.acf).toEqual(acf)
     }
+  }),
+)
+
+// Control: an object-valued output namespace keeps its own keys and loses only the two handover fields; removing
+// the last of them removes the container. A row without stored metadata gets none.
+it.effect("the canonical oracle keeps object acf keys and drops only copyOf and handover", () =>
+  Effect.sync(() => {
+    const row = (name: string, metadata?: Record<string, unknown>): PresentedRow => ({
+      seq: 1,
+      message: { type: "user", id: id(name), text: "request", ...(metadata ? { metadata } : {}), time: time(1) },
+    })
+    expect(sent([row("oracle-object", { acf: { custom: "keep", nested: ["keep"] } })])[0]?.metadata).toEqual({
+      acf: { custom: "keep", nested: ["keep"] },
+    })
+    const copied: unknown = sent([
+      row("oracle-copy", { other: 1, acf: { custom: "keep", copyOf: "msg_source", handover: "h" } }),
+    ])[0]?.metadata
+    expect(copied).toEqual({ other: 1, acf: { custom: "keep" } })
+    expect(sent([row("oracle-emptied", { acf: { copyOf: "msg_source" } })])[0]?.metadata).toBeUndefined()
+    expect(sent([row("oracle-none")])[0]?.metadata).toBeUndefined()
   }),
 )
 

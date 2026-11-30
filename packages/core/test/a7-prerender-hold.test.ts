@@ -84,7 +84,11 @@ const layer = Layer.unwrap(
         ),
       ),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(selected) }),
+        // ACF: v2.4.3's runner model service also selects (context reads it); it selects the one model resolved.
+        Layer.succeed(SessionRunnerModel.Service, {
+          select: () => Effect.succeed({ info: info(selected), variant: undefined }),
+          resolve: () => Effect.succeed(selected),
+        }),
       ),
       // ACF: CP-ocp-116. A hold resolves the same available model afresh.
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([info(selected)]) })),
@@ -112,7 +116,7 @@ for (const kind of ["presentation", "state-only"] as const)
       const prompt = (text: string) =>
         sessions
           .prompt({ sessionID: current.root.id, text, resume: false })
-          .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id, force: false })))
+          .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id })))
       yield* prompt("warmup")
       const jobs = yield* Job.Service
       const child = yield* sessions.create({ parentID: current.root.id, title: "fixture child" })

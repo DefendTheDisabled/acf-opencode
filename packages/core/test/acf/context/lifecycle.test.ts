@@ -27,6 +27,9 @@ import {
 } from "@opencode/core/acf/context/tables"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { SessionHistory } from "@opencode/core/session/history"
+import { Config } from "@opencode/core/config"
+import { Document, Info } from "@opencode/schema/config"
+import { ConfigExperimental } from "@opencode/schema/config/experimental"
 import { ContextFixture } from "./fixture"
 import { equal, fixtureRows } from "./suite"
 import { advance, drain } from "../../lib/clock"
@@ -875,6 +878,40 @@ it.effect("native assistant content change reports only changed stamps and keeps
       { type: "retired", sessionID: f.id, ids: ["old"], reason: "content-changed" },
       { type: "retired", sessionID: f.id, ids: ["r", "live"], reason: "content-changed" },
     ])
+  }),
+)
+
+// ACF: upstream v2.4.3's part rows are an opt-in here, and only whole-message writes run ContextLifecycle.update.
+// Records an owner left stay authoritative while that owner is not registered and the session was not handed over,
+// so with the opt-in on a target change must still retire them (session projector partRows). Without the
+// per-session state check the part-row path takes this write and no retirement happens. The unmanaged opt-in
+// control, a session with no context state taking part rows, is in session-changes.test.ts ("ACF part rows").
+it.effect("ACF part-row opt-in: a target change still retires records an unregistered owner left", () =>
+  Effect.gen(function* () {
+    const f = yield* setup()
+    const row = assistant()
+    yield* ContextFixture.rows(f.id, [row])
+    yield* f.commit({ records: [{ id: "old", kind: "carrier", anchor: row.message.id, text: "old enrollment" }] })
+    const optIn = new Document({
+      type: "document",
+      info: new Info({ experimental: new ConfigExperimental.Info({ part_rows: true }) }),
+    })
+    const content = Schema.encodeSync(SessionMessage.Assistant)(row.message).content
+    const event = yield* f.bus
+      .publish(SessionEvent.MessageContentUpdated, {
+        sessionID: f.id,
+        messageID: row.message.id,
+        content: content.filter((item) => item.type !== "tool"),
+      })
+      .pipe(
+        Effect.provide(Config.testLayer([optIn])),
+        Effect.provideService(ContextOwners.Service, { ...f.owners, registered: () => false }),
+      )
+    expect(ContextLifecycle.fact(event)).toMatchObject({ type: "retired", ids: ["old"], reason: "content-changed" })
+    // Both writers keep this fixture's split rows (upstream writes over existing part rows on either path); the
+    // retirement is what tells them apart.
+    const stored = (yield* f.raw.message(row.message.id))?.message
+    expect(stored?.type === "assistant" && stored.content.some((item) => item.type === "tool")).toBe(false)
   }),
 )
 

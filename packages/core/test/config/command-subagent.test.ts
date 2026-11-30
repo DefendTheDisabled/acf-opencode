@@ -32,6 +32,7 @@ const it = testEffect(
       LayerNodePlatform.llmClient.replace(llmLayer),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
           resolve: (session) =>
             Effect.succeed(
               SessionRunnerModel.resolved(
@@ -102,7 +103,11 @@ describe("command subagents", () => {
         expect(yield* sessions.context(parent.id)).toEqual([])
         expect(yield* llm.requests()).toHaveLength(1)
         expect((yield* sessions.context(child.id)).filter((message) => message.type === "user")).toMatchObject([
-          { text: "You are a subagent spawned by another session.\nReview changes: ready" },
+          {
+            text: expect.stringMatching(
+              /^You are a subagent spawned by another session\.\nReview changes: ready\r?\n$/,
+            ),
+          },
         ])
         yield* gate.release
         yield* llm.wait(2)
@@ -126,7 +131,7 @@ describe("command subagents", () => {
         model: { id: "child" },
       })
       expect((yield* sessions.context(parent.id)).filter((message) => message.type === "user")).toMatchObject([
-        { text: "Review changes: ready" },
+        { text: expect.stringMatching(/^Review changes: ready\r?\n$/) },
       ])
     }),
   )
@@ -139,7 +144,8 @@ function project(
 ) {
   return Effect.gen(function* () {
     const tmp = yield* tmpdirScoped()
-    const definition = { description: "Review code", template: "Review $ARGUMENTS: !`printf ready`", ...command }
+    // ACF: substitutions use the configured shell, including PowerShell on Windows; use its portable echo.
+    const definition = { description: "Review code", template: "Review $ARGUMENTS: !`echo ready`", ...command }
     yield* Effect.promise(() =>
       Bun.write(
         path.join(tmp.path, "opencode.json"),

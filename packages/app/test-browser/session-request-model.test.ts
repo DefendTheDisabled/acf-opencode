@@ -4,14 +4,16 @@
 import { expect, mock, test } from "bun:test"
 import { createRoot } from "solid-js"
 import type { PermissionRequest } from "@opencode/client/promise"
+import { INITIAL_AUTO_APPROVE_STATE, type AutoApproveState } from "@/session/requests/auto-approve-machine"
 
 type State = {
   auto: boolean
   permissions: Record<string, PermissionRequest[]>
   replies: { sessionID: string; requestID: string; decision: string }[]
+  automatic: Record<string, AutoApproveState>
 }
 
-const state: State = { auto: true, permissions: {}, replies: [] }
+const state: State = { auto: true, permissions: {}, replies: [], automatic: {} }
 
 const sessions = [
   { id: "ses_root", projectID: "prj", location: { directory: "/project" } },
@@ -48,6 +50,7 @@ mock.module("@/runtime/server/client", () => ({
 }))
 
 mock.module("@/runtime/server/current", () => ({
+  useServer: () => ({ ctx: { autoApprove: { state: (id: string) => state.automatic[id] ?? INITIAL_AUTO_APPROVE_STATE } } }),
   useData: () => ({
     shell: { sync: async () => undefined, list: () => [] },
     session: {
@@ -67,10 +70,11 @@ const { createSessionRequestModel } = await import("@/session/requests/model")
 const request = (id: string, sessionID: string, action: string): PermissionRequest =>
   ({ id, sessionID, action, resources: ["*"] }) as PermissionRequest
 
-function model(auto: boolean, permissions: Record<string, PermissionRequest[]>) {
+function model(auto: boolean, permissions: Record<string, PermissionRequest[]>, automatic: State["automatic"] = {}) {
   state.auto = auto
   state.permissions = permissions
   state.replies = []
+  state.automatic = automatic
 
   return createRoot((dispose) => ({ value: createSessionRequestModel(), dispose }))
 }
@@ -101,6 +105,13 @@ test("auto-approve on: with only ordinary questions nothing is prompted", () => 
   const current = model(true, { ses_root: tree.ses_root, ses_child: [tree.ses_child[0]] })
   expect(current.value.permissionRequest()).toBeUndefined()
   expect(current.value.blocked()).toBe(false)
+  current.dispose()
+})
+
+test("auto-approve on: an exhausted ordinary approval stays actionable", () => {
+  const current = model(true, tree, { per_read: { status: "gave-up", projectID: "prj" } })
+  expect(current.value.permissionRequest()?.id).toBe("per_read")
+  expect(current.value.blocked()).toBe(true)
   current.dispose()
 })
 

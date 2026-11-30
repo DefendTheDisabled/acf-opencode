@@ -58,8 +58,11 @@ export interface Observation {
   readonly hooks?: { readonly chain: Chain; readonly post: Post }
 }
 
-/** Request settings a hold re-sends: the compiled request without its model and conversation. */
-export type Settings = Omit<LLMRequest.Input, "model" | "system" | "messages" | "includeRaw">
+/**
+ * Request settings a hold re-sends: the compiled request without its model and conversation. Never its `fetch`: a
+ * hold is sent only through its own fenced client (an observed request with one is not a candidate).
+ */
+export type Settings = Omit<LLMRequest, "model" | "system" | "messages" | "includeRaw" | "fetch">
 
 export interface Capture {
   readonly provider: string
@@ -315,8 +318,15 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
             const interval = CacheHoldSettings.provider(owner.policy, provider, route.protocol)
             if (!row || interval === undefined || owner.circuits.has(provider)) return
             if (input.stamp.package === undefined || (row.model && !row.model(compiled.request.model))) return
+            // v2.4.3 (#60970): headers and timeouts moved from `http` to the request's top level; `http` keeps the
+            // query, body overlay, encoding and client certificate. A request's own `fetch` would carry the hold past
+            // its fenced client. A client certificate (#61832, from a provider's `tls` setting) is presented only by
+            // Core's model executor; the hold's fenced client is the plain HTTP client, so a held request would go
+            // out without it, and the certificate is key material a capture should not keep. No bundled route, and
+            // no plugin hook (`model.request` sets only headers and base URL), sets either field.
             const http = compiled.request.http
-            if (lower(Object.keys(http?.headers ?? {}), CacheHoldCaches.credentialHeaders)) return
+            if (compiled.request.fetch !== undefined || http?.tls !== undefined) return
+            if (lower(Object.keys(compiled.request.headers ?? {}), CacheHoldCaches.credentialHeaders)) return
             if (lower(Object.keys(http?.query ?? {}), CacheHoldCaches.credentialQuery)) return
             if (!CacheHoldCaches.safeURL(compiled.url)) return
             const overlay = http?.body
@@ -339,12 +349,21 @@ export const make = (initial: Policy = defaults, pool = CacheHoldPool.shared) =>
                 id: request.id,
                 tools: request.tools,
                 toolChoice: request.toolChoice,
-                generation: request.generation,
+                // The portable generation knobs are top-level fields of the request now (was `generation`).
+                maxTokens: request.maxTokens,
+                temperature: request.temperature,
+                topP: request.topP,
+                topK: request.topK,
+                frequencyPenalty: request.frequencyPenalty,
+                presencePenalty: request.presencePenalty,
+                seed: request.seed,
+                stop: request.stop,
                 providerOptions: request.providerOptions,
+                headers: request.headers,
+                timeout: request.timeout,
                 http: request.http,
                 cache: request.cache,
                 promptCacheKey: request.promptCacheKey,
-                metadata: request.metadata,
               },
               // Destinations are kept only as fingerprints (§3.3).
               stamp: {

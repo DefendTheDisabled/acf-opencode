@@ -187,7 +187,8 @@ describe("CP-ocp-061 C-6: permission configuration", () => {
   describe("Documentation source verification (config.mdx)", () => {
     test("verifies default unset, units, Always project persistence, and request_access guidance", async () => {
       // Find config.mdx relative to packages/core directory
-      const docsPath = path.resolve(__dirname, "../../../services/www/src/docs/content/config.mdx")
+      // ACF: upstream moved its docs from services/www to services/site (v2.3+); the page's ACF sections moved with it.
+      const docsPath = path.resolve(__dirname, "../../../services/site/src/docs/content/config.mdx")
       const content = await Bun.file(docsPath).text()
 
       // permission_timeout documentation checks

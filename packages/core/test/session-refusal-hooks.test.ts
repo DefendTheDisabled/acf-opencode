@@ -143,12 +143,12 @@ const wireTexts = (body: unknown) =>
   )
 // The matching/nonmatching pair calibrates this uncopyable-data probe on the same primary path.
 const uncopyable = () => [
-  Message.make({
-    id: "msg_1",
-    role: "user",
-    content: "conversation holding data a guarded copy refuses",
+  // The request message carries the stored message's `metadata` (see `withMetadata` in model-request.ts), which
+  // `Message.make` does not take, so it is spread on the way that function does.
+  {
+    ...Message.make({ id: "msg_1", role: "user", content: "conversation holding data a guarded copy refuses" }),
     metadata: { opaque: new Map() },
-  }),
+  },
   Message.make({ id: "msg_2", role: "assistant", content: "ordinary answer" }),
 ]
 

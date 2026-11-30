@@ -1,0 +1,7 @@
+Manage this project's scheduled prompts.
+
+Request: $ARGUMENTS
+
+Use the `automation` tools: `create` to schedule a prompt, and `list`, `pause`, `resume` or `delete` to manage automations (find IDs with `list`). Listing is project-wide. You can create, pause, resume or delete scheduled prompts only for this session. A prompt can run once at a set time or after a delay, or repeat on an interval or cron schedule. Set an end time when the work should stop repeating. Command jobs, Code Mode scripts and MCP event watches are unavailable in this build. If the request is empty, list the automations with their name, trigger, status and next run.
+
+After a change, reply in one line: what changed and when it runs, if scheduled.

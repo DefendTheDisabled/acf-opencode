@@ -1,8 +1,8 @@
 import { Global } from "@opencode/util/global"
 import { OPENCODE_CHANNEL, OPENCODE_VERSION } from "../version"
 import { Hash } from "@opencode/util/hash"
-import { Service } from "@opencode/client/effect/service"
-import { Effect, FileSystem, Option, Schedule, Schema } from "effect"
+import { Service, knownRefusal, refuse } from "@opencode/client/effect/service"
+import { Effect, FileSystem, Option, Result, Schedule, Schema } from "effect"
 import { randomBytes } from "crypto"
 import path from "path"
 import { selfCommand } from "../util/process"
@@ -28,10 +28,23 @@ export const Info = Schema.Struct({
 })
 export type Info = typeof Info.Type
 
+export class InvalidError extends Schema.TaggedError<InvalidError>()("ServiceConfig.InvalidError", {
+  path: Schema.String,
+  issue: Schema.String,
+}) {
+  override get message() {
+    return `Invalid service config at ${this.path}: ${this.issue}`
+  }
+  // ACF: a refusal the CLI prints as its message alone (refuse() in packages/client/src/service-probe.ts).
+  get [knownRefusal]() {
+    return true
+  }
+}
+
 const keys = ["disabled", "remote", "hostname", "port", "password", "cors", "env"] as const
 type Key = (typeof keys)[number]
 
-const decodeInfo = Schema.decodeUnknownEffect(Schema.fromJsonString(Info))
+const decodeInfo = Schema.decodeUnknownResult(Schema.fromJsonString(Info))
 // Earlier builds stored remote access as a boolean.
 const decodeLegacy = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ ...Info.fields, remote: Schema.Boolean })),
@@ -95,22 +108,14 @@ export const migrateConfig = Effect.fnUntraced(function* (legacy: string, file: 
   const fs = yield* FileSystem.FileSystem
   const text = yield* fs.readFileString(legacy).pipe(Effect.option)
   if (Option.isNone(text)) return
-  if (Option.isNone(yield* decodeInfo(text.value).pipe(Effect.option))) return
+  if (Result.isFailure(decodeInfo(text.value))) return
   yield* fs.writeFileString(file, text.value, { flag: "wx", mode: 0o600 }).pipe(Effect.ignore)
 })
 
 function configKey(key: string): Key {
-  if (
-    key === "disabled" ||
-    key === "remote" ||
-    key === "hostname" ||
-    key === "port" ||
-    key === "password" ||
-    key === "cors" ||
-    key === "env"
-  )
-    return key
-  throw new Error(`Unknown service config key: ${key}`)
+  const found = keys.find((candidate) => candidate === key)
+  if (found !== undefined) return found
+  throw refuse(new Error(`Unknown service config key: ${key}. Keys: ${keys.join(", ")}`))
 }
 
 const paths = Effect.gen(function* () {
@@ -142,11 +147,17 @@ export function processEnv(env: Info["env"]) {
   return rest
 }
 
-export const options = Effect.fnUntraced(function* (input: { readonly checkVersion?: boolean } = {}) {
-  const { file, legacyRegistrationFiles, output } = yield* paths
+export const registrationFile = Effect.fnUntraced(function* () {
+  const { file, legacyRegistrationFiles } = yield* paths
   yield* Effect.forEach(legacyRegistrationFiles, (legacy) => migrateRegistration(legacy, file))
+  return file
+})
+
+export const options = Effect.fnUntraced(function* (input: { readonly checkVersion?: boolean } = {}) {
+  // ACF: V2-82. A service a client starts writes its stderr to `output` (service-output.log).
+  const { output } = yield* paths
   return {
-    file,
+    file: yield* registrationFile(),
     version: input.checkVersion ? OPENCODE_VERSION : undefined,
     env: processEnv((yield* read()).env),
     command: [...selfCommand(), "serve", "--service"],
@@ -157,12 +168,19 @@ export const options = Effect.fnUntraced(function* (input: { readonly checkVersi
 export const read = Effect.fn("cli.service-config.read")(function* () {
   const { fs, configFile, legacyConfigFile } = yield* paths
   if (legacyConfigFile) yield* migrateConfig(legacyConfigFile, configFile)
-  const text = yield* fs.readFileString(configFile).pipe(Effect.option)
-  if (Option.isNone(text)) return {} as Info
-  const info = yield* decodeInfo(text.value).pipe(Effect.option)
-  if (Option.isSome(info)) return info.value
-  const legacy = decodeLegacy(text.value)
-  if (Option.isNone(legacy)) return {} as Info
+  const text = yield* fs.readFileString(configFile).pipe(
+    Effect.catchIf(
+      (error) => error.reason._tag === "NotFound",
+      () => Effect.undefined,
+    ),
+  )
+  if (text === undefined) return {} satisfies Info
+  const info = decodeInfo(text, { errors: "all" })
+  if (Result.isSuccess(info)) return info.success
+  const legacy = decodeLegacy(text)
+  if (Option.isNone(legacy)) {
+    return yield* new InvalidError({ path: configFile, issue: info.failure.message })
+  }
   // Repair the file in place so every reader sees the same route.
   const { remote: enabled, ...rest } = legacy.value
   const repaired: Info = enabled ? { ...rest, remote: { route: route() } } : rest
@@ -221,7 +239,7 @@ export const get = Effect.fn("cli.service-config.get")(function* (key?: string, 
     return JSON.stringify(safe.remote === undefined ? safe : { ...safe, remote: {} }, null, 2)
   }
   const selected = configKey(key)
-  if (selected !== "env" && name !== undefined) throw new Error(`Usage: opencode service get ${selected}`)
+  if (selected !== "env" && name !== undefined) throw refuse(new Error(`Usage: opencode service get ${selected}`))
   switch (selected) {
     case "disabled": {
       return String((yield* read()).disabled ?? false)
@@ -247,25 +265,25 @@ export const get = Effect.fn("cli.service-config.get")(function* (key?: string, 
       return name === undefined ? JSON.stringify(env, null, 2) : (env[name] ?? "")
     }
   }
-  throw new Error(`Unknown service config key: ${key}`)
 })
 
 export const set = Effect.fn("cli.service-config.set")(function* (key: string, value: string, nestedValue?: string) {
   const selected = configKey(key)
   if (selected !== "env" && nestedValue !== undefined)
-    throw new Error(`Usage: opencode service set ${selected} <value>`)
+    throw refuse(new Error(`Usage: opencode service set ${selected} <value>`))
   switch (selected) {
     case "disabled": {
-      if (value !== "true" && value !== "false") throw new Error("Disabled must be true or false")
+      if (value !== "true" && value !== "false") throw refuse(new Error("Disabled must be true or false"))
       if (value === "true") yield* Service.stop(yield* options())
       yield* write({ ...(yield* read()), disabled: value === "true" })
       return
     }
     case "remote": {
-      if (value !== "true" && value !== "false") throw new Error("Remote must be true or false")
+      if (value !== "true" && value !== "false") throw refuse(new Error("Remote must be true or false"))
+      const stopOptions = yield* options()
       // A tunnel that cannot be created leaves remote access off instead of a service that keeps retrying.
       if (value === "true") yield* RemoteTunnel.ensure()
-      yield* Service.stop(yield* options())
+      yield* Service.stop(stopOptions)
       if (value === "true") {
         yield* remote()
         return
@@ -280,7 +298,8 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
     }
     case "port": {
       const port = Number(value)
-      if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error("Port must be between 1 and 65535")
+      if (!Number.isInteger(port) || port < 1 || port > 65_535)
+        throw refuse(new Error("Port must be between 1 and 65535"))
       yield* Service.stop(yield* options())
       yield* write({ ...(yield* read()), port })
       return
@@ -291,7 +310,7 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
       return
     }
     case "env": {
-      if (nestedValue === undefined) throw new Error("Usage: opencode service set env <key> <value>")
+      if (nestedValue === undefined) throw refuse(new Error("Usage: opencode service set env <key> <value>"))
       yield* Service.stop(yield* options())
       const existing = yield* read()
       yield* write({ ...existing, env: { ...existing.env, [value]: nestedValue } })
@@ -305,7 +324,9 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
           return !url || (url.protocol !== "http:" && url.protocol !== "https:") || url.origin !== origin
         })
       )
-        throw new Error("CORS must be a comma-separated list of HTTP(S) origins without paths or trailing slashes")
+        throw refuse(
+          new Error("CORS must be a comma-separated list of HTTP(S) origins without paths or trailing slashes"),
+        )
       yield* Service.stop(yield* options())
       yield* write({ ...(yield* read()), cors })
       return
@@ -315,7 +336,7 @@ export const set = Effect.fn("cli.service-config.set")(function* (key: string, v
 
 export const unset = Effect.fn("cli.service-config.unset")(function* (key: string, name?: string) {
   const selected = configKey(key)
-  if (selected !== "env" && name !== undefined) throw new Error(`Usage: opencode service unset ${selected}`)
+  if (selected !== "env" && name !== undefined) throw refuse(new Error(`Usage: opencode service unset ${selected}`))
   switch (selected) {
     case "disabled": {
       const { disabled: _disabled, ...next } = yield* read()
@@ -346,7 +367,7 @@ export const unset = Effect.fn("cli.service-config.unset")(function* (key: strin
       return
     }
     case "env": {
-      if (name === undefined) throw new Error("Usage: opencode service unset env <key>")
+      if (name === undefined) throw refuse(new Error("Usage: opencode service unset env <key>"))
       yield* Service.stop(yield* options())
       const existing = yield* read()
       const { [name]: _removed, ...env } = existing.env ?? {}

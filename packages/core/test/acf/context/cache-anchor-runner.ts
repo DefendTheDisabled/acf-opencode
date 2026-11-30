@@ -1,21 +1,27 @@
 // CP-ocp-126 §3.9: native projection, primary preparation and attempt lifetime on the session-runner fixture.
 import { expect, spyOn } from "bun:test"
-import { CacheHint, Message, SystemPart, type LLMRequest } from "@opencode/ai/effect"
+import { CacheHint, LanguageModel, LLMEvent, Message, SystemPart, type LLMRequest } from "@opencode/ai/effect"
 import * as Anthropic from "@opencode/ai/providers/anthropic"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { LLMClient, type StreamOptions } from "@opencode/ai/route"
+import { TestLLM } from "@opencode/ai/testing"
 import { ContextCommit } from "@opencode/core/acf/context/commit"
 import { ContextOwners } from "@opencode/core/acf/context/owners"
 import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
 import type { Session } from "@opencode/core/session"
+import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionContentFilter } from "@opencode/core/session/content-filter"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionMessage } from "@opencode/core/session/message"
 import { MAX_STEPS_PROMPT } from "@opencode/core/session/runner/max-steps"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionSnapshot } from "@opencode/core/session/snapshot-coverage"
 import { SessionStore } from "@opencode/core/session/store"
+import { Tool } from "@opencode/core/tool"
 import type {
   FloorInput,
   FloorResult,
@@ -24,7 +30,9 @@ import type {
   Projection,
   Source,
 } from "@opencode/plugin/effect/acf-context"
-import { DateTime, Effect, Stream } from "effect"
+import type { SessionModelResolve } from "@opencode/plugin/effect/session"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { DateTime, Effect, Layer, Schema, Stream } from "effect"
 import { dynamicResponse, observe, type Call } from "../../../../ai/test/lib/http"
 import { sseEvents } from "../../../../ai/test/lib/sse"
 import type { RunScenario, Scenario } from "../../session-runner.test"
@@ -208,6 +216,142 @@ const tool = (callID: string, hosted = false): SessionMessage.AssistantTool => (
 const a = user("a", "Earlier target A")
 const b = user("b", "Earlier target B")
 const tail = "Current ordinary tail"
+
+// Use the real resolver layer and hook dispatcher for these manual compaction checks. Supply only the fixture
+// catalog/resolved models; the shared test's usual SessionRunnerModel mock doesn't invoke model-resolution hooks.
+const compactionRouting = Effect.fnUntraced(function* (s: Scenario, primaryAlias: boolean, fallbackAPI?: string) {
+  const agents = yield* Agent.Service
+  const hooks = yield* PluginHooks.Service
+  const models = yield* SessionRunnerModel.Service
+  const providerID = Provider.ID.make(s.currentModel.provider)
+  const ref = (id: string) => Model.Ref.make({ providerID, id: Model.ID.make(id) })
+  const base = ref(s.currentModel.id)
+  const primary = ref("manual-primary")
+  const fallback = ref("manual-fallback")
+  const other = ref("manual-compaction-route")
+  const unavailable = ref("manual-unavailable-compaction-route")
+  const route = { failFallback: false }
+  const info = (ref: Model.Ref) => ({
+    ...Model.Info.default(ref.providerID, ref.id),
+    modelID: ref.id === fallback.id && fallbackAPI ? Model.ID.make(fallbackAPI) : ref.id,
+  })
+  const catalog = [base, primary, fallback, other].map(info)
+  const resolved = (id: Model.ID, variant: Model.VariantID | undefined) => ({
+    ...SessionRunnerModel.resolved(
+      LanguageModel.update(s.currentModel, { id: id === fallback.id && fallbackAPI ? fallbackAPI : id }),
+      {
+        capabilities: { tools: true, input: ["text"], output: ["text"] },
+        cost: [],
+        limit: { context: id === fallback.id ? 20_000 : 200_000, output: 8_000 },
+        variant,
+      },
+    ),
+    ref: Model.Ref.make({ providerID, id, ...(variant === undefined ? {} : { variant }) }),
+  })
+  const seen: Array<Pick<SessionModelResolve, "kind" | "agent" | "model">> = []
+  yield* hooks.register("session", "experimental.model.resolve", (event) =>
+    Effect.sync(() => {
+      seen.push({ kind: event.kind, agent: event.agent, model: event.model })
+      if (route.failFallback && event.kind === "compaction") {
+        if (event.model.id === fallback.id) event.model = unavailable
+        else if (event.model.id === base.id) event.model = primary
+        return
+      }
+      if (event.kind === "compaction" && (event.model.id === base.id || event.model.id === primary.id))
+        event.model = other
+      else if (primaryAlias && event.kind === "primary" && event.model.id === base.id) event.model = primary
+    }),
+  )
+  const native = yield* SessionRunnerModel.Service.pipe(
+    Effect.provide(
+      LayerNode.compile(SessionRunnerModel.node, {
+        replacements: [
+          Agent.node.replace(Layer.succeed(Agent.Service, agents)),
+          PluginHooks.node.replace(Layer.succeed(PluginHooks.Service, hooks)),
+          ModelResolver.node.replace(
+            Layer.mock(ModelResolver.Service, {
+              fallback: () => Effect.succeed(info(base)),
+              resolveModel: (info, variant) => Effect.succeed(resolved(info.id, variant)),
+              resolve: (ref) =>
+                Effect.succeed(ref && ref.id !== unavailable.id ? resolved(ref.id, ref.variant) : undefined),
+            }),
+          ),
+        ],
+      }),
+    ),
+  )
+  // Layer.mock returns a Proxy; replace the method the fixture actually reads, not a spy on the Proxy.
+  const original = models.resolve
+  const resolve: SessionRunnerModel.Interface["resolve"] = (session, _available, request) =>
+    native.resolve(session, () => Effect.succeed(catalog), request)
+  Object.assign(models, { resolve })
+  yield* Effect.addFinalizer(() => Effect.sync(() => void Object.assign(models, { resolve: original })))
+  return { base, primary, fallback, other, unavailable, route, seen }
+})
+
+const configureCompactionFallback = Effect.fnUntraced(function* (primary: Model.Ref, fallback: Model.Ref) {
+  const filter = yield* SessionContentFilter.Service
+  yield* filter.transform((editor) =>
+    editor.configure({
+      models: { [`${primary.providerID}/${primary.id}`]: `${fallback.providerID}/${fallback.id}` },
+      repeat: 1,
+    }),
+  )
+})
+
+const activateCompactionFallback = Effect.fnUntraced(function* (
+  s: Scenario,
+  sessionID: Session.ID,
+  fallbackAPI?: string,
+) {
+  const routing = yield* compactionRouting(s, true, fallbackAPI)
+  yield* configureCompactionFallback(routing.primary, routing.fallback)
+  const context = yield* SessionContext.Service
+  const selected = yield* context.select(sessionID)
+  const serving = yield* context.serving(selected.session)
+  expect(routing.seen).toContainEqual({ kind: "primary", agent: Agent.defaultID, model: routing.base })
+  expect(serving.selected.ref).toEqual(routing.primary)
+  expect(serving.plan?.resolved?.ref).toEqual(routing.fallback)
+  for (const attempt of [1, 2]) {
+    const id = `fixture-refusal-${attempt}`
+    yield* s.llm.push(
+      TestLLM.complete(
+        { reason: { normalized: "content-filter" } },
+        LLMEvent.textStart({ id }),
+        LLMEvent.textDelta({ id, text: "Discarded fixture output" }),
+        LLMEvent.textEnd({ id }),
+      ),
+      TestLLM.text("Answer on fallback", `fallback-${attempt}`),
+    )
+    yield* s.runPrompt(`Fixture request ${attempt}`)
+  }
+  expect(s.requests.map((request) => String(request.model.id))).toEqual([
+    routing.primary.id,
+    fallbackAPI ?? routing.fallback.id,
+    routing.primary.id,
+    fallbackAPI ?? routing.fallback.id,
+  ])
+  expect((yield* context.resolveServing(selected.session)).ref).toEqual(routing.fallback)
+  routing.seen.length = 0
+  return routing
+})
+
+const manualCompaction = Effect.fnUntraced(function* (s: Scenario, sessionID: Session.ID) {
+  const agents = yield* Agent.Service
+  expect((yield* agents.resolve("compaction", { unfiltered: true }))?.model).toBeUndefined()
+  const before = s.requests.length
+  yield* s.session.compact({ sessionID })
+  yield* s.llm.push(TestLLM.text("## Objective\n- Retained fixture context", "manual-compaction"))
+  yield* s.resume
+  const requests = s.requests.slice(before)
+  expect(requests).toHaveLength(1)
+  expect(requests[0]?.messages.at(-1)).toMatchObject({
+    role: "user",
+    requestOnly: true,
+    content: [Message.text(SessionCompaction.buildPrompt(false))],
+  })
+  return String(requests[0]!.model.id)
+})
 
 export const registerCacheAnchorTests = ({ scenario, sessionID }: { scenario: RunScenario; sessionID: Session.ID }) => {
   const seed = (...rows: SessionMessage.Info[]) =>
@@ -809,5 +953,94 @@ export const registerCacheAnchorTests = ({ scenario, sessionID }: { scenario: Ru
     ).toEqual([a.text, settled, b.text, "Most recent settled answer", tail])
     carrier(run.attempts[0]!, undefined)
     enforceLayout(run.calls[0]!, tail)
+  })
+
+  scenario("CP053 manual compaction lets the operation-kind hook select the model", function* (s) {
+    const routing = yield* compactionRouting(s, false)
+    yield* s.llm.push(TestLLM.text("Retain this answer", "ordinary-answer"))
+    yield* s.runPrompt("Record ordinary context")
+    expect(s.requests.map((request) => String(request.model.id))).toEqual([routing.base.id])
+    routing.seen.length = 0
+
+    const writer = yield* manualCompaction(s, sessionID)
+    expect(routing.seen.filter((event) => event.kind === "compaction")).toEqual([
+      { kind: "compaction", agent: Agent.defaultID, model: routing.base },
+    ])
+    expect(writer).toBe(routing.other.id)
+  })
+
+  scenario("CP053 manual compaction ignores a configured but inactive fallback", function* (s) {
+    const routing = yield* compactionRouting(s, true)
+    yield* configureCompactionFallback(routing.primary, routing.fallback)
+    yield* s.llm.push(TestLLM.text("Retain this answer", "no-refusal-answer"))
+    yield* s.runPrompt("Record context without a refusal")
+    expect(s.requests.map((request) => String(request.model.id))).toEqual([routing.primary.id])
+
+    const context = yield* SessionContext.Service
+    const selected = yield* context.select(sessionID)
+    const serving = yield* context.serving(selected.session)
+    expect(serving.plan?.resolved?.ref).toEqual(routing.fallback)
+    expect(serving.served.ref).toEqual(routing.primary)
+
+    const writer = yield* manualCompaction(s, sessionID)
+    expect(writer).toBe(routing.other.id)
+  })
+
+  scenario("CP053 manual compaction retains the active fallback across operation-kind routing", function* (s) {
+    const routing = yield* activateCompactionFallback(s, sessionID)
+    const writer = yield* manualCompaction(s, sessionID)
+    // A compaction-first episode check would see the different ID `other`, not the recorded primary ID, and lose F.
+    expect(routing.seen.filter((event) => event.kind === "compaction")).toEqual([
+      { kind: "compaction", agent: Agent.defaultID, model: routing.fallback },
+    ])
+    expect(writer).toBe(routing.fallback.id)
+  })
+
+  scenario("CP053 manual compaction never sends to the refusing primary after a fallback route failure", function* (s) {
+    const routing = yield* activateCompactionFallback(s, sessionID)
+    const agents = yield* Agent.Service
+    expect((yield* agents.resolve("compaction", { unfiltered: true }))?.model).toBeUndefined()
+    routing.route.failFallback = true
+    const before = s.requests.length
+    const compaction = yield* s.session.compact({ sessionID })
+    yield* s.llm.push(TestLLM.text("## Objective\n- An unexpected primary request", "unexpected-primary"))
+    yield* s.resume
+
+    expect(s.requests.slice(before).map((request) => String(request.model.id))).toEqual([])
+    expect(routing.seen.filter((event) => event.kind === "compaction")).toEqual([
+      { kind: "compaction", agent: Agent.defaultID, model: routing.fallback },
+    ])
+    expect((yield* s.messages).find((message) => message.id === compaction.id)).toMatchObject({
+      type: "compaction",
+      status: "failed",
+      reason: "manual",
+      error: {
+        type: "provider.no-route",
+        message: `Model unavailable: ${routing.unavailable.providerID}/${routing.unavailable.id}`,
+      },
+    })
+  })
+
+  scenario("CP053 serving fallback uses its actual API model for editing tools", function* (s) {
+    const registry = yield* Tool.Service
+    const edits = ["edit", "patch", "write"]
+    yield* registry.transform((editor) => {
+      for (const name of edits) {
+        editor.add({
+          name,
+          options: { codemode: false, permission: "edit" },
+          description: `Fixture ${name}`,
+          input: Schema.Struct({}),
+          output: Schema.Struct({}),
+          execute: () => Effect.die(`Unexpected execution: ${name}`),
+        })
+      }
+    })
+    // The provider sends a GPT API ID for a neutral catalog alias. The primary uses the non-GPT edit/write tools.
+    const routing = yield* activateCompactionFallback(s, sessionID, "gpt-5-edit-policy-fixture")
+    expect(String(routing.fallback.id)).toBe("manual-fallback")
+    expect(
+      s.requests.map((request) => request.tools.filter((tool) => edits.includes(tool.name)).map((tool) => tool.name)),
+    ).toEqual([["edit", "write"], ["patch"], ["edit", "write"], ["patch"]])
   })
 }

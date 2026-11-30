@@ -1,15 +1,27 @@
 /**
  * No-owner compaction differential: CP-ocp-097 §17.8 "No owner, byte-equal".
  *
- * With no context-management plugin registered, every compaction path is upstream's, byte for byte: the provider
- * request bytes and the stored rows (including the compaction row) match the pre-Part-2 build, apart from the one
- * upstream change below. The same holds with an unrelated plugin that failed, is still pending, or was dropped by the
- * config scan.
+ * With no context-management plugin registered, every compaction path is upstream's: the provider request bytes and
+ * the stored rows (including the compaction row) are what upstream v2.4.3 produces, apart from the ACF deltas listed
+ * below. The same holds with an unrelated plugin that failed, is still pending, or was dropped by the config scan.
  *
- * `no-owner-compaction.golden.json` holds what the pre-Part-2 build (4aebc2f739a7dfadacd7243778ebb47e0e1b31bf)
- * produced for each scenario below, with that change applied. The file as first added (0fd6958791) used only APIs
- * that build already has, so it ran unchanged there and on the Part 2 candidate, and each build was held to the same
- * bytes.
+ * `no-owner-compaction.golden.json` holds what the v2.4.3 merge build produced for each scenario below. It was
+ * accepted against two references, with every difference classified and the classification independently reviewed:
+ * - Upstream v2.4.3 (4e517ca498), running this file there (its retry-settings node removed; the Q-AT cases do not
+ *   apply). Only these ACF deltas differ, each with the content-length it moves:
+ *   - the harness line naming background-result, subagent and shell notices, in place of upstream's
+ *     background-result line (#64971);
+ *   - the `<system-update>` harness line also naming `<system-reminder>` blocks, the older form (21b6be1acd);
+ *   - on Anthropic summary requests, the cache marker on the last history message rather than on the summary
+ *     instruction, which is request-only (CP-ocp-074 K1, V2-13);
+ *   - `_acf_message_update` rows, the S14 change log (V2-26).
+ * - The previous golden, recorded at b38510de75. Only the `<system-reminder>` clause differs (21b6be1acd): +50 bytes
+ *   of system text and content-length in each of the 13 requests, no other field and no stored row. The golden before
+ *   that one (the pre-Part-2 build 4aebc2f739 with upstream #64544 ported) differed only by upstream v2.4.3 changes:
+ *   `<system-update>` in the harness lines (#65034); the background-result line (#64971, as reworded above); the
+ *   worktree hint only when a session-move tool is available (#64515, #65080), so absent from these tool-less
+ *   requests, and the cache marker then on the last remaining system block; no `metadata` on stored native-window
+ *   messages (#61018); an overflow summary sent as a text transcript (#61015).
  *
  * Compared, per scenario: every request to the model hosts (method, url, every header but the per-request trace
  * headers, and the exact body text), and every row of every non-empty table except `migration` and `project`, with
@@ -21,14 +33,10 @@
  * ids are random. The `plugins/` entries run the production plugin graph, so their request bytes include the builtin
  * plugins' system-prompt text and move if that text is edited on purpose.
  *
- * Regenerating the golden is for the pre-change build only, with the port below applied to it: replace the file with
- * `{}`, run 0fd6958791's version of this file there (later additions, such as Q-AT's in f80f7511b6, may not run on
- * that build), and copy the block printed between `NO-OWNER GOLDEN BEGIN` and `NO-OWNER GOLDEN END`.
- *
- * The one upstream change: with the port of upstream de291ab7b1 (#64544), the five OpenAI Responses requests
- * (`native-trigger-*`, `native-endpoint-manual`) carry the system prompt as a leading developer input item instead of
- * `instructions`, and their content-length follows. Those ten values were updated to exactly that; every other byte
- * is the pre-Part-2 build's.
+ * Regenerating the golden: replace the file with `{}`, run this file, and copy the block printed between
+ * `NO-OWNER GOLDEN BEGIN` and `NO-OWNER GOLDEN END`. The new file counts only once every difference from the previous
+ * golden, and from the same file run on the upstream release the build is based on, is classified as an upstream
+ * change or a deliberate ACF delta and that classification has been reviewed independently.
  */
 import { afterAll, expect, test } from "bun:test"
 import { LanguageModel } from "@opencode/ai/effect"
@@ -282,6 +290,8 @@ const plugged = (entries: Entry[], hang: boolean) =>
           update: (name) =>
             Effect.fail(new Npm.InstallFailedError({ add: [name], dir: "", cause: new Error("unexpected update") })),
           which: () => Effect.undefined,
+          follows: () => Effect.succeed(false),
+          reject: () => Effect.succeed(false),
         }),
       )
       return AppNodeBuilder.build(
@@ -553,7 +563,7 @@ const precomputed = Effect.gen(function* () {
   const session = yield* seed(messages)
   const bus = yield* Bus.Service
   const compaction = yield* SessionCompaction.Service
-  yield* compaction.transform((editor) => editor.configure({ precompute: true }))
+  yield* compaction.transform((editor) => editor.configure({ background: true }))
   const first = loaded(summary, session, messages.slice(0, 5))
   const billed = yield* bus
     .subscribe(SessionEvent.UsageRecorded)
@@ -577,7 +587,7 @@ const nativePrecompute = Effect.gen(function* () {
   const messages = conversation(trigger, 150_000)
   const session = yield* seed(messages)
   const compaction = yield* SessionCompaction.Service
-  yield* compaction.transform((editor) => editor.configure({ precompute: true }))
+  yield* compaction.transform((editor) => editor.configure({ background: true }))
   const context = loaded(trigger, session, messages)
   yield* compaction.precompute(Effect.succeed(context), SessionCompaction.estimatePrompt(context))
   expect(wire.calls).toHaveLength(0)

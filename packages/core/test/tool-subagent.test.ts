@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
-import { LanguageModel } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel, LLMEvent } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
 import { TestLLM } from "@opencode/ai/testing"
 import path from "path"
@@ -38,7 +38,7 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Permission } from "@opencode/core/permission"
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { Tool } from "@opencode/core/tool"
-import { tmpdir } from "./fixture/tmpdir"
+import { tmpdir, tmpdirScoped } from "./fixture/tmpdir"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { testEffect } from "./lib/effect"
@@ -154,28 +154,34 @@ const productionIt = testEffect(AppNodeBuilder.build(nodes, replacements))
 const it = testEffect(
   AppNodeBuilder.build(nodes, [...replacements, PluginSupervisor.node.replace(subagentPluginSupervisor)]),
 )
+// Upstream's shape: the test LLM layer is merged in as well, so a test can script or gate the child's model calls.
+const completionLLM = TestLLM.testLayer({ fallback: TestLLM.text(childText, "completion") })
 const completionIt = testEffect(
-  AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node, KV.node]), [
-    Global.node.replace(tempGlobalLayer),
-    offlineModels,
-    PluginSupervisor.node.replace(subagentPluginSupervisor),
-    LayerNodePlatform.llmClient.replace(TestLLM.testLayer({ fallback: TestLLM.text(childText, "completion") })),
-    SessionRunnerModel.node.replace(
-      Layer.succeed(SessionRunnerModel.Service, {
-        resolve: () =>
-          Effect.succeed(
-            SessionRunnerModel.resolved(
-              LanguageModel.make({ id: "child", provider: "test", route: OpenAIChat.route }),
-              {
-                capabilities: { tools: true, input: ["text"], output: ["text"] },
-                cost: [],
-                limit: { context: 200_000, output: 32_000 },
-              },
+  Layer.merge(
+    completionLLM,
+    AppNodeBuilder.build(LayerNode.group([nodes, SessionRestart.node, KV.node]), [
+      Global.node.replace(tempGlobalLayer),
+      offlineModels,
+      PluginSupervisor.node.replace(subagentPluginSupervisor),
+      LayerNodePlatform.llmClient.replace(completionLLM),
+      SessionRunnerModel.node.replace(
+        Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+          resolve: () =>
+            Effect.succeed(
+              SessionRunnerModel.resolved(
+                LanguageModel.make({ id: "child", provider: "test", route: OpenAIChat.route }),
+                {
+                  capabilities: { tools: true, input: ["text"], output: ["text"] },
+                  cost: [],
+                  limit: { context: 200_000, output: 32_000 },
+                },
+              ),
             ),
-          ),
-      }),
-    ),
-  ]),
+        }),
+      ),
+    ]),
+  ),
 )
 
 const withSubagent = (location: Location.Ref) =>
@@ -218,6 +224,8 @@ const withSubagent = (location: Location.Ref) =>
   })
 
 describe("SubagentTool", () => {
+  // ACF: V2-17. One completion per background run, delivered by SubagentJob and replayed once after a restart;
+  // upstream reports at every child idle.
   completionIt.live("admits one durable completion across live delivery and restart replay", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -381,6 +389,7 @@ describe("SubagentTool", () => {
     ),
   )
 
+  // ACF: V2-4. A nested call defaults to the foreground and returns the child's answer; upstream always backgrounds it.
   it.live("allows nested subagents up to the configured depth", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -425,6 +434,7 @@ describe("SubagentTool", () => {
     ),
   )
 
+  // ACF: V2-4/V2-17. The blocking call upstream #63382 removed is ACF's default; it returns the final answer.
   it.live("runs a foreground child session and returns the final assistant text", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -549,6 +559,8 @@ describe("SubagentTool", () => {
     ),
   )
 
+  // ACF: V2-4. A continuation runs in the foreground by default (this checks the no-new-text case); upstream's
+  // continues in the background and reports at idle.
   it.live("continues an existing child session", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -612,6 +624,8 @@ describe("SubagentTool", () => {
     ),
   )
 
+  // ACF: V2-17. A follow-up joins the running background generation: an answer finished before it is sent at once
+  // (DD-2 B), and the run's last answer with its completion; upstream reports at every child idle.
   it.live("steers a running child session in the background", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -930,6 +944,7 @@ describe("SubagentTool", () => {
     ),
   )
 
+  // ACF: V2-17. One notice when the background run completes (promoted by hand here), not one per child idle.
   it.live("notifies once when background work completes", () =>
     Effect.acquireRelease(
       Effect.promise(() => tmpdir()),
@@ -996,5 +1011,141 @@ describe("SubagentTool", () => {
         }),
       ),
     ),
+  )
+})
+
+/** A parent with the subagent tool registered, its child calls, and every subagent notice it received. */
+const asyncFixture = () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped()
+    const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+    const sessions = yield* Session.Service
+    const jobs = yield* Job.Service
+    const parent = yield* sessions.create({ location, model: parentModel })
+    yield* withSubagent(parent.location)
+    const locations = yield* LocationServiceMap.Service
+    const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+    const call = (id: string, input: Record<string, unknown> = {}) =>
+      executeTool(registry, {
+        sessionID: parent.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call" as const,
+          id,
+          name: SubagentTool.name,
+          input: { agent: "reviewer", description: "review", prompt: "review this", ...input },
+        },
+      }).pipe(Effect.timeout("2 seconds"))
+    // A notice is either still queued or already delivered to the parent; count both.
+    const notices = Effect.gen(function* () {
+      const pending = (yield* sessions.inbox(parent.id)).flatMap((item) =>
+        item.type === "synthetic" ? [{ text: item.payload.text, metadata: item.payload.metadata }] : [],
+      )
+      const delivered = (yield* sessions.context(parent.id)).flatMap((message) =>
+        message.type === "synthetic" ? [{ text: message.text, metadata: message.metadata }] : [],
+      )
+      return [...pending, ...delivered].filter((notice) => notice.metadata?.["source"] === "subagent")
+    })
+    // Every background record is settled and acknowledged, and neither session is still running.
+    const settle = (childID: Session.ID) =>
+      Effect.gen(function* () {
+        yield* jobs.pendingBackground.pipe(Effect.repeat({ until: (pending) => pending.length === 0 }))
+        yield* sessions.wait(childID)
+        yield* sessions.wait(parent.id)
+      }).pipe(Effect.timeout("5 seconds"))
+    return { parent, sessions, jobs, call, notices, settle }
+  })
+
+// ACF: V2-17. Upstream's async-delegation cases (#63382/#63209), carried onto ACF's machinery: the run is launched
+// explicitly async (`background: true`, the delegation plugin's `async`), follow-ups join the running run, and the
+// caller gets the run's final answer once, in ACF's `<subagent>` envelope, when it ends; upstream reports at every idle.
+describe("SubagentTool async runs (upstream cases on ACF's machinery)", () => {
+  // ACF: upstream expects one report here. Under ACF the reply written before the joined follow-ups were read is
+  // delivered at once, marked as an earlier reply (Track E's immediate earlier replies), then the run's final answer
+  // once at its end: two notices, in that order, neither before the run answers.
+  completionIt.live("follow-ups to a running async child return at once; earlier reply, then final, once each", () =>
+    Effect.gen(function* () {
+      const fixture = yield* asyncFixture()
+      const llm = yield* TestLLM.Test
+      yield* llm.push(TestLLM.text("EARLIER-ANSWER", "earlier"))
+      const gate = yield* llm.gate()
+
+      const launched = yield* fixture.call("call-launch", { background: true })
+      const childID = outputSessionID(launched.metadata)
+      yield* gate.started
+      // ACF: CP-ocp-065 S1. A follow-up joins the running run whatever its own mode, with a supplemental receipt.
+      const steered = yield* fixture.call("call-steer", { sessionID: childID })
+      const followed = yield* fixture.call("call-steer-again", { sessionID: childID, background: true })
+      expect(launched.metadata).toMatchObject({ sessionID: childID, status: "running", receipt: "started" })
+      ;[steered, followed].forEach((result) =>
+        expect(result.metadata).toMatchObject({ sessionID: childID, status: "running", receipt: "joined-async" }),
+      )
+      // Nothing reaches the caller while the run is still working.
+      expect(yield* fixture.notices).toEqual([])
+
+      yield* gate.release
+      yield* fixture.settle(childID)
+      const notices = yield* fixture.notices
+      expect(notices).toHaveLength(2)
+      const [earlier, final] = notices
+      expect(earlier?.text).toContain(`<subagent sessionID="${childID}" state="completed"`)
+      expect(earlier?.text).toContain("Reply written before your follow-up was read.")
+      expect(earlier?.text).toContain("EARLIER-ANSWER")
+      expect(earlier?.metadata?.["reply"]).toEqual(expect.any(String))
+      expect(final?.text).toContain(`<subagent sessionID="${childID}" state="completed"`)
+      expect(final?.text).toContain(childText)
+      expect(final?.text).not.toContain("EARLIER-ANSWER")
+      expect(final?.text).not.toContain("Reply written before your follow-up was read.")
+      expect(final?.metadata?.["reply"]).toBeUndefined()
+      expect(yield* fixture.jobs.pendingBackground).toEqual([])
+    }),
+  )
+
+  completionIt.live("a continued idle child's new run reports its own answer, never the earlier one", () =>
+    Effect.gen(function* () {
+      const fixture = yield* asyncFixture()
+      const llm = yield* TestLLM.Test
+      yield* llm.push(TestLLM.text("first answer", "first"))
+
+      const first = yield* fixture.call("call-first", { background: true })
+      const childID = outputSessionID(first.metadata)
+      yield* fixture.settle(childID)
+      const firstReports = yield* fixture.notices
+      expect(firstReports).toHaveLength(1)
+      expect(firstReports[0]?.text).toContain("first answer")
+
+      // ACF: the child is idle, so the follow-up starts a new run (not a join) with its own receipt.
+      const second = yield* fixture.call("call-second", { sessionID: childID, background: true })
+      expect(second.metadata).toMatchObject({ sessionID: childID, status: "running", receipt: "started" })
+      yield* fixture.settle(childID)
+
+      const reports = yield* fixture.notices
+      expect(reports).toHaveLength(2)
+      expect(reports[1]?.text).toContain(childText)
+      expect(reports[1]?.text).not.toContain("first answer")
+    }),
+  )
+
+  completionIt.live("an async child's runner failure reaches the caller once, as a failure", () =>
+    Effect.gen(function* () {
+      const fixture = yield* asyncFixture()
+      const llm = yield* TestLLM.Test
+      yield* llm.push(
+        TestLLM.failAfter(
+          new AIError({ reason: new InvalidRequestError({ message: "provider exploded" }) }),
+          LLMEvent.textStart({ id: "failed" }),
+        ),
+      )
+
+      const launched = yield* fixture.call("call-failing-child", { description: "fail review", background: true })
+      const childID = outputSessionID(launched.metadata)
+      expect(launched.metadata).toMatchObject({ sessionID: childID, status: "running", receipt: "started" })
+      yield* fixture.settle(childID)
+
+      const reports = yield* fixture.notices
+      expect(reports).toHaveLength(1)
+      expect(reports[0]?.text).toContain(`<subagent sessionID="${childID}" state="error"`)
+      expect(reports[0]?.text).toContain("provider exploded")
+    }),
   )
 })

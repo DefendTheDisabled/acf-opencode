@@ -6,6 +6,7 @@ import { Bus } from "../../bus.js"
 import { Config } from "../../config.js"
 import { Credential } from "../../credential.js"
 import { ManagedPolicy } from "../../managed-policy.js"
+import { Permission } from "../../permission.js"
 import { State } from "../../state.js"
 import { Wildcard } from "../../util/wildcard.js"
 import { WebSearch } from "../../websearch.js"
@@ -76,7 +77,11 @@ export const Plugin = define({
     yield* websearch.transform((editor) => {
       const statements = policies()
       for (const provider of editor.list()) {
-        if (integrationDenied(statements, provider.id)) editor.remove(provider.id)
+        if (
+          ManagedPolicy.decision(statements, "websearch.use", provider.id) === "deny" ||
+          integrationDenied(statements, provider.id)
+        )
+          editor.remove(provider.id)
       }
     })
     yield* ctx.mcp.transform((servers) => {
@@ -93,15 +98,7 @@ export const Plugin = define({
     })
     yield* ctx.permission.hook("evaluate", (event) =>
       Effect.sync(() => {
-        const statements = policies()
-        const denied = event.resources
-          .map((resource) =>
-            statements.findLast(
-              (policy) =>
-                policy.action === "tool.use" && Wildcard.match(`${event.action}:${resource}`, policy.resource),
-            ),
-          )
-          .find((policy) => policy?.effect === "deny")
+        const denied = denying(policies(), event.action, event.resources)
         if (!denied) return
         event.effect = "deny"
         event.message = denied.message
@@ -109,3 +106,30 @@ export const Plugin = define({
     )
   }),
 })
+
+/**
+ * The managed `tool.use` statement that denies `action` on one of `resources`: for each resource, the last statement
+ * matching `action:resource`, when it is a Deny. ACF: where file rules fold case (Permission.ignoresCase: file rules on
+ * macOS, a Windows machine's paths), the last case-sensitive match and the last folded match are each taken, and
+ * either one's Deny denies, as PermissionPolicy.evaluate takes the stricter of its two evaluations. So a later Allow
+ * that differs only in case can't undo a Deny (B matched case-sensitively everywhere but Windows), while a later Allow
+ * for the same spelling still does. On Windows both passes fold, as at B.
+ */
+export function denying<Statement extends { readonly action: string; readonly resource: string; readonly effect: string }>(
+  statements: readonly Statement[],
+  action: string,
+  resources: readonly string[],
+) {
+  // ACF: a statement written under an old exact media action name (`experimental_image_generate:*`) applies to the
+  // renamed tool, as native rules do (PermissionPolicy.fromRules); order, scope and message are kept.
+  const uses = statements.map((policy) => Permission.Policy.renamedUse(policy.resource))
+  const last = (resource: string, fold: boolean) =>
+    statements.findLast(
+      (policy, index) => policy.action === "tool.use" && Wildcard.match(`${action}:${resource}`, uses[index]!, fold),
+    )
+  return resources
+    .flatMap((resource) =>
+      Permission.ignoresCase(action, resource) ? [last(resource, false), last(resource, true)] : [last(resource, false)],
+    )
+    .find((policy) => policy?.effect === "deny")
+}

@@ -4,7 +4,6 @@ import { SessionTurn } from "@opencode/util/session-turn"
 import { userOnly } from "@opencode/plugin/effect/acf-context"
 import { V1History } from "../../core/test/fixture/v1-history"
 import type { SessionMessageInfo } from "@opencode/client/promise"
-import { Timeline } from "../../session-ui/src/timeline/projection"
 import { createSession, sessionHistory } from "../src/mini/session.shared"
 import { reduceSessionRows } from "../src/routes/session/rows"
 import { createAppFixture } from "./fixture/app"
@@ -70,11 +69,6 @@ describe("imported v1 history in the full TUI", () => {
       ["msg_typed", "user"],
       ["msg_ignored", "synthetic"],
     ])
-    expect(
-      Timeline.constructSessionMessageRows(messages, true, { type: "idle" }).rows.filter(
-        (row) => row._tag === "UserMessage",
-      ),
-    ).toHaveLength(1)
     const mini = createSession(messages)
     expect(mini.turns).toHaveLength(1)
     expect(sessionHistory(mini)).toHaveLength(1)

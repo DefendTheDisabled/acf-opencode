@@ -252,6 +252,7 @@ export async function createRuntimeLifecycle(input: LifecycleInput): Promise<Lif
     onModelSelect: input.onModelSelect,
     onVariantSelect: input.onVariantSelect,
     onInterrupt: input.onInterrupt,
+    // ACF: forward the action to convert a blocking subagent to async.
     onBackground: input.onBackground,
     onQueuedPromptAction: input.onQueuedPromptAction,
     onEditorOpen: async ({ value }) => {

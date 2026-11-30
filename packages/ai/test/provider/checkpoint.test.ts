@@ -1,7 +1,7 @@
 import { expect, spyOn } from "bun:test"
 import { Effect, Stream } from "effect"
 import { HttpClientRequest } from "effect/http"
-import { ai, LLMClient, LLMRequest } from "../../src/effect.js"
+import { ai, LLMClient } from "../../src/effect.js"
 import { Azure, OpenAI } from "../../src/providers.js"
 import { Route, type StreamOptions, type TriggerCompactOptions } from "../../src/route/client.js"
 import { testEffect } from "../lib/effect.js"
@@ -88,7 +88,7 @@ testEffect(
       expect(new URL(request.url).searchParams.get("trace")).toBe("request")
       expect(request.headers.authorization).toBe("Bearer fixture")
       expect(request.headers["chatgpt-account-id"]).toBe("fixture-account")
-      expect(request.headers["x-codex-beta-features"]).toBe("remote_compaction_v2")
+      expect(request.headers["x-beta-features"]).toBe("remote_compaction_v2")
       const body = JSON.parse(text)
       expect(body).toMatchObject({
         model: "fixture",
@@ -152,8 +152,8 @@ testEffect(
         maxToolCalls: 1,
         textVerbosity: "low",
       },
+      headers: { "chatgpt-account-id": "fixture-account", "x-beta-features": "remote_compaction_v2" },
       http: {
-        headers: { "chatgpt-account-id": "fixture-account", "x-codex-beta-features": "remote_compaction_v2" },
         query: { trace: "request" },
         body: {
           service_tier: "priority",
@@ -165,7 +165,10 @@ testEffect(
         },
       },
     })
-    const original = LLMRequest.input(input)
+    // The model contains route functions; snapshot the request data without sharing its nested objects.
+    const model = input.model
+    const snapshot = () => JSON.stringify({ ...input, model: undefined })
+    const original = snapshot()
     const result = yield* ai.compact(input, {
       ...trigger,
       http: (request, next) => {
@@ -186,7 +189,8 @@ testEffect(
       totalTokens: 105,
       cacheReadInputTokens: 40,
     })
-    expect(LLMRequest.input(input)).toEqual(original)
+    expect(snapshot()).toBe(original)
+    expect(input.model).toBe(model)
     expect(calls).toEqual(["http"])
   }),
 )
@@ -228,7 +232,7 @@ testEffect(
     ai.request({
       model: OpenAI.configure({ apiKey: "fixture" }).responses("gpt-5.5"),
       prompt: "Hello.",
-      generation: { maxTokens: 20_000 },
+      maxTokens: 20_000,
       providerOptions: { textVerbosity: "low" },
       http: { body: { text: { verbosity: "high", format: { type: "json_object" } } } },
     }),
@@ -253,7 +257,7 @@ testEffect(
         ai.request({
           model: OpenAI.configure({ apiKey: "fixture" }).responses("gpt-5.5"),
           prompt: "Hello.",
-          generation: { maxTokens: 128 },
+          maxTokens: 128,
         }),
         trigger,
       )
@@ -337,7 +341,7 @@ for (const body of [{ input: [] }, { previous_response_id: "stale" }, { stream: 
     `rejects caller-supplied ${Object.keys(body)[0]} before sending trigger`,
     () =>
       Effect.gen(function* () {
-        const error = yield* ai.compact(LLMRequest.update(request, { http: { body } }), trigger).pipe(Effect.flip)
+        const error = yield* ai.compact({ ...request, http: { body } }, trigger).pipe(Effect.flip)
         expect(error.reason._tag).toBe("InvalidRequest")
       }),
   )
@@ -348,7 +352,10 @@ testEffect(dynamicResponse(() => Effect.die("Must reject before sending"))).effe
   () =>
     Effect.gen(function* () {
       const client = yield* LLMClient.Service
-      const unsupported = ai.request({ model: Azure.configure({ resourceName: "fixture" }).responses("fixture") })
+      const unsupported = ai.request({
+        model: Azure.configure({ resourceName: "fixture" }).responses("fixture"),
+        prompt: "Hello",
+      })
       expect(ai.canCompact(unsupported)).toBe(true)
       expect(ai.canCompact(unsupported, trigger)).toBe(false)
       // @ts-expect-error Exercise untyped consumers; the service must reject before sending.

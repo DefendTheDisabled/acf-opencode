@@ -131,8 +131,6 @@ function absent(source: PermissionPresentationInput, result: Presented): Present
     ...result,
     lines: [
       ...result.lines,
-      // An edit's body is its first file's diff; the request's other files are listed, not drawn.
-      ...(action === "edit" && others.length > 0 ? ["Also changes (diff not shown):"] : []),
       ...others,
       ...(carried.reason ? [carried.reason] : []),
       ...carried.rows.map((row) => `${row.label}: ${row.value}`),
@@ -155,15 +153,21 @@ function present(source: PermissionPresentationInput, formatPath: (value: string
   if (action === "edit") {
     const file = text(input.path) || resources[0] || ""
     const first = dict(Array.isArray(metadata.files) ? metadata.files[0] : undefined)
-    const diff = text(first.patch) || text(first.diff) || text(metadata.diff) || undefined
+    const preview = text(first.patch) || text(first.diff)
+    const diff = preview || text(metadata.diff) || undefined
+    // ACF: truthful consent needs every requested file, even when the call is loaded and only its first diff is shown.
+    // The request carries the full scope (e.g. both names in a rename); tool or diff metadata can name fewer files.
+    const others = resources.length > 1 ? resources.filter((item) => item !== file) : []
     return {
       icon: "→",
       title: `Edit ${formatPath(file)}`,
-      lines: [],
+      lines: others.length
+        ? [preview ? "Also changes (diff not shown):" : "Also changes:", ...others.map((item) => `- ${item}`)]
+        : [],
       diff,
       patch: diff ? undefined : text(input.patchText) || undefined,
       file,
-      shown: [file],
+      shown: [file, ...others],
     }
   }
 

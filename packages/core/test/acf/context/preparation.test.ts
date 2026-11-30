@@ -1,6 +1,6 @@
 import { expect } from "bun:test"
 import { Effect, Fiber, Option, Stream } from "effect"
-import { LLMRequest } from "@opencode/ai/effect"
+import type { LLMRequest } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { TestClock, TestConsole } from "effect/testing"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core"
@@ -91,12 +91,12 @@ it.effect(
         .subscribe(ContextFigure.Updated)
         .pipe(Stream.take(cases.length), Stream.runCollect, Effect.forkChild({ startImmediately: true }))
       const observed: { projected?: number; stored?: ContextFigure.Value }[] = []
-      const request = new LLMRequest({
+      const request: LLMRequest = {
         model: AnthropicMessages.route.model({ provider: "test", id: "model" }),
         system: [],
         messages: [],
         tools: [],
-      })
+      }
       for (const [index, sample] of cases.entries()) {
         projection.figure = sample.figure
         projection.overTrigger = sample.overTrigger

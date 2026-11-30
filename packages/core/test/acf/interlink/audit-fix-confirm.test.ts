@@ -205,23 +205,27 @@ for (const initial of [false, true])
         Effect.gen(function* () {
           const settings = (on: boolean) => ({
             ...configuration,
-            experimental: { interlink: { enabled: on }, schedules: on },
+            experimental: { interlink: { enabled: on } },
+            automations: on,
           })
           const a = yield* party(yield* location(dir, settings(initial)), "principal")
           const names = (registry: Tool.Interface) =>
-            registry.snapshot([]).pipe(Effect.map((snapshot) => snapshot.definitions.map((item) => item.name)))
-          const schedule = a.registry
+            registry.snapshot().pipe(Effect.map((snapshot) => snapshot.definitions.map((item) => item.name)))
+          const automation = a.registry
             .list()
-            .pipe(Effect.map((items) => items.some((item) => item.name === "schedule_create")))
+            .pipe(
+              Effect.map((items) => items.some((item) => item.options?.namespace === "automation" && item.name === "list")),
+            )
           expect((yield* names(a.registry)).includes("interlink")).toBe(initial)
-          expect(yield* schedule).toBe(initial)
+          expect(yield* automation).toBe(initial)
           yield* write(dir, settings(!initial))
           yield* configReload(a.scoped)
           const service = yield* AcfInterlink.Service
           expect(yield* service.on(a.session)).toBe(!initial)
-          // Wait for a real config consumer's transform reload, not merely the Config.Updated publication.
-          yield* eventually(schedule.pipe(Effect.map((value) => value === !initial)))
-          expect(yield* schedule).toBe(!initial)
+          // Wait for a registry reload after Config.Updated. Interlink reloads the whole registry too, so this does
+          // not prove that automation requested its own reload.
+          yield* eventually(automation.pipe(Effect.map((value) => value === !initial)))
+          expect(yield* automation).toBe(!initial)
           const after = yield* names(a.registry)
           // Confusable: a full Location teardown does apply the switch in both directions.
           yield* layerReload(a.session.location)

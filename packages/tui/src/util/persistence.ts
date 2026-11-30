@@ -32,26 +32,11 @@ export async function writeJsonAtomic(filePath: string, value: unknown) {
   })
 }
 
-// ACF: on Windows a rename over a file that another handle holds open, such as the storage watcher's reload reading
-// it, fails with EPERM or EBUSY until that handle closes. A failed write lost a tab change; the service registration
-// writer retries the same way.
-async function replace(temporary: string, filePath: string) {
-  for (let attempt = 1; ; attempt++) {
-    const error = await rename(temporary, filePath).then(
-      () => undefined,
-      (error: unknown) => error,
-    )
-    if (error === undefined) return
-    if (attempt >= 20 || !held(error)) throw error
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
-
-function held(error: unknown) {
-  return (
-    process.platform === "win32" &&
-    error instanceof Error &&
-    "code" in error &&
-    (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES")
-  )
+// Windows refuses to rename onto a file that is open, as it briefly is while another TUI reloads it.
+async function replace(source: string, target: string, attempt = 0): Promise<void> {
+  return rename(source, target).catch(async (error) => {
+    if (attempt >= 20 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) throw error
+    await Bun.sleep(10)
+    return replace(source, target, attempt + 1)
+  })
 }

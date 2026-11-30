@@ -64,7 +64,7 @@ export function createHistoryPrepend(input: {
       },
       after(continuation: () => void) {
         if (!pending) return continuation()
-        // A jump supersedes deferred scrolling, but must wait until the page is in.
+        // A jump supersedes deferred scrolling, but must wait until the prepended page is laid out.
         pending.scrollBy = 0
         pending.after = continuation
       },

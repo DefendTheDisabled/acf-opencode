@@ -47,7 +47,10 @@ const layer = Layer.unwrap(
       Snapshot.node.replace(Snapshot.noopLayer),
       ToolOutput.node.replace(outputs),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(selected) }),
+        Layer.succeed(SessionRunnerModel.Service, {
+          select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+          resolve: () => Effect.succeed(selected),
+        }),
       ),
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([]) })),
     ]).pipe(Layer.provideMerge(Layer.succeed(Requests, requests)))
@@ -98,7 +101,7 @@ it.effect("A7 PR07 a labelled Plan reminder stays single-part for hooks and is n
     const runner = yield* SessionRunner.Service
     for (const _ of [1, 2, 3]) {
       yield* sessions.prompt({ sessionID: session.id, text: "continue", resume: false })
-      yield* runner.drain({ sessionID: session.id, force: false })
+      yield* runner.drain({ sessionID: session.id })
     }
     const db = (yield* Database.Service).db
     const stored = (yield* db.select().from(SessionMessageTable).all()).filter(

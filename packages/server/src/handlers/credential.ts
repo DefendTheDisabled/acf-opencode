@@ -1,7 +1,9 @@
 import { Credential } from "@opencode/core/credential"
 import { FileSystem } from "@opencode/core/filesystem"
+import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-services"
+import { Plugin } from "@opencode/core/plugin"
 import { AbsolutePath } from "@opencode/core/schema"
 import { ConflictError } from "@opencode/protocol/errors"
 import { Global } from "@opencode/util/global"
@@ -63,8 +65,17 @@ export const CredentialHandler = HttpApiBuilder.group(Api, "server.credential", 
       .handle(
         "credential.remove",
         Effect.fn(function* (ctx) {
-          const credential = yield* Credential.Service
-          yield* credential.remove(ctx.params.credentialID)
+          // Removal goes through Integration so a sign-in method can also revoke the removed credential at its issuer,
+          // after the local removal.
+          // ACF (e2): sign-in methods register when the global config Location's plugins activate. Wait for them, at
+          // most 5 s, so a cold logout can still revoke; after that the row is removed anyway (never a 503), and
+          // Integration logs when remote sign-out could not be attempted.
+          // The global config directory always exists.
+          const integrations = yield* Effect.gen(function* () {
+            yield* Plugin.awaitActivation.pipe(Effect.timeoutOrElse({ duration: "5 seconds", orElse: () => Effect.void }))
+            return yield* Integration.Service
+          }).pipe(Effect.provide(services), Effect.orDie)
+          yield* integrations.connection.remove(ctx.params.credentialID)
           return HttpApiSchema.NoContent.make()
         }),
       )

@@ -18,19 +18,19 @@ import {
   InboxConflictError,
   NotFoundError,
   PromptConflictError,
-  SyntheticConflictError,
+  ShellStartError,
 } from "./error.js"
 import { SessionEvent } from "./event.js"
 import { SessionExecution } from "./execution.js"
 import { SessionInbox } from "./inbox.js"
 import { SessionMessage } from "./message.js"
-import { SessionNotice } from "./notice.js"
 import { SessionPrompt } from "./prompt.js"
 import { SessionRevert } from "./revert.js"
 import { SessionShell } from "./shell.js"
 import { SessionSkill } from "./skill.js"
 import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
+import { SessionSynthetic } from "./synthetic.js"
 
 type PromptRequest = SessionPrompt.Input & {
   id?: SessionMessage.ID
@@ -103,6 +103,10 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { agent: Agent.ID },
   ) {
     const session = yield* get(sessionID)
+    // Without a stored agent the Session runs as its Location's default, which its last step records.
+    const current =
+      session.agent ?? (yield* store.lastAssistantAfter({ sessionID }).pipe(Effect.orElseSucceed(() => undefined)))?.agent
+    if (current === input.agent) return
     yield* bus.publish(SessionEvent.AgentSelected, { sessionID, agent: input.agent, previous: session.agent })
   })
   const switchModel = Effect.fn("Session.switchModel")(function* (
@@ -154,49 +158,58 @@ export const make = Effect.fn("Session.make")(function* () {
     (sessionID: SessionSchema.ID, inboxID: SessionMessage.ID) => mutatePending(sessionID, inboxID, admission.queue),
     Effect.uninterruptible,
   )
-  const prompt = Effect.fn("Session.prompt")((sessionID: SessionSchema.ID, input: PromptRequest) =>
-    Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        const session = yield* get(sessionID)
-        const messageID = input.id ?? SessionMessage.ID.create()
-        const admitted = yield* Effect.gen(function* () {
-          const existing = yield* admission.reconcile({
-            id: messageID,
-            sessionID: session.id,
-            type: "user",
-            delivery: input.delivery ?? "steer",
-          })
-          const record = (item?: Extract<SessionInbox.Item, { readonly type: "user" }>) =>
-            SessionInbox.serialized(
-              sessionID,
-              Effect.gen(function* () {
-                const fresh = yield* get(sessionID)
-                if (item)
-                  yield* SessionRevert.commitUnlocked(bus, fresh).pipe(Effect.provideService(Database.Service, database))
-                const admitted = item ? yield* admission.admit({ id: messageID, sessionID, item }) : existing
-                if (input.resume !== false && (item || !fresh.revert)) yield* execution.wake(sessionID)
-                if (!admitted) return yield* new PromptConflictError({ sessionID, messageID })
-                return admitted
-              }),
+  const prompt = Effect.fn("Session.prompt")(
+    (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const session = yield* get(sessionID)
+          const messageID = input.id ?? SessionMessage.ID.create()
+          const admitted = yield* Effect.gen(function* () {
+            const existing = yield* admission.reconcile({
+              id: messageID,
+              sessionID: session.id,
+              type: "user",
+              delivery: input.delivery ?? "steer",
+            })
+            // ACF: the staged revert commit, admission and the wake share one inbox gate, and the wake reads the fresh
+            // Session there: a reconciled retry does not wake a Session whose revert is staged (the wake fence).
+            const record = (item?: Extract<SessionInbox.Item, { readonly type: "user" }>) =>
+              admission.serialized(
+                sessionID,
+                Effect.gen(function* () {
+                  const fresh = yield* get(sessionID)
+                  if (item)
+                    yield* SessionRevert.commitUnlocked(bus, fresh).pipe(
+                      Effect.provideService(Database.Service, database),
+                    )
+                  const admitted = item ? yield* admission.admit({ id: messageID, sessionID, item }) : existing
+                  if (input.resume !== false && (item || !fresh.revert)) yield* execution.wake(sessionID)
+                  if (!admitted) return yield* new PromptConflictError({ sessionID, messageID })
+                  return admitted
+                }),
+              )
+            // Reconciled retries need no location acquisition, but still obey the fresh locked wake fence.
+            if (existing) return yield* record()
+            // Preparation, the staged revert commit and admission share one acquisition of the session's location
+            // services, so projections see its config whoever called prompt.
+            return yield* Effect.gen(function* () {
+              const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+              // `record` commits a staged revert only after preparation succeeds, before admitting new work.
+              return yield* record(item)
+            }).pipe(
+              instances.provide(session),
+              Effect.provideService(Database.Service, database),
+              Effect.provideService(FSUtil.Service, fs),
             )
-          // Reconciled retries need no location acquisition, but still obey the fresh locked wake fence.
-          if (existing) return yield* record()
-          // Preparation, the staged revert commit and admission share one acquisition of the session's location
-          // services, so projections see its config whoever called prompt.
-          return yield* Effect.gen(function* () {
-            const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
-            return yield* record(item)
           }).pipe(
-            instances.provide(session),
-            Effect.provideService(Database.Service, database),
-            Effect.provideService(FSUtil.Service, fs),
+            Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
           )
-        }).pipe(
-          Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
-        )
-        return admitted
-      }),
-    ),
+          // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
+          // The wake has already run inside the gate above, so the handoff follows admission and wake as upstream's does.
+          if (onAccepted) yield* onAccepted
+          return admitted
+        }),
+      ),
   )
   const shell = Effect.fn("Session.shell")(function* (
     sessionID: SessionSchema.ID,
@@ -220,9 +233,12 @@ export const make = Effect.fn("Session.make")(function* () {
             description: input.command,
             metadata: { source: "shell", state: "error" },
             resume: false,
-          }),
+          }).pipe(
+            Effect.catchTag("Session.NotFoundError", () => Effect.void),
+            Effect.orDie,
+          ),
         ),
-        Effect.orDie,
+        Effect.mapError((error) => new ShellStartError({ sessionID, message: error.message })),
       )
       yield* bus.publish(
         SessionEvent.Shell.Started,
@@ -278,7 +294,7 @@ export const make = Effect.fn("Session.make")(function* () {
     input: { id?: SessionMessage.ID; delivery?: SessionInbox.Delivery },
   ) {
     const inputID = input.id ?? SessionMessage.ID.create()
-    return yield* SessionInbox.serialized(
+    return yield* admission.serialized(
       sessionID,
       Effect.gen(function* () {
         const fresh = yield* get(sessionID)
@@ -308,73 +324,14 @@ export const make = Effect.fn("Session.make")(function* () {
     if ((yield* get(sessionID)).revert) return yield* SessionRevert.refused("staged_resume")
     yield* execution.resume(sessionID)
   })
-  const synthetic = Effect.fn("Session.synthetic")(
-    (
-      sessionID: SessionSchema.ID,
-      input: {
-        id?: SessionMessage.ID
-        text: string
-        description?: string
-        metadata?: Record<string, unknown>
-        delivery?: SessionInbox.Delivery
-        resume?: boolean
-      },
-      writer?: NoticeWithdraw.Writer,
-    ) =>
-      Effect.uninterruptible(
-        Effect.gen(function* () {
-          yield* get(sessionID)
-          const inputID = input.id ?? SessionMessage.ID.create()
-          // A stored notice (CP-ocp-060) is model input but never a turn: validated, always steered, never wakes the
-          // Session, and one copy per producer and key. A malformed marker is refused, not stored as plain input.
-          const marked = input.metadata?.[SessionNotice.KEY] !== undefined
-          const notice = marked ? SessionNotice.input(input.metadata?.[SessionNotice.KEY]) : undefined
-          if (marked && notice === undefined) return yield* new SyntheticConflictError({ sessionID, inputID })
-          const admittedInput = {
-            type: "synthetic",
-            payload: SessionInbox.SyntheticPayload.make({
-              text: input.text,
-              description: input.description,
-              metadata: notice === undefined ? input.metadata : { ...input.metadata, [SessionNotice.KEY]: notice },
-            }),
-            delivery: notice === undefined ? (input.delivery ?? "steer") : "steer",
-          } satisfies SessionInbox.Item
-          const commit = notice && writer ? NoticeWithdraw.record(database.db, writer, inputID) : undefined
-          const admit = admission
-            .admit({
-              id: inputID,
-              sessionID,
-              item: admittedInput,
-              commit,
-            })
-            .pipe(
-              Effect.catchTag(
-                "SessionInbox.LifecycleConflict",
-                () => new SyntheticConflictError({ sessionID, inputID }),
-              ),
-            )
-          if (notice === undefined) {
-            const admitted = yield* admit
-            if (input.resume !== false && !(yield* get(sessionID)).revert) yield* execution.wake(sessionID)
-            return admitted
-          }
-          return yield* SessionInbox.serialized(
-            sessionID,
-            Effect.gen(function* () {
-              const existing = yield* SessionNotice.find(database.db, sessionID, notice)
-              if (existing !== undefined) return existing
-              if (commit) yield* NoticeWithdraw.ensure(database.db)
-              const admitted = yield* admit
-              // An ID that already names other input is not this notice.
-              const held = SessionNotice.marker(admitted.payload.metadata)
-              if (held?.producer !== notice.producer || held.key !== notice.key)
-                return yield* new SyntheticConflictError({ sessionID, inputID })
-              return admitted
-            }),
-          )
-        }),
-      ),
-  )
+  // ACF: CP-ocp-060 stored notices and the CP-ocp-124 writer record are admitted in SessionSynthetic.make, so every
+  // caller that passes the database stores notices the same way; one that passes none cannot store them.
+  const admitSynthetic = SessionSynthetic.make(store, admission, execution.wake, database.db)
+  const synthetic = (
+    sessionID: SessionSchema.ID,
+    input: Omit<Parameters<typeof admitSynthetic>[0], "sessionID">,
+    writer?: NoticeWithdraw.Writer,
+  ) => admitSynthetic({ ...input, sessionID }, writer)
   const interrupt = Effect.fn("Session.interrupt")(
     (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) =>
       Effect.uninterruptible(execution.interrupt(sessionID, options)),
@@ -383,7 +340,7 @@ export const make = Effect.fn("Session.make")(function* () {
     sessionID: SessionSchema.ID,
     input: { messageID: SessionMessage.ID; files?: boolean },
   ) {
-    return yield* SessionInbox.serialized(
+    return yield* admission.serialized(
       sessionID,
       Effect.gen(function* () {
         const session = yield* get(sessionID)
@@ -397,7 +354,7 @@ export const make = Effect.fn("Session.make")(function* () {
     )
   })
   const clear = Effect.fn("Session.revert.clear")(function* (sessionID: SessionSchema.ID) {
-    return yield* SessionInbox.serialized(
+    return yield* admission.serialized(
       sessionID,
       Effect.gen(function* () {
         const session = yield* get(sessionID)
@@ -412,7 +369,7 @@ export const make = Effect.fn("Session.make")(function* () {
     )
   })
   const commit = Effect.fn("Session.revert.commit")(function* (sessionID: SessionSchema.ID) {
-    return yield* SessionInbox.serialized(
+    return yield* admission.serialized(
       sessionID,
       Effect.gen(function* () {
         const session = yield* get(sessionID)

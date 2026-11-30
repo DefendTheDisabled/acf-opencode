@@ -11,6 +11,7 @@ import { InterlinkText } from "@opencode/core/acf/interlink/text"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
+import { Permission } from "@opencode/core/permission"
 import { Session } from "@opencode/core/session"
 import { Tool } from "@opencode/core/tool"
 import { it } from "../../lib/effect"
@@ -47,7 +48,7 @@ const definitions = (from: Party) =>
     const agent = yield* Agent.Service.use((agents) => agents.get(Agent.ID.make(from.agent))).pipe(
       Effect.provide(from.scoped),
     )
-    const snapshot = yield* from.registry.snapshot(agent!.permissions)
+    const snapshot = yield* from.registry.snapshot(Permission.Policy.fromRules(agent!.permissions))
     return snapshot.definitions
   })
 
@@ -110,6 +111,10 @@ describe("CP-ocp-121 U1: User Tasks", () => {
           // The exact difference (§14.5; CP-ocp-123 4.1): `user`, then `async` and `questions`, added last; nothing else.
           const parsed = JSON.parse(schema) as { properties: Record<string, unknown> }
           expect(Object.keys(parsed.properties).slice(-3)).toEqual(["user", "async", "questions"])
+          // CP-ocp-123 11.10: the advertised `user` description ends with its last clause in bold.
+          expect((parsed.properties.user as { description: string }).description).toEndWith(
+            "word for word, **so your reply need not repeat it**.",
+          )
           for (const key of ["user", "async", "questions"]) delete parsed.properties[key]
           expect(JSON.stringify(parsed)).toBe(
             JSON.stringify(before.find((definition) => definition.name === InterlinkText.name)?.inputSchema),

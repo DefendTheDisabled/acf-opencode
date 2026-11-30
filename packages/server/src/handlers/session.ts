@@ -38,7 +38,7 @@ import {
 import { AbsolutePath } from "@opencode/core/schema"
 import { locationErrors } from "../location"
 import { echoSupport, noLoadMarker, unsupported } from "../no-load"
-import { failedMessageDecode, failedRestore, missingMessage, missingSession } from "./session-error"
+import { failedMessageDecode, failedRestore, missingMessage, missingSession, skillLoadFailed } from "./session-error"
 import { InterlinkIngress } from "./interlink-origin"
 
 function missingForm(id: Form.ID) {
@@ -101,6 +101,14 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       if (info.sessionID !== sessionID) return yield* missingForm(formID)
       return { form, info }
     })
+    // ACF (v2.4.3 merge; upstream #66348 describes these routes as a person's): the route decides, not who sent the
+    // input or whether it runs a turn. Input the prompt, command or skill route admits brings an archived session
+    // back, an agent's over HTTP included (the Interlink CLI's sends; the Interlink owner's decision); the shell route
+    // brings it back when the command is attempted. The synthetic route, and input from automations, plugins and
+    // subagents in process, leave it archived, even when they wake it. A request refused before admission leaves it
+    // archived. test/session-unarchive-scope.test.ts covers the agent send, command, skill, synthetic and refused cases.
+    const unarchiveOnUserInput = (sessionID: Session.ID) =>
+      session.unarchive(sessionID).pipe(Effect.catchTag("Session.NotFoundError", missingSession))
     const busySession = (error: Session.BusyError) =>
       new SessionBusyError({
         sessionID: error.sessionID,
@@ -366,39 +374,42 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.prompt",
         Effect.fn(function* (ctx) {
-          return {
-            data: yield* session
-              .prompt({
-                sessionID: ctx.params.sessionID,
-                id: ctx.payload.id,
-                text: ctx.payload.text,
-                files: ctx.payload.files,
-                agents: ctx.payload.agents,
-                skills: ctx.payload.skills,
-                metadata: yield* ingress(ctx.params.sessionID, "prompt", ctx.payload.metadata),
-                delivery: ctx.payload.delivery,
-                resume: ctx.payload.resume,
-              })
-              .pipe(
-                Effect.catchTag("Session.NotFoundError", missingSession),
-                Effect.catchTag("Session.PromptConflictError", (error) =>
-                  Effect.fail(
-                    new ConflictError({
-                      message: `Prompt message ID conflicts with an existing durable record: ${error.messageID}`,
-                      resource: error.messageID,
-                    }),
-                  ),
+          const data = yield* session
+            .prompt({
+              sessionID: ctx.params.sessionID,
+              id: ctx.payload.id,
+              text: ctx.payload.text,
+              files: ctx.payload.files,
+              agents: ctx.payload.agents,
+              skills: ctx.payload.skills,
+              // ACF: CP-ocp-104 §2.1. The input's origin, stamped where HTTP input arrives.
+              metadata: yield* ingress(ctx.params.sessionID, "prompt", ctx.payload.metadata),
+              delivery: ctx.payload.delivery,
+              resume: ctx.payload.resume,
+            })
+            .pipe(
+              Effect.catchTag("Session.NotFoundError", missingSession),
+              Effect.catchTag("Session.PromptConflictError", (error) =>
+                Effect.fail(
+                  new ConflictError({
+                    message: `Prompt message ID conflicts with an existing durable record: ${error.messageID}`,
+                    resource: error.messageID,
+                  }),
                 ),
-                Effect.catchTag("Snapshot.Error", failedRestore("commit", ctx.params.sessionID)),
-                Effect.catchTag("Session.AttachmentError", (error) =>
-                  Effect.fail(new InvalidRequestError({ message: error.message, field: "files" })),
-                ),
-                Effect.catchTag("Session.SkillNotFoundError", (error) =>
-                  Effect.fail(new InvalidRequestError({ message: `Skill not found: ${error.skill}`, field: "skills" })),
-                ),
-                locationErrors,
               ),
-          }
+              // ACF: V2-5. A prompt that commits a staged undo reports a refused restore as a 409 with its reason.
+              Effect.catchTag("Snapshot.Error", failedRestore("commit", ctx.params.sessionID)),
+              Effect.catchTag("Session.AttachmentError", (error) =>
+                Effect.fail(new InvalidRequestError({ message: error.message, field: "files" })),
+              ),
+              Effect.catchTag("Session.SkillNotFoundError", (error) =>
+                Effect.fail(new InvalidRequestError({ message: `Skill not found: ${error.skill}`, field: "skills" })),
+              ),
+              Effect.catchTag("Skill.LoadError", skillLoadFailed),
+              locationErrors,
+            )
+          yield* unarchiveOnUserInput(ctx.params.sessionID)
+          return { data }
         }),
       )
       .handle(
@@ -435,6 +446,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               ),
               locationErrors,
             )
+          yield* unarchiveOnUserInput(ctx.params.sessionID)
           return HttpApiSchema.NoContent.make()
         }),
       )
@@ -452,9 +464,12 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               Effect.catchTag("Session.SkillNotFoundError", (error) =>
                 Effect.fail(new SkillNotFoundError({ skill: error.skill, message: `Skill not found: ${error.skill}` })),
               ),
+              // ACF: V2-5. Resuming over a staged undo can refuse; the refusal reaches the client with its reason.
               Effect.catchTag("Snapshot.Error", failedRestore("resume", ctx.params.sessionID)),
+              Effect.catchTag("Skill.LoadError", skillLoadFailed),
               locationErrors,
             )
+          yield* unarchiveOnUserInput(ctx.params.sessionID)
           return HttpApiSchema.NoContent.make()
         }),
       )
@@ -488,9 +503,16 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.shell",
         Effect.fn(function* (ctx) {
+          // The shell call returns when the command ends, so the session comes back as it starts.
+          yield* unarchiveOnUserInput(ctx.params.sessionID)
           yield* session
             .shell({ sessionID: ctx.params.sessionID, id: ctx.payload.id, command: ctx.payload.command })
-            .pipe(Effect.catchTag("Session.NotFoundError", missingSession))
+            .pipe(
+              Effect.catchTag("Session.NotFoundError", missingSession),
+              Effect.catchTag("Session.ShellStartError", (error) =>
+                Effect.fail(new ServiceUnavailableError({ message: error.message, service: "shell" })),
+              ),
+            )
           return HttpApiSchema.NoContent.make()
         }),
       )
@@ -665,7 +687,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
       .handle(
         "session.generate",
         Effect.fn(function* (ctx) {
-          const text = yield* session
+          const result = yield* session
             .generate({ sessionID: ctx.params.sessionID, prompt: ctx.payload.prompt })
             .pipe(
               Effect.mapError((error) =>
@@ -674,7 +696,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                   : new ServiceUnavailableError({ message: error.message, service: "session generation" }),
               ),
             )
-          return { data: { text } }
+          return { data: result }
         }),
       )
       .handle(

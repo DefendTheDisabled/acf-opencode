@@ -79,7 +79,10 @@ const it = testEffect(
         Snapshot.node.replace(Snapshot.noopLayer),
         ToolOutput.node.replace(outputs),
         SessionRunnerModel.node.replace(
-          Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(model()) }),
+          Layer.succeed(SessionRunnerModel.Service, {
+            select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+            resolve: () => Effect.succeed(model()),
+          }),
         ),
         Model.node.replace(
           Layer.mock(Model.Service, { available: () => Effect.succeed([]), get: () => Effect.undefined }),
@@ -349,18 +352,12 @@ const setup = Effect.fn(function* () {
   const prompt = (sessionID: Session.ID) =>
     capture(
       sessionID,
-      sessions
-        .prompt({ sessionID, text: "continue", resume: false })
-        .pipe(Effect.andThen(runner.drain({ sessionID, force: false }))),
+      sessions.prompt({ sessionID, text: "continue", resume: false }).pipe(Effect.andThen(runner.drain({ sessionID }))),
     )
   const generate = (sessionID: Session.ID) =>
     capture(sessionID, sessions.generate({ sessionID, prompt: "QAT generate probe" }), summaryReply)
   const compact = (sessionID: Session.ID) =>
-    capture(
-      sessionID,
-      sessions.compact({ sessionID }).pipe(Effect.andThen(runner.drain({ sessionID, force: false }))),
-      summaryReply,
-    )
+    capture(sessionID, sessions.compact({ sessionID }).pipe(Effect.andThen(runner.drain({ sessionID }))), summaryReply)
   /** Sends the same act to both twins; the note twin's body must hold every control and equal the plain twin's. */
   const pair = <E, R>(
     twins: { readonly note: Session.Info; readonly plain: Session.Info },

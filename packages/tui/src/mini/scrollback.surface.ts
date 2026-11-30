@@ -14,13 +14,15 @@ import {
   type ScrollbackSurface,
   type SyntaxStyle,
 } from "@opentui/core"
+import { completeWindowsPathContent, WINDOWS_PATH_STREAM_INTERVAL } from "../ui/windows-path-content"
+import { needsWindowsPathMarkdown, windowsPathMarkdown } from "../ui/windows-path-markdown"
 import { entryBody, entryCanStream, entryDone, entryFlags } from "./entry.body"
 import { monoMarkdownRenderable, monoMarkdownTableOptions } from "./mono"
 import { entryColor, entryLook, entrySyntax } from "./scrollback.shared"
 import { turnSummaryCommit } from "./turn-summary"
 import { entryWriter, sameEntryGroup, separatorRows, spacerWriter, turnSummaryWriter } from "./scrollback.writer"
 import { type RunTheme } from "./theme"
-import type { RunEntryBody, StreamCommit } from "./types"
+import type { RunEntryBody, ScrollbackOptions, StreamCommit } from "./types"
 
 type ActiveBody = Exclude<RunEntryBody, { type: "none" | "structured" }>
 
@@ -33,6 +35,7 @@ type ActiveEntry = {
   content: string
   committedRows: number
   committedBlocks: number
+  nextPathRepair?: number
   pendingSpacerRows: number
   rendered: boolean
 }
@@ -49,15 +52,18 @@ function commitMarkdownBlocks(input: {
     return false
   }
 
-  const first = input.renderable._blockStates[input.startBlock]
-  const last = input.renderable._blockStates[input.endBlockExclusive - 1]
+  // One child per top-level block, in order.
+  const blocks = input.renderable.getChildren()
+  const first = blocks[input.startBlock]
+  const last = blocks[input.endBlockExclusive - 1]
   if (!first || !last) {
     return false
   }
 
-  const next = input.renderable._blockStates[input.endBlockExclusive]
-  const start = first.renderable.y
-  const end = next ? next.renderable.y : last.renderable.y + last.renderable.height
+  // A block goes out with the gap above it; the gap below waits for the next block, which may never show one.
+  const previous = blocks[input.startBlock - 1]
+  const start = previous ? previous.y + previous.height : first.y
+  const end = last.y + last.height
 
   input.beforeCommit?.()
   input.surface.commitRows(start, end, {
@@ -96,7 +102,10 @@ export class RunScrollbackStream {
   private roleProfiles: () => boolean
   private mono: boolean
   private imagePreview: boolean
+  private markdown: ScrollbackOptions["markdown"]
   private destroyed = false
+  private pathTimer: ReturnType<CliRenderer["clock"]["setTimeout"]> | undefined
+  private repairing: Promise<void> | undefined
   private pendingThemes: RunTheme[] = []
   private pendingStyles: SyntaxStyle[] = []
 
@@ -111,8 +120,10 @@ export class RunScrollbackStream {
       roleProfiles?: () => boolean
       mono?: boolean
       imagePreview?: boolean
+      markdown?: ScrollbackOptions["markdown"]
     } = {},
   ) {
+    this.markdown = options.markdown
     this.treeSitterClient = options.treeSitterClient
     this.wrote = options.wrote ?? false
     this.shellOutput = options.shellOutput ?? (() => true)
@@ -125,6 +136,7 @@ export class RunScrollbackStream {
   private onThemeRelease: ((theme: RunTheme) => void) | undefined
 
   public async setMono(mono: boolean): Promise<void> {
+    if (this.repairing) await this.waitForPathRepair()
     if (this.mono === mono) return
     const active = this.active
     if (active?.body.type !== "markdown") await this.complete()
@@ -133,11 +145,14 @@ export class RunScrollbackStream {
 
     // Rebuild the Markdown tree, keeping its source and printed block boundary.
     // Mono hooks are one-way, and ending the entry would lose open fence/list context.
+    const deferred = this.pathTimer !== undefined
+    this.cancelPathRepair()
     const next = this.createEntry(active.commit, active.body)
     this.active = { ...active, surface: next.surface, renderable: next.renderable, syntax: next.syntax }
     active.surface.destroy()
     active.syntax?.destroy()
     this.releasePendingThemes()
+    if (deferred && (await this.flushActive(false, false))) this.markRendered(active.commit)
   }
 
   private releasePendingThemes(): void {
@@ -211,8 +226,7 @@ export class RunScrollbackStream {
               syntaxStyle: syntax!,
               width: "100%",
               streaming: true,
-              internalBlockMode: "top-level",
-              tableOptions: this.mono ? monoMarkdownTableOptions : { widthMode: "content" },
+              tableOptions: this.mono ? monoMarkdownTableOptions : { style: "columns", widthMode: "content" },
               fg: entryColor(commit, this.theme),
               treeSitterClient,
             })
@@ -256,6 +270,34 @@ export class RunScrollbackStream {
   private flushPendingSpacer(active: ActiveEntry): void {
     this.writeSpacer(active.pendingSpacerRows)
     active.pendingSpacerRows = 0
+  }
+
+  private cancelPathRepair(): void {
+    if (this.pathTimer === undefined) return
+    this.renderer.clock.clearTimeout(this.pathTimer)
+    this.pathTimer = undefined
+  }
+
+  private async waitForPathRepair(): Promise<void> {
+    const repair = this.repairing
+    try {
+      await repair
+    } finally {
+      if (this.repairing === repair) this.repairing = undefined
+    }
+  }
+
+  private deferPathRepair(active: ActiveEntry, delay: number): void {
+    if (this.pathTimer !== undefined) return
+    this.pathTimer = this.renderer.clock.setTimeout(() => {
+      this.pathTimer = undefined
+      if (this.active !== active || this.destroyed || this.renderer.isDestroyed) return
+      this.repairing = this.flushActive(false, false).then((wrote) => {
+        if (wrote) this.markRendered(active.commit)
+      })
+      // The next awaited append/finish reports the failure through the writer's existing error handling.
+      void this.repairing.catch(() => {})
+    }, delay)
   }
 
   private async flushActive(done: boolean, trailingNewline: boolean): Promise<boolean> {
@@ -316,11 +358,32 @@ export class RunScrollbackStream {
     }
 
     const renderable = active.renderable
-    renderable.content = active.content
+    // ACF V2-90: unlike a redrawable transcript, emitted rows cannot be fixed later. Delay path-bearing deltas
+    // until they can be repaired, then let the native renderer decide which blocks are stable enough to publish.
+    const needsRepair = !done && needsWindowsPathMarkdown(active.content)
+    if (needsRepair) {
+      const now = this.renderer.clock.now()
+      const remaining = (active.nextPathRepair ?? now) - now
+      if (remaining > 0) {
+        this.deferPathRepair(active, remaining)
+        return false
+      }
+      active.nextPathRepair = now + WINDOWS_PATH_STREAM_INTERVAL
+    }
+    this.cancelPathRepair()
+    renderable.content = done
+      ? completeWindowsPathContent(active.content)
+      : needsRepair
+        ? windowsPathMarkdown(active.content)
+        : active.content
     renderable.streaming = !done
     await active.surface.settle()
+    if (this.destroyed || active.surface.isDestroyed) return false
     this.releasePendingThemes()
-    const targetBlockCount = done ? renderable._blockStates.length : renderable._stableBlockCount
+    const blockCount = renderable.getChildren().length
+    // A committed block goes out once a block follows it, so its line ending is known; the last one waits for the
+    // caller's line ending at completion.
+    const targetBlockCount = done ? blockCount : Math.min(renderable.committedBlockCount, blockCount - 1)
     if (targetBlockCount <= active.committedBlocks) {
       return false
     }
@@ -331,7 +394,8 @@ export class RunScrollbackStream {
         renderable,
         startBlock: active.committedBlocks,
         endBlockExclusive: targetBlockCount,
-        trailingNewline: done && targetBlockCount === renderable._blockStates.length ? trailingNewline : false,
+        // Blocks followed by another end their rows; the gap above the next block goes out with that block.
+        trailingNewline: done ? trailingNewline : true,
         beforeCommit: () => this.flushPendingSpacer(active),
       })
     ) {
@@ -344,6 +408,7 @@ export class RunScrollbackStream {
   }
 
   private async finishActive(trailingNewline: boolean): Promise<StreamCommit | undefined> {
+    this.cancelPathRepair()
     if (!this.active) {
       return undefined
     }
@@ -447,6 +512,7 @@ export class RunScrollbackStream {
   }
 
   public async append(commit: StreamCommit): Promise<void> {
+    if (this.repairing) await this.waitForPathRepair()
     if (this.destroyed || this.renderer.isDestroyed) return
     const same = sameEntryGroup(this.tail, commit)
     if (!same || commit.image) {
@@ -471,7 +537,9 @@ export class RunScrollbackStream {
     const body = entryBody(commit, {
       shellOutput: this.shellOutput(),
       mono: this.mono,
+      // ACF: task labels still follow the catalog signal when Markdown source mode is selected.
       roleProfiles: this.roleProfiles(),
+      markdown: this.markdown,
     })
     if (body.type === "none") {
       if (entryDone(commit)) {
@@ -529,6 +597,7 @@ export class RunScrollbackStream {
   }
 
   public async complete(trailingNewline = false): Promise<void> {
+    if (this.repairing) await this.waitForPathRepair()
     this.markRendered(await this.finishActive(trailingNewline))
   }
 
@@ -538,6 +607,7 @@ export class RunScrollbackStream {
 
   public destroy(): void {
     this.destroyed = true
+    this.cancelPathRepair()
     this.imageSurface?.destroy()
     this.imageSurface = undefined
     this.resetActive()

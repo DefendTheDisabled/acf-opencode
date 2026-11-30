@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, spyOn } from "bun:test"
 import { createMcpHandler, Server } from "@modelcontextprotocol/server"
 import {
   AIError,
@@ -11,6 +11,7 @@ import {
   SystemPart,
   ToolDefinition,
   TransportError,
+  UserMessage,
   type LLMRequest,
 } from "@opencode/ai/effect"
 import { OpenAIChat } from "@opencode/ai/protocols"
@@ -29,6 +30,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { llmClient } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
+import { Event } from "@opencode/schema/event"
 import { EventTable } from "@opencode/core/event/sql"
 import { InstructionDiscovery } from "@opencode/core/instruction-discovery"
 import { Instance } from "@opencode/core/instance/service"
@@ -89,7 +91,13 @@ const client = Layer.mock(LLMClient.Service)({
         LLMEvent.stepFinish({
           index: 0,
           reason: { normalized: "stop" },
-          usage: { inputTokens: 100, outputTokens: 10 },
+          usage: {
+            inputTokens: 100,
+            outputTokens: 10,
+            nonCachedInputTokens: 60,
+            cacheReadInputTokens: 30,
+            cacheWriteInputTokens: 10,
+          },
         }),
         LLMEvent.finish({ reason: { normalized: "stop" } }),
       ])
@@ -98,11 +106,18 @@ const client = Layer.mock(LLMClient.Service)({
     }),
 })
 const models = Layer.mock(SessionRunnerModel.Service)({
+  select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
   resolve: () =>
     Effect.succeed(
       SessionRunnerModel.resolved(model, {
         capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
-        cost: [],
+        cost: [
+          {
+            input: Money.USDPerMillionTokens.make(1),
+            output: Money.USDPerMillionTokens.make(2),
+            cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
+          },
+        ],
         limit: { context: 200_000, output: 32_000 },
       }),
     ),
@@ -124,17 +139,18 @@ const builtins = Layer.mock(InstructionBuiltIns.Service, {
 const discovery = Layer.mock(InstructionDiscovery.Service, {
   project: true,
   global: true,
+  claude: true,
   load: () => Effect.succeed(Instructions.empty),
 })
 const skills = Layer.mock(SkillInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const references = Layer.mock(ReferenceInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const mcp = Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const tools = Layer.mock(Tool.Service, {
-  snapshot: (permissions = []) =>
+  snapshot: (policy = Permission.Policy.empty) =>
     Effect.succeed({
       codeModeCatalog: {
         tools:
-          Permission.evaluate("lookup", "*", permissions).effect === "deny"
+          Permission.Policy.evaluate(policy, "lookup", "*").effect === "deny"
             ? []
             : [
                 {
@@ -146,7 +162,7 @@ const tools = Layer.mock(Tool.Service, {
               ],
       },
       definitions:
-        Permission.evaluate("lookup", "*", permissions).effect === "deny"
+        Permission.Policy.evaluate(policy, "lookup", "*").effect === "deny"
           ? []
           : [ToolDefinition.make({ name: "lookup", description: "Lookup", inputSchema: { type: "object" } })],
       execute: () => Effect.die(new Error("unused")),
@@ -179,25 +195,19 @@ const generateLayer = (config?: Document) =>
       InstructionDiscovery.node.replace(discovery),
       SkillInstructions.node.replace(skills),
       ReferenceInstructions.node.replace(references),
-      McpInstructions.node.replace(mcp),
       PluginSupervisor.node.replace(Layer.empty),
-      ...(config ? [Config.node.replace(Config.testLayer([config]))] : [Tool.node.replace(tools)]),
+      ...(config
+        ? [Config.node.replace(Config.testLayer([config]))]
+        : [Tool.node.replace(tools), McpInstructions.node.replace(mcp)]),
       Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
     ],
   )
 
 const it = testEffect(generateLayer())
 
+// Session history generation must leave untouched; usage accounting is checked separately.
 const durableState = (db: Database.Interface["db"], sessionID: SessionSchema.ID) =>
   Effect.all({
-    sequence: Bus.latestSequence(db, sessionID),
-    bus: db
-      .select()
-      .from(EventTable)
-      .where(eq(EventTable.aggregate_id, sessionID))
-      .orderBy(asc(EventTable.seq))
-      .all()
-      .pipe(Effect.orDie),
     messages: db
       .select()
       .from(SessionMessageTable)
@@ -219,8 +229,25 @@ const durableState = (db: Database.Interface["db"], sessionID: SessionSchema.ID)
       .get()
       .pipe(Effect.orDie),
     blobs: db.select().from(InstructionBlobTable).orderBy(asc(InstructionBlobTable.hash)).all().pipe(Effect.orDie),
+  })
+
+const usageState = (db: Database.Interface["db"], sessionID: SessionSchema.ID) =>
+  Effect.all({
+    sequence: Bus.latestSequence(db, sessionID),
+    events: db
+      .select()
+      .from(EventTable)
+      .where(eq(EventTable.aggregate_id, sessionID))
+      .orderBy(asc(EventTable.seq))
+      .all()
+      .pipe(Effect.orDie),
     session: db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie),
   })
+
+const recordedUsage = (
+  before: Effect.Success<ReturnType<typeof usageState>>,
+  after: Effect.Success<ReturnType<typeof usageState>>,
+) => after.events.slice(before.events.length).map((event) => ({ type: event.type, data: event.data }))
 
 const userTexts = (request: LLMRequest) =>
   request.messages.flatMap((message) =>
@@ -321,7 +348,7 @@ it.effect("generate compiles the actual operation model and rebuilds only its re
 )
 
 it.effect(
-  "generates from fresh settled Session context without durable mutation",
+  "generates from fresh settled Session context and records only its usage",
   () =>
     Effect.gen(function* () {
       requests.length = 0
@@ -392,16 +419,19 @@ it.effect(
       })
       instruction = "Changed context"
       const before = yield* durableState(db, sessionID)
+      const usageBefore = yield* usageState(db, sessionID)
 
       const result = yield* SessionGenerate.generate({ session, prompt: "Summarize privately" }).pipe(
         Effect.provideService(Instance.Service, instances),
       )
 
-      expect(result).toBe("Transient answer")
+      expect(result.text).toBe("Transient answer")
+      expect(result.tokens).toEqual({ input: 60, output: 10, reasoning: 0, cache: { read: 30, write: 10 } })
+      expect(result.cost).toBeCloseTo(0.000088)
       expect(requests).toHaveLength(1)
       expect(requests[0]?.model).toBe(model)
       expect(requests[0]?.system.map((part) => part.text)).toContain("Initial context")
-      expect(requests[0]?.http?.headers).toMatchObject({ "X-Session-Id": sessionID })
+      expect(requests[0]?.headers).toMatchObject({ "X-Session-Id": sessionID })
       expect(requests[0]?.promptCacheKey).toBe(sessionID)
       const instructionUpdates = requests[0]?.messages.flatMap((message) =>
         message.role === "system"
@@ -426,6 +456,21 @@ it.effect(
       expect(requests[0]?.toolChoice).toBeUndefined()
       expect(options[0]?.webSocket).toBeUndefined()
       expect(yield* durableState(db, sessionID)).toEqual(before)
+      const usageAfter = yield* usageState(db, sessionID)
+      expect(recordedUsage(usageBefore, usageAfter)).toEqual([
+        {
+          type: Event.versionedType(SessionEvent.UsageRecorded.type, SessionEvent.UsageRecorded.durable.version),
+          data: { sessionID, source: "generate", cost: result.cost, tokens: result.tokens },
+        },
+      ])
+      expect(usageAfter.session?.cost).toBeCloseTo((usageBefore.session?.cost ?? 0) + result.cost)
+      expect(usageAfter.session).toMatchObject({
+        tokens_input: (usageBefore.session?.tokens_input ?? 0) + 60,
+        tokens_output: (usageBefore.session?.tokens_output ?? 0) + 10,
+        tokens_reasoning: usageBefore.session?.tokens_reasoning ?? 0,
+        tokens_cache_read: (usageBefore.session?.tokens_cache_read ?? 0) + 30,
+        tokens_cache_write: (usageBefore.session?.tokens_cache_write ?? 0) + 10,
+      })
     }),
   { timeout: 15_000 },
 )
@@ -461,7 +506,7 @@ it.effect(
       expect(requests).toHaveLength(1)
       expect(requests[0]?.system.map((part) => part.text)).toContain("Answer briefly.")
       expect(userTexts(requests[0])).toEqual(["[redacted]"])
-      expect(requests[0]?.generation).toEqual(expect.objectContaining({ maxTokens: 32 }))
+      expect(requests[0]?.maxTokens).toBe(32)
       expect(requests[0]?.providerOptions).toEqual({ reasoningEffort: "low" })
     }),
   { timeout: 15_000 },
@@ -473,6 +518,7 @@ it.effect("regenerates a failed partial answer without mutating Session history"
     const { db, bus, instructions, session, instances } = yield* setup
     yield* InstructionState.prepare(db, bus, instructions, sessionID)
     const before = yield* durableState(db, sessionID)
+    const usageBefore = yield* usageState(db, sessionID)
     const llm = yield* TestLLM.Test
     yield* llm.push(
       TestLLM.failAfter(
@@ -491,12 +537,14 @@ it.effect("regenerates a failed partial answer without mutating Session history"
     )
     yield* llm.wait(1)
     yield* TestClock.adjust("3 seconds")
-    expect(yield* Fiber.join(result)).toBe("Fresh answer")
+    expect((yield* Fiber.join(result)).text).toBe("Fresh answer")
     const requests = yield* llm.requests()
     expect(requests).toHaveLength(2)
     expect(requests[1]).toBe(requests[0])
     expect(userTexts(requests[1])).toContain("Summarize privately")
     expect(yield* durableState(db, sessionID)).toEqual(before)
+    // The retried attempt counts once.
+    expect(recordedUsage(usageBefore, yield* usageState(db, sessionID))).toHaveLength(1)
   }).pipe(Effect.provide(TestLLM.testLayer())),
 )
 
@@ -508,6 +556,7 @@ it.effect(
       instruction = Instructions.unavailable
       const { db, session, instances } = yield* setup
       const before = yield* durableState(db, sessionID)
+      const usageBefore = yield* usageState(db, sessionID)
 
       const error = yield* SessionGenerate.generate({ session, prompt: "Summarize privately" }).pipe(
         Effect.provideService(Instance.Service, instances),
@@ -517,13 +566,52 @@ it.effect(
       expect(error).toBeInstanceOf(Instructions.InitializationBlocked)
       expect(requests).toEqual([])
       expect(yield* durableState(db, sessionID)).toEqual(before)
+      expect(yield* usageState(db, sessionID)).toEqual(usageBefore)
     }),
   { timeout: 15_000 },
 )
 
+it.effect("generates without session preflight when history is false, with a request-only prompt", () =>
+  Effect.gen(function* () {
+    requests.length = 0
+    instruction = Instructions.unavailable
+    const { db, session, instances } = yield* setup
+    const context = yield* SessionContext.Service
+    const selected = spyOn(context, "select")
+    yield* Effect.addFinalizer(() => Effect.sync(() => void selected.mockRestore()))
+    const before = yield* durableState(db, sessionID)
+
+    const result = yield* SessionGenerate.generate({
+      session,
+      history: false,
+      system: "Standalone instructions",
+      prompt: "Standalone question",
+    }).pipe(Effect.provideService(Instance.Service, instances))
+
+    expect(selected).not.toHaveBeenCalled()
+    expect(result.text).toBe("Transient answer")
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.system.map((part) => part.text)).toEqual(["Standalone instructions"])
+    expect(requests[0]?.tools).toEqual([])
+    expect(requests[0]?.messages).toHaveLength(1)
+    expect(requests[0]?.messages[0]).toBeInstanceOf(UserMessage)
+    expect(requests[0]?.messages[0]?.requestOnly).toBe(true)
+    expect(userTexts(requests[0]!)).toEqual(["Standalone question"])
+    expect(yield* durableState(db, sessionID)).toEqual(before)
+  }),
+)
+
 // Run the real config registration, MCP transport, tool registry and session selection. Only
 // the provider is synthetic: the existing generate client exposes the actual prepared request.
-const boot = (input: { cap?: number; state?: "disabled" | "failed" | "empty"; prior?: "used" | "no-usage" } = {}) =>
+const mcpGuide = "FIXTURE SERVER GUIDE."
+const boot = (
+  input: {
+    cap?: number
+    state?: "disabled" | "failed" | "empty"
+    prior?: "used" | "no-usage"
+    modelDeniesEcho?: boolean
+  } = {},
+) =>
   Effect.gen(function* () {
     const attempts = yield* Effect.forEach([0, 1], () =>
       Effect.all({ started: Deferred.make<void>(), release: Deferred.make<void>() }),
@@ -531,7 +619,10 @@ const boot = (input: { cap?: number; state?: "disabled" | "failed" | "empty"; pr
     let attemptIndex = 0
     const handler = createMcpHandler(
       () => {
-        const protocol = new Server({ name: "fixture", version: "1" }, { capabilities: { tools: {} } })
+        const protocol = new Server(
+          { name: "fixture", version: "1" },
+          { capabilities: { tools: {} }, instructions: mcpGuide },
+        )
         protocol.setRequestHandler("tools/list", async () => ({
           tools: [{ name: "echo", inputSchema: { type: "object" } }],
         }))
@@ -591,15 +682,36 @@ const boot = (input: { cap?: number; state?: "disabled" | "failed" | "empty"; pr
       run: <A, E>(
         body: (fixture: {
           mcp: Mcp.Interface
-          generate: Effect.Effect<string, SessionGenerate.Error, Database.Service | LLMClientService>
+          generate: Effect.Effect<
+            SessionGenerate.Result,
+            SessionGenerate.Error,
+            Database.Service | LLMClientService | Bus.Service
+          >
           connected: Effect.Effect<void>
           started: number
-        }) => Effect.Effect<A, E, Database.Service | LLMClientService>,
+        }) => Effect.Effect<A, E, Database.Service | LLMClientService | Bus.Service>,
       ) =>
         Effect.gen(function* () {
           requests.length = 0
           instruction = "Initial context"
-          const { bus, session, instances } = yield* setup
+          const { bus, db, session, instances } = yield* setup
+          if (input.modelDeniesEcho) {
+            const agents = yield* Agent.Service
+            yield* agents.transform((editor) => {
+              Agent.profiles(editor, { enabled: true })
+              editor.update(Agent.defaultID, (agent) => {
+                agent.modelPermissions = {
+                  "test/generate-model": [{ action: "fixture_echo", resource: "*", effect: "deny" }],
+                }
+              })
+            })
+            yield* db
+              .update(SessionTable)
+              .set({ model: { providerID: Provider.ID.make("test"), id: ID.make("generate-model") } })
+              .where(eq(SessionTable.id, sessionID))
+              .run()
+              .pipe(Effect.orDie)
+          }
           if (input.prior !== undefined) {
             const assistantMessageID = SessionMessage.ID.create()
             yield* bus.publish(SessionEvent.Step.Started, {
@@ -659,6 +771,35 @@ const boot = (input: { cap?: number; state?: "disabled" | "failed" | "empty"; pr
 const hasEcho = (index: number) => requests[index]?.tools?.some((tool) => tool.name === "fixture_echo") === true
 const forkRequest = { startImmediately: true } as const
 const bootIt = testEffect(Layer.empty)
+
+bootIt.effect("MCP guidance ignores a model denial but respects a session denial of the last callable", () =>
+  Effect.gen(function* () {
+    const fixture = yield* boot({ modelDeniesEcho: true })
+    yield* fixture.run(({ generate, connected, mcp }) =>
+      Effect.gen(function* () {
+        yield* Deferred.await(fixture.attempts[0].started)
+        yield* Deferred.succeed(fixture.attempts[0].release, undefined)
+        yield* connected
+        expect((yield* mcp.tools()).map((tool) => tool.name)).toEqual(["echo"])
+        yield* generate
+        expect(hasEcho(0)).toBe(false)
+        expect(requests[0]?.system.map((part) => part.text).join("\n")).toContain(mcpGuide)
+
+        const { db } = yield* Database.Service
+        yield* db
+          .update(SessionTable)
+          .set({ permission: [{ action: "fixture_echo", resource: "*", effect: "deny" }] })
+          .where(eq(SessionTable.id, sessionID))
+          .run()
+          .pipe(Effect.orDie)
+        yield* generate
+        expect(hasEcho(1)).toBe(false)
+        expect(requests[1]?.system.map((part) => part.text).join("\n")).not.toContain(mcpGuide)
+        expect(requests).toHaveLength(2)
+      }),
+    )
+  }),
+)
 
 bootIt.effect("MCP boot wait sends the slow server's tools on a resumed session's first request", () =>
   Effect.gen(function* () {

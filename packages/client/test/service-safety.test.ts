@@ -3,8 +3,19 @@ import { expect, test } from "bun:test"
 import { Effect } from "effect"
 import { writeFile } from "node:fs/promises"
 import { Service } from "../src/effect/service"
-import { ensure, stop, type EnsureOptions } from "../src/promise/service"
-import type { EnsureTiming } from "../src/service-timing"
+import { discover, ensure, stop, type EnsureOptions } from "../src/promise/service"
+import {
+  busyError,
+  decide,
+  foreignPortError,
+  knownRefusal,
+  lingering,
+  serviceAddress,
+  unconfirmed,
+  unreadableError,
+  unverifiedError,
+} from "../src/service-probe"
+import { defaultEnsureTiming, type EnsureTiming } from "../src/service-timing"
 import { serviceFixture } from "./fixture/service-fixture"
 import { accelerate } from "./fixture/service-timing"
 
@@ -29,7 +40,53 @@ const clients = [
 const unreadable = [
   { name: "that is not JSON", text: '{"url": "http://127.0.0.1:' },
   { name: "of the wrong shape", text: JSON.stringify({ url: 7, pid: "4242" }) },
+  // ACF (v2.4.3 merge review): probing an address that does not parse threw from `new URL`, a defect, not this refusal.
+  { name: "whose address is not a URL", text: JSON.stringify({ url: "not a URL", pid: 4242 }) },
+  // A URL that parses but cannot be a base (`new URL("/api/info", "data:…")` throws) was the same defect.
+  { name: "whose address is a data: URL", text: JSON.stringify({ url: "data:text/plain,service", pid: 4242 }) },
 ]
+
+// Registration addresses that are not service addresses, for the lookups below.
+const unusable = ["not a URL", "data:text/plain,service"]
+
+test("a service address is an absolute http: or https: URL", () => {
+  const accepted = ["http://127.0.0.1:4096", "http://[::1]:4096/", "https://opencode.example:8443"]
+  const refused = ["", "not a URL", "127.0.0.1:4096", "data:text/plain,service", "file:///api/info", "ws://127.0.0.1"]
+  expect(accepted.filter((url) => !serviceAddress(url))).toEqual([])
+  expect(refused.filter((url) => serviceAddress(url))).toEqual([])
+})
+
+// ACF (v2.4.3 merge review): a lookup only compares a registration, so one that is not a registration is no match, not
+// an error or a defect; B treated a file it could not decode the same way. Here the file keeps the running service's
+// own PID and password, so only its address makes it no registration.
+test("lookups find no match in a registration whose address is not a service address", async () => {
+  await using fixture = await serviceFixture()
+  const owner = fixture.spawn("ready")
+  await fixture.waitForFile()
+  const real = JSON.parse(await Bun.file(fixture.registration).text()) as { url: string }
+  const lookups = () =>
+    Promise.all([
+      discover({ file: fixture.registration }),
+      Effect.runPromise(Service.discover({ file: fixture.registration }).pipe(Effect.provide(NodeFileSystem.layer))),
+      Effect.runPromise(
+        Service.incumbent({ file: fixture.registration, url: real.url }).pipe(Effect.provide(NodeFileSystem.layer)),
+      ),
+    ])
+
+  // Control: the service's own registration is found by each lookup.
+  const [found, effectFound, incumbent] = await lookups()
+  expect(found?.url).toBe(real.url)
+  expect(effectFound?.url).toBe(real.url)
+  expect(incumbent?.state).toBe("ready")
+
+  for (const url of unusable) {
+    const text = JSON.stringify({ ...real, url })
+    await Bun.write(fixture.registration, text)
+    expect(await lookups()).toEqual([undefined, undefined, undefined])
+    expect(await Bun.file(fixture.registration).text()).toBe(text)
+  }
+  expect(owner.exitCode).toBe(null)
+})
 
 const quick = { promiseTimeout: 1_200 }
 
@@ -236,6 +293,8 @@ for (const client of clients) {
       if (!(error instanceof Error)) throw error
       expect(error.message).toContain("exists but could not be read")
       expect(error.message).toContain("delete that file")
+      // A known refusal: the CLI prints its message alone (packages/cli/src/index.ts).
+      expect((error as Error & Record<symbol, unknown>)[Symbol.for("acf.refusal")]).toBe(true)
       expect(await Bun.file(fixture.registration + ".started").exists()).toBe(false)
       expect(await Bun.file(fixture.registration).text()).toBe(file.text)
       expect(owner.exitCode).toBe(null)
@@ -243,10 +302,31 @@ for (const client of clients) {
       // A stop does not act on it either: nothing is signalled and the file stays as it is.
       const stopped = await client.stop(fixture.registration).catch((error: unknown) => error)
       expect(String(stopped)).toContain("exists but could not be read")
+      expect((stopped as Error & Record<symbol, unknown>)[Symbol.for("acf.refusal")]).toBe(true)
       expect(await Bun.file(fixture.registration).text()).toBe(file.text)
       expect(owner.exitCode).toBe(null)
     })
   }
+
+  // ACF (v2.4.3 merge review): the service answers 503 while it starts and while it stops, so the wait that ends on
+  // it names neither phase.
+  test(`${client.name}: a service still answering 503 at the deadline has not become ready`, async () => {
+    await using fixture = await serviceFixture()
+    const owner = fixture.spawn("starting")
+    await fixture.waitForFile()
+
+    const error = await client
+      .ensure({ file: fixture.registration, version: "test", command: fixture.command("record-start") }, quick)
+      .catch((error: unknown) => error)
+
+    expect(error).toBeInstanceOf(Error)
+    if (!(error instanceof Error)) throw error
+    expect(error.message).toBe("Timed out waiting for the background service to become ready")
+    // A timeout is not a known refusal: the CLI keeps its trace.
+    expect((error as Error & Record<symbol, unknown>)[knownRefusal]).toBeUndefined()
+    expect(await Bun.file(fixture.registration + ".started").exists()).toBe(false)
+    expect(owner.exitCode).toBe(null)
+  })
 
   test(`${client.name}: control: a missing registration is free for a new service`, async () => {
     await using fixture = await serviceFixture()
@@ -259,3 +339,30 @@ for (const client of clients) {
     expect(await Bun.file(fixture.registration + ".started").exists()).toBe(true)
   })
 }
+
+// ACF (v2.4.3 merge): a refusal that names what to do carries the mark the CLI prints as its message alone; a failure
+// that signals something unexpected does not, and keeps its trace.
+test("known service refusals carry the plain-print mark; unexpected failures do not", () => {
+  const info = { url: "http://127.0.0.1:4096", pid: 4242 }
+  const endpoint = { url: info.url }
+  const marked = (error: Error) => (error as Error & Record<symbol, unknown>)[knownRefusal] === true
+  expect(
+    [
+      busyError(info, defaultEnsureTiming),
+      unverifiedError(info, "answered HTTP 200"),
+      unreadableError("service.json"),
+      unconfirmed(info, true),
+      unconfirmed(info, false),
+      foreignPortError(info, [7, 8]),
+      lingering(info),
+    ].map(marked),
+  ).toEqual([true, true, true, true, true, true, true])
+  expect(foreignPortError(info, [7]).message).toBe(
+    "Port of http://127.0.0.1:4096 belongs to PID 7, not the registered service PID 4242; nothing was stopped. " +
+      "If PID 7 should not hold that port, end it with your system's process tools.",
+  )
+  const incompatible = decide({ info, endpoint, state: "ready", compatible: false }, {})
+  const failed = decide({ info, endpoint, version: "2.0.0", state: "failed", compatible: true }, {})
+  expect(incompatible._tag === "fail" && marked(incompatible.error)).toBe(true)
+  expect(failed._tag === "fail" && !marked(failed.error)).toBe(true)
+})

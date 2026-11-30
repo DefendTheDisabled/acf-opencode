@@ -65,13 +65,15 @@ A User Task is sent in one of two ways, and the agent chooses:
 
 - **It waits** (`async: false`), when its next step needs your answer. The task's form takes the prompt's place in its
   session, as a question does, and also appears in the other OpenCode clients (`opencode mini`, the web app, and editors
-  connected over ACP) as a question. Its title is the task's subject. Its first field carries the agent's explanation,
-  and, if the agent offered choices, its questions follow, each with a typed answer of your own as well. When you answer
-  on the form, the agent gets your answer and the task is done. When you leave the form (Esc), or a client that cannot
-  show forms (such as `opencode run`) cancels it, the agent is told the wait ended without an answer and goes on; the
-  task stays open, and you can answer it later as below. In the full TUI, a form whose explanation is too long for the
-  space left shows its beginning and a line pointing to the call above it when there is room for them, and otherwise
-  the question alone; the call always holds the full text.
+  connected over ACP) as a question. Over ACP, a form whose subject, field names, descriptions or choice labels contain
+  a credential word (such as password, token, secret or API key) is withheld: its wait ends, and the task stays open for
+  the full TUI. Its title is the task's subject. Its first field carries the agent's explanation, and, if the agent
+  offered choices, its questions follow, each with a typed answer of your own as well. When you answer on the form, the
+  agent gets your answer and the task is done. When you leave the form (Esc), or a client that cannot show forms (such
+  as `opencode run`) cancels it, the agent is told the wait ended without an answer and goes on; the task stays open,
+  and you can answer it later as below. In the full TUI, a form whose explanation is too long for the space left shows
+  its beginning and a line pointing to the call above it when there is room for them, and otherwise the question alone;
+  the call always holds the full text.
 - **It doesn't wait** (the default). The agent goes on working, and the task stays open until you answer it or the agent
   cancels it.
 

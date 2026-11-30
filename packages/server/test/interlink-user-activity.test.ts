@@ -134,6 +134,18 @@ it.live("T11: the User Activity route, off and on, with its cursor checks and cl
       const page = await read({ limit: 1 })
       if (page.status !== "page" || page.cursor === undefined) throw new Error("expected a cursor")
       expect(await texts({ cursor: page.cursor, limit: 1 })).toEqual(["first typed"])
+      // A graceful close keeps a running turn's claim, and the next managed boot resumes it in the session's Location
+      // (SessionRestart). Let the three turns end first, so the passive check below measures the reads alone.
+      const settled = async (attempt: number, quiet: number): Promise<boolean> => {
+        if (quiet === 3) return true
+        if (attempt === 200) return false
+        const time = (await client().session.get({ sessionID: session })).time
+        await Bun.sleep(50)
+        const idle = time.busy !== undefined && time.idle !== undefined && time.idle >= time.busy
+        return settled(attempt + 1, idle ? quiet + 1 : 0)
+      }
+      if (!(await settled(0, 0)))
+        throw new Error("Fixture precondition: the turns did not settle within 10 s; the restart would race recovery")
       return { session, first, second, cursor: page.cursor }
     })
 

@@ -10,7 +10,7 @@ import { Skill } from "@opencode/core/skill"
 import { Location } from "@opencode/schema/location"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { Global } from "@opencode/util/global"
-import { Clock, Context, Effect, Fiber, Layer, RcMap } from "effect"
+import { Clock, Context, Effect, Fiber, Layer } from "effect"
 import { HttpEffect, HttpRouter, HttpServer } from "effect/http"
 import { tempGlobalLayer } from "../../core/test/fixture/global"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -65,7 +65,8 @@ const fixture = Effect.fn("SkillListTest.fixture")(function* () {
 it.live("the first skill list for a location not yet loaded includes its configured skills", () =>
   Effect.gen(function* () {
     const value = yield* fixture()
-    expect(yield* RcMap.has(value.locations.rcMap, LocationServiceMap.canonical(value.location))).toBe(false)
+    // ACF: upstream #66690 replaced the map's exposed rcMap with `has`; the Location must still be unloaded here.
+    expect(yield* value.locations.has(value.location)).toBe(false)
     const first = yield* value.list()
     expect(first.status).toBe(200)
     expect(yield* value.names(first)).toContain("listed-skill")

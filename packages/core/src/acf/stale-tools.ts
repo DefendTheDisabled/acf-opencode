@@ -57,6 +57,8 @@ export function make(db: DB) {
                 return
               return { mark, change, H }
             }),
+            // A pure read: deferred keeps it on the committed snapshot while another connection writes (w1-db B1).
+            { behavior: "deferred" },
           )
           .pipe(Effect.orDie),
       ),

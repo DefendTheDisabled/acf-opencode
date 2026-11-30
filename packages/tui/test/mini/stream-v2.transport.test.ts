@@ -3944,7 +3944,7 @@ describe("V2 mini transport", () => {
       id: "evt_credential.updated",
       created: 0,
       type: "credential.updated",
-      data: {},
+      data: { integrationID: "openai", credentialID: "credential" },
     })
     for (const credentialID of ["credential", null])
       events.push({
@@ -4133,6 +4133,7 @@ describe("V2 mini transport", () => {
         description: "Inspect progress",
         status: "running",
         background: undefined,
+        call: "waited",
       },
     ])
 
@@ -4902,7 +4903,7 @@ describe("V2 mini transport", () => {
         model: { providerID: "test", id: "model" },
       },
     })
-    // Parent's background subagent tool.success adopts the child mid-discovery.
+    // ACF: the parent's async receipt adopts the child mid-discovery without itself reopening a finished execution.
     events.push({
       id: "evt_parent_input",
       created: 0,
@@ -4924,7 +4925,7 @@ describe("V2 mini transport", () => {
         sessionID: "ses_1",
         assistantMessageID: "msg_parent_a",
         id: "call_sub",
-        input: { agent: "explore", description: "Find things", prompt: "go", background: true },
+        input: { agent: "explore", description: "Find things", prompt: "go", async: true },
         executed: true,
       },
     })
@@ -4937,11 +4938,13 @@ describe("V2 mini transport", () => {
         sessionID: "ses_1",
         assistantMessageID: "msg_parent_a",
         id: "call_sub",
-        metadata: { sessionID: "ses_child", status: "running", output: "" },
+        metadata: { sessionID: "ses_child", status: "running", receipt: "started", output: "" },
         content: [{ type: "text", text: "" }],
         executed: true,
       },
     })
+    while (!states().some((state) => state.tabs.some((tab) => tab.sessionID === "ses_child"))) await Bun.sleep(0)
+    expect(states().at(-1)?.tabs).toMatchObject([{ sessionID: "ses_child", background: true, call: "outlasting" }])
     // The settled event arrives after adoption, so it applies directly.
     events.push({
       id: "evt_child_settled",
@@ -5043,6 +5046,52 @@ describe("V2 mini transport", () => {
         description: "Find things",
         status: "completed",
       },
+    ])
+    await transport.close()
+  })
+
+  test("replay limit counts only rendered messages and pages past bookkeeping rows", async () => {
+    const rows: SessionMessages = [
+      { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 5 } },
+      {
+        id: "msg_reply",
+        type: "assistant",
+        agent: "build",
+        model: { providerID: "test", id: "model" },
+        content: [{ type: "text", text: "latest reply" }],
+        time: { created: 4, completed: 4 },
+      },
+      { id: "msg_model", type: "model-switched", model: { providerID: "test", id: "model" }, time: { created: 3 } },
+      { id: "msg_prompt", type: "user", text: "latest prompt", time: { created: 2 } },
+      { id: "msg_old", type: "user", text: "older prompt", time: { created: 1 } },
+    ]
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const requests: unknown[] = []
+    spyOn(client.message, "list").mockImplementation((request) => {
+      requests.push(request)
+      const offset = Number(request.cursor ?? 0)
+      const data = rows.slice(offset, offset + (request.limit ?? 50))
+      return ok({ data, cursor: { next: String(offset + data.length) } })
+    })
+    const ui = footer()
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replay: true,
+      replayLimit: 2,
+      footer: ui.api,
+    })
+    expect(ui.commits.map((commit) => [commit.kind, commit.text])).toEqual([
+      ["user", "latest prompt"],
+      ["assistant", "latest reply"],
+    ])
+    expect(requests).toEqual([
+      { sessionID: "ses_1", limit: 2, order: "desc" },
+      { sessionID: "ses_1", limit: 1, cursor: "2" },
+      { sessionID: "ses_1", limit: 1, cursor: "3" },
     ])
     await transport.close()
   })

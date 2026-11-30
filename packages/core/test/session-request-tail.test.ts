@@ -7,6 +7,7 @@ import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import { Session } from "@opencode/schema/session"
+import { SessionMessage } from "@opencode/schema/session-message"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Location } from "@opencode/core/location"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -217,6 +218,66 @@ describe("SessionModelRequest request tail (CP-ocp-063)", () => {
       ])
     }),
   )
+
+  // ACF: v2.4.3. Upstream's stored-metadata attach (#63590) hands hooks plain records, so a hook can alias a stored
+  // item onto the tail and force Core to build a new class instance from it. Only that new item is request-only and
+  // unsourced; the stored occurrence keeps its flag-free class, its source and the boundary.
+  for (const policy of ["allow", "refuse"] as const)
+    it.effect(`T-9g an aliased stored item on the tail is a new, unsourced request-only copy (${policy})`, () =>
+      Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "context", (event) =>
+          Effect.sync(() => void event.tail?.push(event.messages[2]!)),
+        )
+        const stored = {
+          ...Message.make({ id: "msg_3", role: "user", content: "second question" }),
+          metadata: { k: 1 },
+        }
+        const messages = [...history().slice(0, 2), stored]
+        const source = { row: SessionMessage.ID.make("msg_3") }
+        const requests = yield* SessionModelRequest.Service.pipe(Effect.provide(SessionModelRequest.layer))
+        const prepared = yield* requests.primary({
+          ...input(messages),
+          model: policy === "allow" ? model : { ...model, notices: { default: "refuse" } },
+          sources: ["msg_1", "msg_2", "msg_3"],
+          identities: new Map([[stored, source]]),
+        })
+        const body = (yield* compileRequest(prepared.request)).body
+        const sent = prepared.request.messages
+        const durable = sent[2]!
+        // The caller's stored item is reused by later requests, so flagging it in place would mark history request-only.
+        expect(stored).toEqual({
+          ...Message.make({ id: "msg_3", role: "user", content: "second question" }),
+          metadata: { k: 1 },
+        })
+        expect("requestOnly" in stored).toBe(false)
+        expect(durable).not.toBe(stored)
+        expect(durable.requestOnly).toBeUndefined()
+        expect(prepared.sources?.get(durable)).toEqual(source)
+        expect(JSON.stringify(sent)).not.toContain('"metadata"')
+        expect(JSON.stringify(body)).not.toContain("requestOnly")
+        if (policy === "refuse") {
+          expect(sent).toHaveLength(3)
+          expect(blocks(body).map((block) => [block.text, block.cached])).toEqual([
+            ["first question", false],
+            ["first answer", false],
+            ["second question", true],
+          ])
+          return
+        }
+        const copy = sent[3]!
+        expect(sent).toHaveLength(4)
+        expect(copy).not.toBe(durable)
+        expect(copy.requestOnly).toBe(true)
+        expect(prepared.sources?.has(copy)).toBe(false)
+        expect(blocks(body).map((block) => [block.text, block.cached])).toEqual([
+          ["first question", false],
+          ["first answer", false],
+          ["second question", true],
+          ["second question", false],
+        ])
+      }).pipe(Effect.provideService(SessionModelTransport.Service, transport)),
+    )
 
   it.effect("T-9d a durable synthetic last message keeps the boundary when the tail is empty", () =>
     Effect.gen(function* () {

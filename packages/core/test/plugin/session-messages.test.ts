@@ -13,7 +13,7 @@ import { PluginTestLayer } from "./fixture"
 const it = testEffect(PluginTestLayer)
 const setup = Effect.gen(function* () {
   const plugins = yield* Plugin.Service
-  const context = yield* PluginHost.make(plugins)
+  const context = yield* PluginHost.make(plugins, "test")
   const bus = yield* Bus.Service
   const session = yield* context.session.create({ title: "CP-074 stored history" })
   const before = yield* bus.publish(SessionEvent.Synthetic, { sessionID: session.id, text: "before" })

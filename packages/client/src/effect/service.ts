@@ -9,11 +9,15 @@ import {
   busyError,
   decide,
   fallback,
+  foreignPortError,
   headers,
   isUninterruptibleDiskSleep,
+  knownRefusal,
   lingering,
   probeResult,
+  refuse,
   same,
+  serviceAddress,
   unconfirmed,
   unreadableError,
   unresponsiveOwner,
@@ -22,7 +26,7 @@ import {
 } from "../service-probe.js"
 
 export * from "../service.js"
-export { headers }
+export { headers, knownRefusal, refuse }
 /** Contents of the local service registration file. */
 export type Info = typeof Info.Type
 
@@ -57,6 +61,16 @@ export const incumbent = Effect.fn("service.incumbent")(function* (
   return { endpoint: found.endpoint, state: found.state }
 })
 
+/**
+ * ACF: fail, naming the file, when a registration file exists but is not a registration: it cannot be read or
+ * decoded, or its address is not an http: or https: URL. A missing file passes. For a direct managed start, which
+ * would otherwise take `incumbent`'s "no match" as leave to bind and register over the file.
+ */
+export const requireReadable = Effect.fn("service.requireReadable")(function* (options: DiscoverOptions = {}) {
+  if ((yield* record(options.file)) === "unreadable")
+    return yield* Effect.fail(unreadableError(options.file ?? fallback()))
+})
+
 // Idempotent ensure-running: reuses a healthy compatible server, replaces a
 // version-mismatched one, and otherwise spawns small contenders until a server
 // becomes discoverable. A contender is never killed merely for slow startup.
@@ -85,6 +99,8 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     })
   })
   let unanswered = false
+  // ACF: a confirmed service answered 503, which it does both while it starts and while it stops.
+  let unready = false
   let unreadable = false
   let busy: Info | undefined
   let unverified: { readonly info: Info; readonly detail: string } | undefined
@@ -100,7 +116,9 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
             new Error(
               unanswered
                 ? "Timed out waiting for the background service to respond"
-                : "Timed out waiting for the background service to start",
+                : unready
+                  ? "Timed out waiting for the background service to become ready"
+                  : "Timed out waiting for the background service to start",
             ))
   const found = yield* Effect.gen(function* () {
     const probedAt = yield* Clock.currentTimeMillis
@@ -110,6 +128,7 @@ export const ensure = Effect.fn("service.ensure")(function* (options: EnsureOpti
     const info = registration.info
     const service = registration.service
     unreadable = registration.unreadable
+    unready = service?.state === "waiting"
     // A server this call started can block its event loop while it boots, opening a large database on a slow disk.
     // The startup deadline bounds it rather than the unresponsive budget, so that boot is never killed and repeated.
     const owner = registration.timedOut && info !== undefined && !pool.spawned(info.pid) ? info : undefined
@@ -218,7 +237,9 @@ const record = Effect.fnUntraced(function* (file?: string) {
   if (Option.isNone(text)) return "unreadable" as const
   if (Option.isNone(text.value)) return undefined
   const info = yield* decode(text.value.value).pipe(Effect.option)
-  return Option.isSome(info) ? info.value : ("unreadable" as const)
+  // ACF: a registration whose address is not a service address (http: or https:) is not a registration either;
+  // probing it would fail as a defect.
+  return Option.isSome(info) && serviceAddress(info.value.url) ? info.value : ("unreadable" as const)
 })
 
 const read = Effect.fnUntraced(function* (file?: string) {
@@ -279,12 +300,7 @@ const terminate = Effect.fnUntraced(function* (
   if (current === undefined || !same(current, info)) return false
   const owners = yield* Effect.promise(() => listeners(info.url))
   if (owners !== null && owners.length === 0) return false
-  if (owners !== null && !owners.includes(info.pid))
-    return yield* Effect.fail(
-      new Error(
-        `Port of ${info.url} belongs to PID ${owners.join(", ")}, not the registered service PID ${info.pid}; nothing was stopped`,
-      ),
-    )
+  if (owners !== null && !owners.includes(info.pid)) return yield* Effect.fail(foreignPortError(info, owners))
   if (owners === null) return yield* Effect.fail(unconfirmed(info, how.automatic))
   // Terminal handoff is best-effort; it must never keep the old service running.
   yield* Effect.tryPromise(() =>
@@ -321,4 +337,4 @@ const forget = Effect.fnUntraced(function* (info: Info, options: { readonly file
 })
 
 /** Effect-based local service lifecycle operations. */
-export const Service = { discover, incumbent, ensure, stop, headers, Info }
+export const Service = { discover, incumbent, requireReadable, ensure, stop, headers, Info }

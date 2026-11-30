@@ -6,6 +6,7 @@ import type { createSessionTransport, SessionTransport, SessionTurnInput } from 
 import type { FooterEvent, MiniHost } from "../../src/mini/types"
 import { catalogModel, catalogProvider, stubCatalogLists } from "./fixture/catalog"
 import { createFooterApiFixture } from "./fixture/footer-api"
+import { createFetch } from "../fixture/tui-client"
 import { createTuiResolvedConfig } from "../fixture/tui-runtime"
 
 function defer<T>() {
@@ -51,13 +52,30 @@ afterEach(() => {
 })
 
 describe("run interactive runtime", () => {
-  test("ACF CP-ocp-122: the interrupt key's step chooses the session-only interrupt or the branch stop", async () => {
-    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+  test("ACF: Mini keeps interrupt steps separate from releasing a blocking wait", async () => {
+    const requests: { method: string; path: string }[] = []
+    const client = OpenCode.make({
+      baseUrl: "https://opencode.test",
+      fetch: createFetch((url, request) => {
+        if (request.method === "GET") return
+        requests.push({ method: request.method, path: url.pathname + url.search })
+        throw new Error("client went offline")
+      }).fetch,
+    })
+    const backgroundTrace: unknown[] = []
+    const miniHost = host()
+    miniHost.diagnostics.trace = {
+      write(type, data) {
+        if (type === "send.background") backgroundTrace.push(data)
+      },
+    }
     const ui = createFooterApiFixture()
     const lifecycle = defer<LifecycleInput>()
+    const allowTarget = defer<void>()
     const registered = defer<void>()
     const owns: Array<boolean | undefined> = []
     const interrupted = defer<void>()
+    const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve))
     stubCatalogLists(client, { providers: [catalogProvider("test", "Provider")], models: [] })
     spyOn(client.session, "get").mockResolvedValue({ agent: "build" } as never)
     spyOn(client.message, "list").mockResolvedValue({ data: [], cursor: {} } as never)
@@ -75,21 +93,24 @@ describe("run interactive runtime", () => {
     }
     const task = runInteractiveDeferredMode(
       {
-        host: host(),
+        host: miniHost,
         sdk: client,
         directory: "/tmp",
         agent: undefined,
         model: undefined,
         variant: undefined,
         files: [],
-        target: async () => ({
-          sessionID: "ses_two_step",
-          agent: "build",
-          model: { providerID: "test", modelID: "first" },
-          variant: undefined,
-          resume: true,
-          location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
-        }),
+        target: async () => {
+          await allowTarget.promise
+          return {
+            sessionID: "ses_two_step",
+            agent: "build",
+            model: { providerID: "test", modelID: "first" },
+            variant: undefined,
+            resume: true,
+            location: { directory: "/tmp", project: { id: "project", directory: "/tmp", canonical: "/tmp" } },
+          }
+        },
       },
       {
         createRuntimeLifecycle: async (input) => {
@@ -114,13 +135,30 @@ describe("run interactive runtime", () => {
     )
     try {
       const input = await lifecycle.promise
+      expect(input.onBackground).toBeDefined()
+      expect(input.getSessionID?.()).toBe("")
+      input.onBackground?.()
+      await nextTurn()
+      expect(requests).toEqual([])
+      expect(backgroundTrace).toEqual([])
+
+      allowTarget.resolve()
       await registered.promise
+      input.onBackground?.()
+      // Let the real client's rejection settle; the test must not catch it on the callback's behalf.
+      await nextTurn()
+      expect(requests).toEqual([{ method: "POST", path: "/api/session/ses_two_step/background" }])
+      expect(backgroundTrace).toEqual([{ sessionID: "ses_two_step" }])
+      expect(owns).toEqual([])
+
+      // CP-ocp-122: the step chooses the session-only interrupt or the branch stop.
       input.onInterrupt?.("session")
       input.onInterrupt?.("subagents")
       input.onInterrupt?.("branch")
       await interrupted.promise
       expect(owns).toEqual([true, false, false])
     } finally {
+      allowTarget.resolve()
       ui.api.close()
       await task
     }

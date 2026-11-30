@@ -1,7 +1,7 @@
 export * as InterlinkReads from "./reads.js"
 
 import { and, desc, eq, isNotNull, or, sql } from "drizzle-orm"
-import { Cause, DateTime, Effect, Option, RcMap } from "effect"
+import { Cause, DateTime, Effect, Option } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Database } from "../../database/database.js"
@@ -78,12 +78,11 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     const measure = rowPart.measure
     const measured = rowPart.measured
     /**
-     * Whether the session's Location is built or booting, read without loading it: the same probe the global Instance
-     * binding uses (`effect/app-node-builder.ts:16`), taken from the map this service holds, so it does not depend on
-     * where the node is built. The Location-scoped binding has no `live` (`location-services.ts:87-92`).
+     * Whether the session's Location is built or booting, without loading or borrowing it. Native Interlink is
+     * enabled in the managed server, whose Location map only holds default instances. Use the map directly: the
+     * Location-scoped Instance binding has no `live`.
      */
-    const loaded = (session: SessionSchema.Info) =>
-      RcMap.has(locations.rcMap, LocationServiceMap.canonical(session.location))
+    const loaded = (session: SessionSchema.Info) => locations.has(session.location)
 
     /** CP-102 P-2 with the services it reads; a session or agent gone meanwhile keeps the stored facts. */
     const readIdentity = (session: SessionSchema.Info) =>
@@ -133,7 +132,8 @@ export const make = (base: InterlinkBase.Part, rowPart: InterlinkRows.Part) =>
     /** D-21's exact whole-tool check: whether `interlink` is wholly available under these rules. */
     const shows = (rules: Permission.Ruleset) =>
       Effect.gen(function* () {
-        const snapshot = yield* (yield* Tool.Service).snapshot(rules)
+        const tools = yield* Tool.Service
+        const snapshot = yield* tools.snapshot(Permission.Policy.fromRules(rules))
         return snapshot.definitions.some((definition) => definition.name === InterlinkText.name)
       })
 

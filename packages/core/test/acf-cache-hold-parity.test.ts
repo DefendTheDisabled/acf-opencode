@@ -71,7 +71,7 @@ const it = testEffect(layer)
 
 /** The provider in its production shape: the native Anthropic package, a placeholder key the plugin replaces. */
 const install = Effect.fn(function* () {
-  const host = yield* PluginHost.make(yield* Plugin.Service)
+  const host = yield* PluginHost.make(yield* Plugin.Service, "test")
   const providers = {
     anthropic: {
       package: "aisdk:@ai-sdk/anthropic",
@@ -180,7 +180,7 @@ describe("A1/A2 parity through the runner, the real catalog and resolver, and th
       )
       const active = yield* sessions
         .prompt({ sessionID: current.root.id, text: "delegate work", resume: false })
-        .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id, force: false })), Effect.forkScoped)
+        .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id })), Effect.forkScoped)
       for (const _ of Array.from({ length: 60 })) {
         if (yield* Deferred.isDone(run.entered)) break
         yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 20)))

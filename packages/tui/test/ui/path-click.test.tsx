@@ -5,13 +5,15 @@ import { CodeRenderable, SyntaxStyle, TextRenderable } from "@opentui/core"
 import { createTestRenderer, ManualClock, MouseButtons, type MouseButton } from "@opentui/core/testing"
 import { testRender, useRenderer } from "@opentui/solid"
 import { onCleanup } from "solid-js"
+import { pathAt } from "../../src/ui/path-at"
 import { clickedPath, revealLink, tell } from "../../src/ui/path-click"
-import { planReveal, reveal, type Reveal } from "../../src/ui/reveal"
+import { linkPaths, planReveal, reveal, type Platform, type Reveal } from "../../src/ui/reveal"
+import { windowsPathMarkdown } from "../../src/ui/windows-path-markdown"
 import { fakeFiles, fixturePath } from "../fixture/fake-files"
 
 const where = process.platform === "win32" ? "win32" : "linux"
-// Paths this test controls, so what is drawn does not depend on the temp folder. A folder name starts with "_" on
-// purpose: paragraphs keep the backslash before it.
+// Paths this test controls, so what is drawn does not depend on the temp folder. The "_" distinguishes the exact
+// Windows path from the ordinary Markdown escape that the new renderer consumes before the click handler runs.
 const root = fixturePath("click")
 const deep = path.join(root, "_click paths", "deep")
 const spaced = path.join(deep, "report final.md")
@@ -26,7 +28,13 @@ const shown = async (candidates: string[] | undefined) => {
 }
 
 // Markdown lays out its blocks asynchronously, so wait until every `ready` text is on screen.
-async function mount(content: string, width: number, height = 60, ready = ["Saved", "Linked", `tab ${plain.slice(0, 3)}`]) {
+async function mount(
+  content: string,
+  width: number,
+  height = 60,
+  ready = ["Saved", "Linked", `tab ${plain.slice(0, 3)}`],
+  options: { platform?: Platform; streaming?: boolean; conceal?: boolean } = {},
+) {
   const hits: (string[] | undefined)[] = []
   let box: any
   function Transcript() {
@@ -38,10 +46,10 @@ async function mount(content: string, width: number, height = 60, ready = ["Save
         <box paddingLeft={3}>
           <markdown
             syntaxStyle={syntaxStyle}
-            content={content}
-            conceal
-            internalBlockMode="top-level"
-            onMouseUp={(event) => hits.push(clickedPath(renderer, event, where)?.candidates)}
+            content={options.conceal === false ? content : windowsPathMarkdown(content, options.streaming)}
+            streaming={options.streaming}
+            conceal={options.conceal !== false}
+            onMouseUp={(event) => hits.push(clickedPath(renderer, event, options.platform ?? where)?.candidates)}
           />
         </box>
       </scrollbox>
@@ -150,7 +158,8 @@ test("look-alikes, links, modified clicks and drags do nothing", async () => {
   expect(await view.click("notes.txt", 1)).toBeUndefined() // a link whose label is a path: the link handler owns it
   expect(await view.click("C:/x")).toBeUndefined()
   expect(await view.click("3:4/5")).toBeUndefined()
-  expect(await view.click("\\\\d+")).toBeUndefined()
+  // ACF: check the visible regex, not the doubled backslash the old Markdown renderer happened to show.
+  expect(await view.click("\\d+")).toBeUndefined()
   expect(await view.click("ratio")).toBeUndefined()
   expect(await view.click("and/or")).toBeUndefined()
   expect(await view.click("notes.txt", 0, { modifiers: { ctrl: true } })).toBeUndefined()
@@ -291,4 +300,131 @@ test("a text block scrolled inside itself maps the click to the row it shows", a
   const [x, y] = view.find("beta.txt")
   await view.app.mockMouse.click(x, y)
   expect(view.hits).toEqual([beta])
+})
+
+test("ACF: a literal path with escaped separators in prose reveals the exact folder the renderer draws", async () => {
+  const written = deep.replaceAll("\\", "\\\\")
+  using view = await mount(`Folder: ${written}.`, 100, 12, [deep])
+  expect(await shown(await view.click(deep))).toBe(deep)
+})
+
+test("ACF: Windows prose paths keep punctuation-prefixed segments and clicks use the displayed spelling", async () => {
+  const sentence = String.raw`C:\fixture\-drafts\.github\_report_\result.md`
+  const list = String.raw`C:\.github\issue.md`
+  const forward = "C:/fixture/.github/forward.md"
+  const quoted = String.raw`C:\Program Files\_child\readme.md`
+  const lines = [
+    `Sentence: ${sentence}.`,
+    `- List: ${list}`,
+    `Forward: ${forward}`,
+    `Quoted: "${quoted}"`,
+    String.raw`Escape: \*emphasis\*`,
+  ]
+  using view = await mount(lines.join("\n\n"), 105, 22, ["Sentence:", "List:", "*emphasis*"], { platform: "win32" })
+  expect(view.rows().some((row) => row.includes(`${sentence}.`))).toBe(true)
+  for (const name of [sentence, list, forward, quoted]) {
+    const [x, y] = view.cell(name)
+    expect(await view.clickAt(x + name.length - 1, y)).toEqual([name])
+  }
+  expect(await view.click("emphasis")).toBeUndefined()
+})
+
+test("ACF: backslash restoration does not unescape emphasis, code delimiters or entities", async () => {
+  const init = String.raw`C:\fixture\__init__.py`
+  // Even 0.8 drew the ordinary closing emphasis here. The backslash is restored; other Markdown keeps its meaning.
+  const shownInit = String.raw`C:\fixture\_init_.py`
+  const tick = "C:\\fixture\\`b\\`c.txt"
+  const entity = String.raw`C:\fixture\&amp;b.txt`
+  const lineEnd = String.raw`C:\fixture\_folder` + "\\"
+  const prose = `Init: ${init}\n\nTick: ${tick}\n\nEntity: ${entity}\n\nEOL: ${lineEnd}\nContinued.`
+  using view = await mount(prose, 100, 19, ["Init:", "Tick:", "Entity:", "Continued."], { platform: "win32" })
+  for (const displayed of [shownInit, tick, entity]) {
+    const [x, y] = view.cell(displayed)
+    expect(await view.clickAt(x + displayed.length - 1, y)).toEqual([displayed])
+  }
+  expect(await view.click(lineEnd)).toContain(lineEnd)
+  // The same backtick can close an actual code span; a directory's trailing separator must not consume it.
+  const code = `\`${lineEnd}\` outside`
+  expect(pathAt(code, 2, "win32")?.candidates).toEqual([lineEnd])
+  expect(pathAt(code, lineEnd.length + 1, "win32")).toBeUndefined()
+  // A regular hard break outside a path is not rewritten.
+  const ordinary = "A Markdown break\\\nnext."
+  expect(windowsPathMarkdown(ordinary)).toBe(ordinary)
+})
+
+test("ACF: code and destinations stay literal source; rendered link labels keep their own target", async () => {
+  const code = String.raw`C:\fixture\_code\example.txt`
+  const indented = String.raw`C:\fixture\_indented\example.txt`
+  const fenced = String.raw`C:\fixture\_fenced\example.txt`
+  const label = String.raw`C:\fixture\_label\link.txt`
+  const raw = String.raw`C:\fixture\_raw\target.txt`
+  const uri = "file:///C:/fixture/_correct/target.txt"
+  const explicit = `[${label}](${uri})`
+  const controls = [
+    `Code: \`${code}\``,
+    `    indent ${indented}`,
+    "```text\n" + fenced + "\n```",
+    `[Native destination](<${raw}>)`,
+    `[${label}]: ${uri}\n\n[${label}] or [${label}][]`,
+    String.raw`C:\\fixture\\_already\encoded.md`,
+    String.raw`Escape: \*emphasis\*`,
+  ]
+  for (const input of controls) expect(windowsPathMarkdown(input)).toBe(input)
+  const input = [explicit, ...controls.slice(0, 4)].join("\n\n")
+  using view = await mount(input, 100, 24, ["Native destination", "indent"], { platform: "win32" })
+  for (const name of [code, indented, fenced]) expect(await view.click(name)).toEqual([name])
+  expect(await view.click(label)).toBeUndefined() // An explicit link owns the click, not the Windows path in its label.
+  const target = view.app.renderer.getLinkAt(...view.cell(label))
+  expect(target).toBe(uri)
+  expect(linkPaths(target!, "win32")).toEqual(["C:/fixture/_correct/target.txt"])
+  // An unencoded link destination still means what native Markdown parses; the display fix cannot retarget the link.
+  expect(view.app.renderer.getLinkAt(...view.cell("Native destination"))).toBe(String.raw`C:\fixture_raw\target.txt`)
+})
+
+test("ACF: UNC paths retain their two separators without changing network refusal or local WSL reveal", async () => {
+  const remote = String.raw`\\nas\share\_private\report.md`
+  const wsl = String.raw`\\wsl$\Ubuntu\.config\config.json`
+  using view = await mount(`Remote: ${remote}\n\nWSL: ${wsl}`, 100, 10, ["Remote:", "WSL:"], { platform: "wsl" })
+  const calls: string[][] = []
+  const plans: Reveal[] = []
+  const options = {
+    platform: "wsl",
+    output: async (args: string[]) => (calls.push(args), plain + "\n"),
+    run: async (plan: Reveal) => (plans.push(plan), true),
+  } as const
+  const remoteHit = await view.click(remote)
+  expect(remoteHit).toEqual([remote])
+  expect(await reveal(remoteHit!, options)).toEqual({ type: "network", path: remote })
+  expect(calls).toEqual([])
+  expect(plans).toEqual([])
+  const wslHit = await view.click(wsl)
+  expect(wslHit).toEqual([wsl])
+  expect(await reveal(wslHit!, options)).toEqual({ type: "shown", path: wsl })
+  expect(calls).toEqual([["wslpath", "-u", wsl]])
+  expect(plans).toEqual([planReveal(wsl, "wsl")!])
+})
+
+test("ACF: table paths cannot be confused with the same spelling in another row without a separator", async () => {
+  const correct = String.raw`C:\fixture\_row\cell.md`
+  const distinct = String.raw`C:\fixture_row\cell.md`
+  using view = await mount(`| Path |\n| :--- |\n| ${correct} |\n| ${distinct} |`, 100, 14, ["Path"], {
+    platform: "win32",
+  })
+  expect(await view.click(correct)).toEqual([correct])
+  expect(await view.click(distinct)).toEqual([distinct])
+})
+
+test("ACF: path rendering does not put escape bytes into Markdown source or a streaming code span", async () => {
+  const path = String.raw`C:\fixture\_code\sample.md`
+  const earlier = String.raw`C:\fixture\.github\sample.md`
+  const input = `First: ${earlier}\n\nProvisional: \`${path}\n`
+  expect(windowsPathMarkdown(input, true)).toBe(
+    `First: ${String.raw`C:\fixture\\\.github\sample.md`}\n\nProvisional: \`${path}\n`,
+  )
+  using source = await mount(input, 90, 10, ["First:", "Provisional:"], { platform: "win32", conceal: false })
+  expect(await source.click(earlier)).toContain(earlier)
+  expect(await source.click(path)).toEqual([path])
+  using live = await mount(input, 90, 10, ["First:", "Provisional:"], { platform: "win32", streaming: true })
+  expect(await live.click(earlier)).toEqual([earlier])
+  expect(await live.click(path)).toEqual([path])
 })

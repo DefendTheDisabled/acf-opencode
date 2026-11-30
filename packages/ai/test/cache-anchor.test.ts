@@ -5,22 +5,19 @@ import { describe, expect } from "bun:test"
 import { Effect } from "effect"
 import {
   ai,
+  AssistantMessage,
   CacheHint,
   CompactionCheckpointResponse,
   CompactionResponse,
   LanguageModel,
-  LLMRequest,
+  type LLMRequest,
+  Media,
   Message,
   ProviderID,
   ToolCallPart,
+  UserMessage,
 } from "../src/effect.js"
-import {
-  Auth,
-  LLMClient,
-  type TransportDef,
-  type TransportExecuteOptions,
-  type WebSocketChannelExecutor,
-} from "../src/route.js"
+import { Auth, LLMClient, type TransportExecuteOptions, type WebSocketChannelExecutor } from "../src/route.js"
 import type {
   AnyRoute,
   CompactOperation,
@@ -29,7 +26,7 @@ import type {
   StreamOptions,
   TriggerCompactOperation,
 } from "../src/route/client.js"
-import type { HttpMiddleware } from "../src/route/transport/index.js"
+import type { HttpMiddleware, Transport } from "../src/route/transport/index.js"
 import { AnthropicMessages } from "../src/protocols/anthropic-messages.js"
 import { Anthropic, GoogleVertexMessages, MiniMax } from "../src/providers/index.js"
 import { normalizeToolHistory } from "../src/tool-history.js"
@@ -49,6 +46,7 @@ const checkpointResponse = () =>
 interface Block {
   readonly type: string
   readonly text?: string
+  readonly tool?: { readonly definition?: { readonly name: string; readonly cache_control?: unknown } }
   readonly tool_use_id?: string
   readonly is_error?: boolean
   readonly cache_control?: unknown
@@ -97,9 +95,15 @@ const markers = (body: Body) =>
     ...(body.tools ?? []).flatMap((tool, i) => (tool.cache_control ? [[`tools.${i}`, tool.cache_control]] : [])),
     ...(body.system ?? []).flatMap((part, i) => (part.cache_control ? [[`system.${i}`, part.cache_control]] : [])),
     ...body.messages.flatMap((message, i) =>
-      message.content.flatMap((block, j) =>
-        block.cache_control ? [[`messages.${i}.content.${j}`, block.cache_control]] : [],
-      ),
+      message.content.flatMap((block, j) => {
+        const path = `messages.${i}.content.${j}`
+        return [
+          ...(block.cache_control ? [[path, block.cache_control]] : []),
+          ...(block.tool?.definition?.cache_control
+            ? [[`${path}.tool.definition`, block.tool.definition.cache_control]]
+            : []),
+        ]
+      }),
     ),
   ])
 
@@ -144,7 +148,7 @@ const expectMoved = (plain: Sent, anchored: Sent, endpoint: string) => {
   )
   expect(after).toEqual(expected)
   expect(Object.keys(after)).toHaveLength(Object.keys(before).length)
-  expect(strip(anchored.body, [endpoint])).toEqual(strip(plain.body, ["system.0"]))
+  expect(JSON.stringify(strip(anchored.body, [endpoint]))).toBe(JSON.stringify(strip(plain.body, ["system.0"])))
   expect(anchored.url).toBe(plain.url)
 }
 
@@ -174,7 +178,9 @@ const system = [
   { type: "text" as const, text: "Project instructions" },
 ]
 const row = (id: string, role: "user" | "assistant", text: string) =>
-  new Message({ id, role, content: [Message.text(text)] })
+  role === "user"
+    ? new UserMessage({ id, role, content: [Message.text(text)] })
+    : new AssistantMessage({ id, role, content: [Message.text(text)] })
 const conversation = [
   row("msg_u1", "user", "First question"),
   row("msg_a1", "assistant", "First answer"),
@@ -183,7 +189,7 @@ const conversation = [
 const ANCHOR: Key = { message: "msg_a1" }
 const ENDPOINT = "messages.1.content.0"
 
-const history = (model: LanguageModel, input: Partial<Parameters<typeof ai.request>[0]> = {}) =>
+const history = (model: LanguageModel, input: Partial<Omit<Parameters<typeof ai.request>[0], "prompt">> = {}) =>
   ai.request({ model, system, tools: [tool], messages: conversation, ...input })
 
 /** AUTO's layout on the native route: last tool, first and last system part, conversation tail. */
@@ -308,11 +314,12 @@ describe("CP-ocp-126 cache anchor: route and policy (3.9 item 2)", () => {
     Effect.gen(function* () {
       const request = history(native)
       // Core's model.request hook rebinds the route endpoint after the request is built (model-request.ts).
-      const moved = LLMRequest.update(request, {
+      const moved = {
+        ...request,
         model: LanguageModel.update(request.model, {
           route: request.model.route.with({ endpoint: { baseURL: "https://anthropic-proxy.example.test/v1" } }),
         }),
-      })
+      }
       expect(moved.model.route.id).toBe("anthropic-messages")
       expect(String(moved.model.provider)).toBe("anthropic")
       const result = yield* pair(moved, ANCHOR)
@@ -385,11 +392,12 @@ describe("CP-ocp-126 cache anchor: configured body overrides (M1, native compile
         const model =
           origin === "route"
             ? LanguageModel.update(native, { route: native.route.with({ http }) })
-            : LanguageModel.update(native, { defaults: { http } })
+            : LanguageModel.update(native, { options: { http } })
         const request = history(model)
         expect(request.http?.body).toBeUndefined()
-        expect(model.route.defaults.http?.body).toEqual(origin === "route" ? http.body : undefined)
-        expect(model.defaults?.http?.body).toEqual(origin === "model" ? http.body : undefined)
+        expect(model.route.options?.http?.body).toEqual(origin === "route" ? http.body : undefined)
+        // v2.4.3 folds route defaults into model.options at model construction.
+        expect(model.options?.http?.body).toEqual(http.body)
 
         const seen: CompiledRequest[] = []
         const trial = yield* pair(request, ANCHOR, { observe: (compiled) => void seen.push(compiled) })
@@ -400,6 +408,30 @@ describe("CP-ocp-126 cache anchor: configured body overrides (M1, native compile
         expectMoved(control.plain, control.anchored, ENDPOINT)
       }),
     )
+
+  it.effect("a request-body override wins over the model default, and both effective bodies decline", () =>
+    Effect.gen(function* () {
+      const control = yield* pair(history(native), ANCHOR)
+      expectMoved(control.plain, control.anchored, ENDPOINT)
+      const overlay = (label: string) =>
+        (control.plain.body.system ?? []).map((block) => ({ ...block, text: `${label}: ${block.text}` }))
+      const modelBody = { system: overlay("Model"), metadata: { user_id: "fixture-model-user" } }
+      const requestBody = { system: overlay("Request") }
+      const model = LanguageModel.update(native, { options: { http: { body: modelBody } } })
+      for (const [selected, input, system, metadata] of [
+        [model, {}, modelBody.system, modelBody.metadata],
+        [native, { http: { body: requestBody } }, requestBody.system, undefined],
+        [model, { http: { body: requestBody } }, requestBody.system, modelBody.metadata],
+      ] as const) {
+        const result = yield* pair(history(selected, input), ANCHOR)
+        expect(system).toHaveLength(2)
+        expect(result.plain.body.system).toEqual(system)
+        expect(result.plain.body.metadata).toEqual(metadata)
+        expectAutoLayout(result.plain)
+        expectDeclined(result.plain, result.anchored)
+      }
+    }),
+  )
 
   // Section 3.4: only a nonempty body declines, so an empty overlay keeps the anchor.
   it.effect("still moves under an empty overlay, whose wire is the no-overlay wire", () =>
@@ -419,7 +451,7 @@ describe("CP-ocp-126 cache anchor: normalization shifts the endpoint (3.9 item 4
     Effect.gen(function* () {
       const raw = [
         row("msg_u1", "user", "Start"),
-        new Message({ id: "msg_a1", role: "assistant", content: [call("call_open")] }),
+        new AssistantMessage({ id: "msg_a1", role: "assistant", content: [call("call_open")] }),
         row("msg_u2", "user", "Interrupted, continue"),
         row("msg_a2", "assistant", "Second answer"),
         row("msg_u3", "user", "Latest question"),
@@ -450,7 +482,7 @@ describe("CP-ocp-126 cache anchor: normalization shifts the endpoint (3.9 item 4
       const first = Message.tool({ id: "call_1", name: "stale-name", result: "one", resultType: "text" })
       const raw = [
         row("msg_u1", "user", "Start"),
-        new Message({ id: "msg_a1", role: "assistant", content: [call("call_1"), call("call_2")] }),
+        new AssistantMessage({ id: "msg_a1", role: "assistant", content: [call("call_1"), call("call_2")] }),
         Message.system("Mid-tool update."),
         first,
         Message.tool({ id: "call_2", name: "lookup", result: "two", resultType: "text" }),
@@ -488,10 +520,10 @@ describe("CP-ocp-126 cache anchor: normalization shifts the endpoint (3.9 item 4
     Effect.gen(function* () {
       const raw = [
         row("msg_u1", "user", "Start"),
-        new Message({ id: "msg_a1", role: "assistant", content: [call("call_reused")] }),
+        new AssistantMessage({ id: "msg_a1", role: "assistant", content: [call("call_reused")] }),
         Message.tool({ id: "call_reused", name: "lookup", result: "real", resultType: "text" }),
         row("msg_u2", "user", "Again"),
-        new Message({ id: "msg_a2", role: "assistant", content: [call("call_reused")] }),
+        new AssistantMessage({ id: "msg_a2", role: "assistant", content: [call("call_reused")] }),
         row("msg_u3", "user", "Latest question"),
       ]
       const request = history(native, { messages: raw })
@@ -527,6 +559,82 @@ describe("CP-ocp-126 cache anchor: normalization shifts the endpoint (3.9 item 4
 
       const control = yield* pair(request, { message: "msg_unique" })
       expectMoved(control.plain, control.anchored, textPath(control.plain.body, "Unique candidate"))
+    }),
+  )
+})
+
+describe("CP-ocp-126 cache anchor: v2.4.3 tool changes and media", () => {
+  const toolUpdates = LanguageModel.update(native, {
+    capabilities: { systemUpdates: true, tools: { updates: ["add"] } },
+  })
+  const toolUpdate = (name: string, cache?: CacheHint) => Message.tools({ add: [{ ...tool, name, cache }] })
+
+  it.effect("skips retained tool changes beside the anchor and at the canonical tail", () =>
+    Effect.gen(function* () {
+      const messages = [
+        conversation[0]!,
+        toolUpdate("candidate_neighbor"),
+        ...conversation.slice(1),
+        toolUpdate("after_tail"),
+      ]
+      const result = yield* pair(history(toolUpdates, { messages }), ANCHOR)
+      const additions = result.plain.body.messages.flatMap((message) =>
+        message.content.filter((block) => block.type === "tool_addition"),
+      )
+      // Neither update folded into the initial tool list. The trailing one is not a usable AUTO tail.
+      expect(additions.map((block) => block.tool?.definition?.name)).toEqual(["candidate_neighbor", "after_tail"])
+      expect(result.plain.body.messages.at(-1)?.content).toEqual([additions[1]!])
+      expect(result.plain.body.tools?.map((tool) => tool.name)).toEqual(["lookup"])
+      expect(markers(result.plain.body)[textPath(result.plain.body, "Latest question")]).toBeDefined()
+      expectMoved(result.plain, result.anchored, textPath(result.plain.body, "First answer"))
+    }),
+  )
+
+  it.effect("declines a manual hint nested in a retained tool addition", () =>
+    Effect.gen(function* () {
+      const request = (cache?: CacheHint) =>
+        history(toolUpdates, {
+          tools: [],
+          messages: [conversation[0]!, toolUpdate("added", cache), ...conversation.slice(1)],
+        })
+      const control = yield* pair(request(), ANCHOR)
+      expectMoved(control.plain, control.anchored, textPath(control.plain.body, "First answer"))
+
+      const result = yield* pair(request(new CacheHint({ type: "ephemeral", ttl: "1h" })), ANCHOR)
+      const added = result.plain.body.messages
+        .flatMap((message) => message.content)
+        .find((block) => block.type === "tool_addition")
+      expect(added?.tool?.definition).toMatchObject({ name: "added", cache_control: { type: "ephemeral", ttl: "1h" } })
+      expect(Object.keys(markers(result.plain.body))).toHaveLength(4)
+      expectDeclined(result.plain, result.anchored)
+    }),
+  )
+
+  it.effect("moves the marker to the video block emitted after a caption by the new lowerer", () =>
+    Effect.gen(function* () {
+      const clip = new UserMessage({
+        id: "msg_clip",
+        role: "user",
+        content: [Message.text("Video caption"), Message.media(Media.base64("AAECAw==", "video/mp4"))],
+      })
+      const result = yield* pair(
+        history(native, {
+          providerOptions: { cacheControl: { type: "ephemeral", ttl: "1h" } },
+          messages: [clip, ...conversation.slice(1)],
+        }),
+        { message: "msg_clip" },
+      )
+      expectAutoLayout(result.plain)
+      const endpoint = pathOf(result.plain.body, (block, role) => role === "user" && block.type === "video")
+      expect(result.plain.body.messages[0]?.content[1]).toMatchObject({
+        type: "video",
+        source: { type: "base64", media_type: "video/mp4", data: "AAECAw==" },
+      })
+      expectMoved(result.plain, result.anchored, endpoint)
+      expect(Object.values(markers(result.anchored.body))).toEqual(
+        Array.from({ length: 4 }, () => ({ type: "ephemeral", ttl: "1h" })),
+      )
+      expect(result.anchored.body.cache_control).toBeUndefined()
     }),
   )
 })
@@ -594,7 +702,7 @@ describe("CP-ocp-126 cache anchor: the carrier stays compile-only (3.9 item 10)"
       expect("cacheAnchor" in request).toBe(false)
       expect(request.providerOptions).toEqual(control[0]!.request.providerOptions)
       expect(request.http).toEqual(control[0]!.request.http)
-      expect(request.metadata).toEqual(control[0]!.request.metadata)
+      expect(request.headers).toEqual(control[0]!.request.headers)
       // The observer saw the anchored layout, so the observed request is the one the compiler marked.
       expect(compiled[0]!.body).toEqual(anchored.body)
     }),
@@ -662,9 +770,9 @@ describe("CP-ocp-126 cache anchor: the carrier stays compile-only (3.9 item 10)"
   )
 
   /** Wraps a route's own transport and records the options its `execute` receives, the transport-level handoff. */
-  const executeSpy = <Body, Prepared>(transport: TransportDef<Body, Prepared, unknown>) => {
+  const executeSpy = <Body, Prepared>(transport: Transport<Body, Prepared, unknown>) => {
     const seen: Array<TransportExecuteOptions | undefined> = []
-    const spy: TransportDef<Body, Prepared, unknown> = {
+    const spy: Transport<Body, Prepared, unknown> = {
       ...transport,
       execute: (prepared, request, runtime, options) => {
         seen.push(options)
@@ -842,7 +950,12 @@ describe("CP-ocp-126 cache anchor: donor, tail and endpoint guards", () => {
     Effect.gen(function* () {
       const messages = [
         ...conversation,
-        new Message({ id: "msg_ro", role: "user", content: [Message.text("Step limit reached.")], requestOnly: true }),
+        new UserMessage({
+          id: "msg_ro",
+          role: "user",
+          content: [Message.text("Step limit reached.")],
+          requestOnly: true,
+        }),
       ]
       const result = yield* pair(history(native, { messages }), { message: "msg_ro" })
       // Witness: the request-only message is emitted, unmarked, after AUTO's tail.

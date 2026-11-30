@@ -57,7 +57,7 @@ const install = Effect.fn(function* (
   defaults: ReadonlyArray<{ readonly provider: string; readonly model: string; readonly value: Choice }> = [],
 ) {
   const plugin = yield* Plugin.Service
-  const host = yield* PluginHost.make(plugin)
+  const host = yield* PluginHost.make(plugin, "test")
   yield* host.model.transform((editor) =>
     defaults.forEach((item) =>
       editor.update(item.provider, item.model, (model) => {
@@ -132,7 +132,7 @@ describe("CP-ocp-075 notice policy through configuration, model transforms and M
     Effect.gen(function* () {
       const providers = yield* Provider.Service
       const plugin = yield* Plugin.Service
-      const host = yield* PluginHost.make(plugin)
+      const host = yield* PluginHost.make(plugin, "test")
       const gateway = Provider.ID.make("gateway")
       // The catalog's base model carries `settings`, as production's claude-opus-5-5 does behind its opus-5-5 alias.
       yield* providers.transform((editor) => {

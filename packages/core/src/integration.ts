@@ -11,7 +11,7 @@ import {
   Exit,
   Fiber,
   Layer,
-  Schedule,
+  Queue,
   Schema,
   Scope,
   Stream,
@@ -66,6 +66,8 @@ export type OAuthAuthorization = {
   | {
       readonly mode: "auto"
       readonly callback: Effect.Effect<Credential.OAuth, unknown>
+      /** Hands `callback` the redirect URL a user pasted, for when the browser cannot reach this machine. */
+      readonly submit?: (redirect: string) => Effect.Effect<void, unknown>
     }
   | {
       readonly mode: "code"
@@ -78,6 +80,11 @@ export interface OAuthImplementation {
   readonly method: OAuthMethod
   readonly authorize: (answer: Form.Answer) => Effect.Effect<OAuthAuthorization, unknown, Scope.Scope>
   readonly refresh?: (credential: Credential.OAuth) => Effect.Effect<Credential.OAuth, unknown>
+  /**
+   * Signs the credential out remotely when it is removed; a failure is logged and the removal stands. ACF (V2-8 S2): it
+   * runs only after a custody-checked removal succeeds, so a refused removal never ends the sign-in.
+   */
+  readonly revoke?: (credential: Credential.OAuth) => Effect.Effect<void, unknown>
   readonly label?: (credential: Credential.OAuth) => string | undefined
 }
 
@@ -373,14 +380,9 @@ type PendingCommandAttempt = {
   scope: Scope.Closeable
   time: AttemptTime
 }
-type TerminalCommandAttempt = {
-  status: "complete" | "failed" | "expired"
-  integrationID: ID
-  message?: string
-  removeAt: number
-  time: AttemptTime
-}
-type CommandAttemptEntry = PendingCommandAttempt | TerminalCommandAttempt
+type CommandAttemptEntry = PendingCommandAttempt | TerminalAttempt
+
+type AttemptRef<Pending> = SynchronizedRef.SynchronizedRef<Map<AttemptID, Pending | TerminalAttempt>>
 
 const layer = Layer.effect(
   Service,
@@ -403,75 +405,62 @@ const layer = Layer.effect(
     const state = State.create<Data, Editor>({
       name: "integration",
       initial: () => ({ integrations: new Map<ID, Entry>() }),
-      editor: (editor) => ({
-        list: () => Array.from(editor.integrations.values(), (entry) => entry.ref),
-        get: (id) => editor.integrations.get(id)?.ref,
-        update: (id, update) => {
+      editor: (editor) => {
+        const ensure = (id: ID): Entry => {
+          // ACF: entry() also carries the method owners and actions (changes index V2-8).
           const current = editor.integrations.get(id) ?? entry(id)
           if (!editor.integrations.has(id)) editor.integrations.set(id, current)
-          update(current.ref)
-          current.ref.id = id
-        },
-        remove: (id) => editor.integrations.delete(id),
-        method: {
-          list: (integrationID) => editor.integrations.get(integrationID)?.methods ?? [],
-          update: (implementation, owner) => {
-            const current = editor.integrations.get(implementation.integrationID) ?? entry(implementation.integrationID)
-            if (!editor.integrations.has(implementation.integrationID)) {
-              editor.integrations.set(implementation.integrationID, current)
-            }
-            const index = current.methods.findIndex((method) => {
-              if (method.type !== implementation.method.type) return false
-              if (method.type === "oauth" && implementation.method.type === "oauth")
-                return method.id === implementation.method.id
-              if (method.type === "command" && implementation.method.type === "command")
-                return method.id === implementation.method.id
-              if (method.type === "external" && implementation.method.type === "external")
-                return method.id === implementation.method.id
-              return true
-            })
-            if (index === -1) current.methods.push(implementation.method)
-            else current.methods[index] = implementation.method
-            if ("authorize" in implementation) {
-              current.implementations.set(implementation.method.id, implementation)
-            }
-            if (implementation.method.type === "oauth" || implementation.method.type === "external") {
-              const key = ownerKey(implementation.method.type, implementation.method.id)
-              if (owner) current.owners.set(key, owner)
-              if (!owner) current.owners.delete(key)
-            }
+          return current
+        }
+        return {
+          list: () => Array.from(editor.integrations.values(), (entry) => entry.ref),
+          get: (id) => editor.integrations.get(id)?.ref,
+          update: (id, update) => {
+            const current = ensure(id)
+            update(current.ref)
+            current.ref.id = id
           },
-          remove: (integrationID, method) => {
-            const current = editor.integrations.get(integrationID)
-            if (!current) return
-            const index = current.methods.findIndex((candidate) => {
-              if (candidate.type !== method.type) return false
-              if (candidate.type === "oauth" && method.type === "oauth") return candidate.id === method.id
-              if (candidate.type === "command" && method.type === "command") return candidate.id === method.id
-              if (candidate.type === "external" && method.type === "external") return candidate.id === method.id
-              return true
-            })
-            if (index !== -1) current.methods.splice(index, 1)
-            if (method.type === "oauth") current.implementations.delete(method.id)
-            if (method.type === "oauth" || method.type === "external")
-              current.owners.delete(ownerKey(method.type, method.id))
+          remove: (id) => editor.integrations.delete(id),
+          method: {
+            list: (integrationID) => editor.integrations.get(integrationID)?.methods ?? [],
+            update: (implementation, owner) => {
+              const current = ensure(implementation.integrationID)
+              const index = current.methods.findIndex((method) => sameMethod(method, implementation.method))
+              if (index === -1) current.methods.push(implementation.method)
+              else current.methods[index] = implementation.method
+              if ("authorize" in implementation) {
+                current.implementations.set(implementation.method.id, implementation)
+              }
+              // ACF (V2-8 S2): the winning registration's owner, for plugin row custody.
+              if (implementation.method.type === "oauth" || implementation.method.type === "external") {
+                const key = ownerKey(implementation.method.type, implementation.method.id)
+                if (owner) current.owners.set(key, owner)
+                if (!owner) current.owners.delete(key)
+              }
+            },
+            remove: (integrationID, method) => {
+              const current = editor.integrations.get(integrationID)
+              if (!current) return
+              const index = current.methods.findIndex((candidate) => sameMethod(candidate, method))
+              if (index !== -1) current.methods.splice(index, 1)
+              if (method.type === "oauth") current.implementations.delete(method.id)
+              if (method.type === "oauth" || method.type === "external")
+                current.owners.delete(ownerKey(method.type, method.id))
+            },
           },
-        },
-        action: {
-          list: (integrationID) =>
-            Array.from(editor.integrations.get(integrationID)?.actions.values() ?? [], (item) => item.action),
-          update: (implementation) => {
-            const current = editor.integrations.get(implementation.integrationID) ?? entry(implementation.integrationID)
-            if (!editor.integrations.has(implementation.integrationID)) {
-              editor.integrations.set(implementation.integrationID, current)
-            }
-            current.actions.set(implementation.action.id, implementation)
+          // ACF (V2-8 S1): integration actions.
+          action: {
+            list: (integrationID) =>
+              Array.from(editor.integrations.get(integrationID)?.actions.values() ?? [], (item) => item.action),
+            update: (implementation) => {
+              ensure(implementation.integrationID).actions.set(implementation.action.id, implementation)
+            },
+            remove: (integrationID, actionID) => {
+              editor.integrations.get(integrationID)?.actions.delete(actionID)
+            },
           },
-          remove: (integrationID, actionID) => {
-            editor.integrations.get(integrationID)?.actions.delete(actionID)
-          },
-        },
-      }),
+        }
+      },
       notify: State.changes(
         (data) =>
           Array.from(data.integrations.values(), (entry) => project(entry, resolveConnections(entry, []))).toSorted(
@@ -552,70 +541,20 @@ const layer = Layer.effect(
       return error instanceof Error ? error.message : String(error)
     }
 
-    const settle = Effect.fnUntraced(function* (attemptID: AttemptID, exit: Exit.Exit<Credential.OAuth, unknown>) {
+    // Claims a pending attempt for settlement. A failed exit records the failure and closes the attempt.
+    const claim = Effect.fnUntraced(function* <Pending extends PendingAttempt | PendingCommandAttempt>(
+      ref: AttemptRef<Pending>,
+      attemptID: AttemptID,
+      exit: Exit.Exit<unknown, unknown>,
+    ) {
       const now = yield* Clock.currentTimeMillis
-      const attempt = yield* SynchronizedRef.modify(attempts, (current) => {
+      const attempt = yield* SynchronizedRef.modify(ref, (current) => {
         const match = current.get(attemptID)
         if (!match || match.status !== "pending" || match.persisting) return [undefined, current]
-        const next = Exit.isSuccess(exit)
+        const next: Pending | TerminalAttempt = Exit.isSuccess(exit)
           ? { ...match, persisting: true }
-          : {
-              status: "failed" as const,
-              integrationID: match.integrationID,
-              message: message(exit.cause),
-              time: match.time,
-              removeAt: now + terminalRetention,
-            }
-        return [match, new Map(current).set(attemptID, next)]
-      })
-      if (!attempt) return
-      if (Exit.isFailure(exit)) {
-        yield* close(attempt.scope)
-        return
-      }
-
-      yield* Effect.gen(function* () {
-        const persistence = yield* Effect.suspend(() => {
-          const implementation = state
-            .get()
-            .integrations.get(attempt.integrationID)
-            ?.implementations.get(attempt.methodID)
-          return createCredential({
-            integrationID: attempt.integrationID,
-            label: attempt.label ?? implementation?.label?.(exit.value),
-            value: exit.value,
-          })
-        }).pipe(Effect.asVoid, Effect.exit)
-        const settledAt = yield* Clock.currentTimeMillis
-        const terminal: TerminalAttempt = Exit.isSuccess(persistence)
-          ? {
-              status: "complete",
-              integrationID: attempt.integrationID,
-              time: attempt.time,
-              removeAt: settledAt + terminalRetention,
-            }
           : {
               status: "failed",
-              integrationID: attempt.integrationID,
-              message: message(persistence.cause),
-              time: attempt.time,
-              removeAt: settledAt + terminalRetention,
-            }
-        // Persisting attempts cannot be cancelled, expired, or claimed again.
-        yield* SynchronizedRef.update(attempts, (current) => new Map(current).set(attemptID, terminal))
-        yield* persistence
-      }).pipe(Effect.ensuring(close(attempt.scope)))
-    }, Effect.uninterruptible)
-
-    const settleCommand = Effect.fnUntraced(function* (attemptID: AttemptID, exit: Exit.Exit<string, unknown>) {
-      const now = yield* Clock.currentTimeMillis
-      const attempt = yield* SynchronizedRef.modify(commandAttempts, (current) => {
-        const match = current.get(attemptID)
-        if (!match || match.status !== "pending" || match.persisting) return [undefined, current]
-        const next = Exit.isSuccess(exit)
-          ? { ...match, persisting: true }
-          : {
-              status: "failed" as const,
               integrationID: match.integrationID,
               message: message(exit.cause),
               time: match.time,
@@ -623,19 +562,18 @@ const layer = Layer.effect(
             }
         return [match, new Map(current).set(attemptID, next)]
       })
-      if (!attempt) return
-      if (Exit.isFailure(exit)) {
-        yield* close(attempt.scope)
-        return
-      }
+      if (attempt && Exit.isFailure(exit)) yield* close(attempt.scope)
+      return attempt
+    })
 
-      const persistence = yield* createCredential({
-        integrationID: attempt.integrationID,
-        label: attempt.label,
-        value: Credential.Key.make({ type: "key", key: exit.value }),
-      }).pipe(Effect.asVoid, Effect.exit)
+    const record = Effect.fnUntraced(function* <Pending extends PendingAttempt | PendingCommandAttempt>(
+      ref: AttemptRef<Pending>,
+      attemptID: AttemptID,
+      attempt: Pending,
+      persistence: Exit.Exit<void, unknown>,
+    ) {
       const settledAt = yield* Clock.currentTimeMillis
-      const terminal: TerminalCommandAttempt = Exit.isSuccess(persistence)
+      const terminal: TerminalAttempt = Exit.isSuccess(persistence)
         ? {
             status: "complete",
             integrationID: attempt.integrationID,
@@ -649,18 +587,53 @@ const layer = Layer.effect(
             time: attempt.time,
             removeAt: settledAt + terminalRetention,
           }
-      yield* SynchronizedRef.update(commandAttempts, (current) => new Map(current).set(attemptID, terminal))
+      yield* SynchronizedRef.update(ref, (current) => new Map(current).set(attemptID, terminal))
+    })
+
+    const settle = Effect.fnUntraced(function* (attemptID: AttemptID, exit: Exit.Exit<Credential.OAuth, unknown>) {
+      const attempt = yield* claim(attempts, attemptID, exit)
+      if (!attempt || Exit.isFailure(exit)) return
+      yield* Effect.gen(function* () {
+        const persistence = yield* Effect.suspend(() => {
+          const implementation = state
+            .get()
+            .integrations.get(attempt.integrationID)
+            ?.implementations.get(attempt.methodID)
+          return createCredential({
+            integrationID: attempt.integrationID,
+            label: attempt.label ?? implementation?.label?.(exit.value),
+            value: exit.value,
+          })
+        }).pipe(Effect.asVoid, Effect.exit)
+        // Persisting attempts cannot be cancelled, expired, or claimed again.
+        yield* record(attempts, attemptID, attempt, persistence)
+        yield* persistence
+      }).pipe(Effect.ensuring(close(attempt.scope)))
+    }, Effect.uninterruptible)
+
+    const settleCommand = Effect.fnUntraced(function* (attemptID: AttemptID, exit: Exit.Exit<string, unknown>) {
+      const attempt = yield* claim(commandAttempts, attemptID, exit)
+      if (!attempt || Exit.isFailure(exit)) return
+      const persistence = yield* createCredential({
+        integrationID: attempt.integrationID,
+        label: attempt.label,
+        value: Credential.Key.make({ type: "key", key: exit.value }),
+      }).pipe(Effect.asVoid, Effect.exit)
+      yield* record(commandAttempts, attemptID, attempt, persistence)
       yield* close(attempt.scope)
     }, Effect.uninterruptible)
 
-    const scrub = Effect.fnUntraced(function* () {
+    const scrub = Effect.fnUntraced(function* <Pending extends PendingAttempt | PendingCommandAttempt>(
+      ref: AttemptRef<Pending>,
+      expire: (attemptID: AttemptID, attempt: Pending) => Effect.Effect<void>,
+    ) {
       const now = yield* Clock.currentTimeMillis
-      const expired = yield* SynchronizedRef.modify(attempts, (current) => {
+      const expired = yield* SynchronizedRef.modify(ref, (current) => {
         const next = new Map(current)
-        const closed: { attemptID: AttemptID; integrationID: ID; scope: Scope.Closeable }[] = []
+        const closed: [AttemptID, Pending][] = []
         for (const [id, attempt] of current) {
           if (attempt.status === "pending" && !attempt.persisting && attempt.time.expires <= now) {
-            closed.push({ attemptID: id, integrationID: attempt.integrationID, scope: attempt.scope })
+            closed.push([id, attempt])
             next.set(id, {
               status: "expired",
               integrationID: attempt.integrationID,
@@ -673,43 +646,55 @@ const layer = Layer.effect(
         }
         return [closed, next]
       })
-      yield* Effect.forEach(
-        expired,
-        (attempt) =>
-          Effect.logInfo("integration oauth attempt closed", {
-            integrationID: attempt.integrationID,
-            attemptID: attempt.attemptID,
-            reason: "expired",
-          }).pipe(Effect.andThen(close(attempt.scope))),
-        { discard: true },
-      )
+      yield* Effect.forEach(expired, ([id, attempt]) => expire(id, attempt), { discard: true })
     })
 
-    const scrubCommands = Effect.fnUntraced(function* () {
-      const now = yield* Clock.currentTimeMillis
-      const expired = yield* SynchronizedRef.modify(commandAttempts, (current) => {
+    const cancel = Effect.fnUntraced(function* <Pending extends PendingAttempt | PendingCommandAttempt>(
+      ref: AttemptRef<Pending>,
+      input: { readonly integrationID: ID; readonly attemptID: AttemptID },
+      before: Effect.Effect<void> = Effect.void,
+    ) {
+      const attempt = yield* SynchronizedRef.modify(ref, (current) => {
+        const match = current.get(input.attemptID)
+        if (!match || match.integrationID !== input.integrationID || match.status !== "pending" || match.persisting)
+          return [undefined, current]
         const next = new Map(current)
-        const scopes: Scope.Closeable[] = []
-        for (const [id, attempt] of current) {
-          if (attempt.status === "pending" && !attempt.persisting && attempt.time.expires <= now) {
-            scopes.push(attempt.scope)
-            next.set(id, {
-              status: "expired",
-              integrationID: attempt.integrationID,
-              time: attempt.time,
-              removeAt: now + terminalRetention,
-            })
+        next.delete(input.attemptID)
+        return [match, next]
+      })
+      if (!attempt) return
+      yield* before
+      yield* Scope.close(attempt.scope, Exit.void)
+    })
+
+    // Arm each scrubber timer only while its map has entries so idle Locations keep no timers pending.
+    const startScrubber = Effect.fnUntraced(function* <Pending extends PendingAttempt | PendingCommandAttempt>(
+      ref: AttemptRef<Pending>,
+      expire: (attemptID: AttemptID, attempt: Pending) => Effect.Effect<void>,
+    ) {
+      const wake = yield* Queue.sliding<void>(1)
+      yield* Effect.gen(function* () {
+        while (true) {
+          yield* Queue.clear(wake)
+          if ((yield* SynchronizedRef.get(ref)).size === 0) {
+            yield* Queue.take(wake)
             continue
           }
-          if (attempt.status !== "pending" && attempt.removeAt <= now) next.delete(id)
+          yield* Effect.sleep(scrubInterval)
+          yield* scrub(ref, expire)
         }
-        return [scopes, next]
-      })
-      yield* Effect.forEach(expired, close, { discard: true })
+      }).pipe(Effect.forkIn(scope, { startImmediately: true }))
+      return () => Queue.offerUnsafe(wake, undefined)
     })
 
-    yield* scrub().pipe(Effect.repeat(Schedule.spaced(scrubInterval)), Effect.forkIn(scope))
-    yield* scrubCommands().pipe(Effect.repeat(Schedule.spaced(scrubInterval)), Effect.forkIn(scope))
+    const wakeOAuth = yield* startScrubber(attempts, (attemptID, attempt) =>
+      Effect.logInfo("integration oauth attempt closed", {
+        integrationID: attempt.integrationID,
+        attemptID,
+        reason: "expired",
+      }).pipe(Effect.andThen(close(attempt.scope))),
+    )
+    const wakeCommand = yield* startScrubber(commandAttempts, (_, attempt) => close(attempt.scope))
 
     const connectOAuth = Effect.fn("Integration.oauth.connect")(function* (input: {
       readonly integrationID: ID
@@ -722,10 +707,8 @@ const layer = Layer.effect(
         return yield* Effect.die(new Error(`OAuth method not found: ${input.integrationID}/${input.methodID}`))
       }
       const answer = input.answer ?? {}
-      if (method.method.form) {
-        const invalid = Form.validateFields(method.method.form) ?? Form.validateAnswer(method.method.form, answer)
-        if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
-      }
+      const invalid = answerError(method.method.form, answer)
+      if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
       const attemptScope = yield* Scope.fork(scope)
       const authorization = yield* authorize(method.authorize(answer)).pipe(
         Scope.provide(attemptScope),
@@ -747,6 +730,7 @@ const layer = Layer.effect(
           time,
         }),
       )
+      wakeOAuth()
       if (authorization.mode === "auto") {
         yield* authorization.callback.pipe(
           Effect.exit,
@@ -759,6 +743,7 @@ const layer = Layer.effect(
         url: authorization.url,
         instructions: authorization.instructions,
         mode: authorization.mode,
+        ...(authorization.mode === "auto" && authorization.submit ? { paste: true } : {}),
         time,
       })
     })
@@ -790,6 +775,7 @@ const layer = Layer.effect(
           time,
         }),
       )
+      wakeCommand()
 
       yield* Effect.gen(function* () {
         const handle = yield* processes.spawn(
@@ -859,25 +845,9 @@ const layer = Layer.effect(
             .get()
             .integrations.get(credential.integrationID)
             ?.implementations.get(credential.value.methodID)?.refresh
-          const expiring = (value: Credential.OAuth) =>
-            Clock.currentTimeMillis.pipe(
-              Effect.map((now) => value.expires <= now + Duration.toMillis(Duration.minutes(5))),
-            )
-          if (!refresh || !(yield* expiring(credential.value))) return credential.value
-          return yield* authorize(
-            credentials.lock(
-              credential.id,
-              Effect.gen(function* () {
-                // Another Location may have refreshed while this caller waited.
-                const current = yield* credentials.get(credential.id)
-                if (!current || current.value.type !== "oauth") return undefined
-                if (!(yield* expiring(current.value))) return current.value
-                const value = yield* refresh(current.value).pipe(Effect.timeout("30 seconds"))
-                yield* credentials.update(current.id, { value })
-                return value
-              }),
-            ),
-          )
+          if (!refresh || !Credential.expiring(credential.value, yield* Clock.currentTimeMillis))
+            return credential.value
+          return yield* authorize(credentials.refresh(credential.id, { stale: Credential.expiring, refresh }))
         }),
         key: Effect.fn("Integration.connection.key")(function* (input) {
           const method = state
@@ -886,13 +856,8 @@ const layer = Layer.effect(
             ?.methods.find((method) => method.type === "key")
           if (!method) return yield* Effect.die(new Error(`Key method not found: ${input.integrationID}`))
           const answer = input.answer ?? {}
-          if (method.form) {
-            const invalid = Form.validateFields(method.form) ?? Form.validateAnswer(method.form, answer)
-            if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
-          }
-          if (!method.form && Object.keys(answer).length > 0) {
-            return yield* new AuthorizationError({ cause: new Error("Key method does not accept a form answer") })
-          }
+          const invalid = answerError(method.form, answer, "Key")
+          if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
           yield* createCredential({
             integrationID: input.integrationID,
             label: input.label,
@@ -911,13 +876,8 @@ const layer = Layer.effect(
           if (method?.type !== "external")
             return yield* new AuthorizationError({ cause: new Error(`External method not found: ${input.methodID}`) })
           const answer = input.answer ?? {}
-          if (method.form) {
-            const invalid = Form.validateFields(method.form) ?? Form.validateAnswer(method.form, answer)
-            if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
-          }
-          if (!method.form && Object.keys(answer).length > 0) {
-            return yield* new AuthorizationError({ cause: new Error("External method does not accept a form answer") })
-          }
+          const invalid = answerError(method.form, answer, "External")
+          if (invalid) return yield* new AuthorizationError({ cause: new Error(invalid) })
           yield* createCredential({
             integrationID: input.integrationID,
             label: input.label,
@@ -932,12 +892,43 @@ const layer = Layer.effect(
         update: Effect.fn("Integration.connection.update")((credentialID, updates, options) =>
           credentials.update(credentialID, updates, options?.owner ? { allow: custody(options.owner) } : undefined),
         ),
-        remove: Effect.fn("Integration.connection.remove")((credentialID, options) =>
-          credentials.remove(credentialID, {
+        remove: Effect.fn("Integration.connection.remove")(function* (credentialID, options) {
+          // Upstream #64947 revokes an OAuth sign-in at its issuer on logout. ACF (V2-8 S2): no read before the removal.
+          // The custody-checked removal runs first and hands back the row it deleted, and only that row is revoked: a
+          // refused (foreign or active) row's sign-in is never ended, an operator can still delete a row whose value
+          // cannot be decoded (without a revoke), and the token revoked is the one the deleted row held. The revoke runs
+          // after the removal's transaction. A revoke failure still leaves the local row removed, as upstream.
+          const deleted: { credential?: Credential.Info } = {}
+          const result = yield* credentials.remove(credentialID, {
             ...(options?.owner ? { allow: custody(options.owner) } : {}),
             ...(options?.ifInactive ? { ifInactive: true } : {}),
-          }),
-        ),
+            removed: (credential) => (deleted.credential = credential),
+          })
+          const credential = deleted.credential
+          const value = credential?.value
+          const implementation =
+            credential && value?.type === "oauth"
+              ? state.get().integrations.get(credential.integrationID)?.implementations.get(value.methodID)
+              : undefined
+          // ACF: a method that is not registered here (its plugin not active yet, or not loaded at this Location) cannot
+          // sign out; say so rather than skip it silently. A registered method without `revoke` has nothing to do.
+          if (credential && value?.type === "oauth" && !implementation)
+            yield* Effect.logWarning("remote sign-out was not attempted: the sign-in method is not registered", {
+              integrationID: credential.integrationID,
+              methodID: value.methodID,
+            })
+          const revoke = implementation?.revoke
+          if (credential && value?.type === "oauth" && revoke)
+            yield* revoke(value).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("remote sign-out was not confirmed; the local credential was removed", {
+                  integrationID: credential.integrationID,
+                  cause,
+                }),
+              ),
+            )
+          return result
+        }),
         status: Effect.fn("Integration.connection.status")(function* (input) {
           const key = statusKey(input.integrationID, input.connection)
           if (Equal.equals(statuses.get(key), input.status)) return
@@ -986,6 +977,9 @@ const layer = Layer.effect(
           })
           if (!attempt) return yield* new AttemptNotFoundError(input)
           if (attempt.status !== "pending") return
+          // The attempt still settles through its callback; clients keep polling status for the result.
+          if (attempt.authorization.mode === "auto" && attempt.authorization.submit && input.code !== undefined)
+            return yield* authorize(attempt.authorization.submit(input.code))
           if (attempt.authorization.mode === "code" && input.code === undefined) {
             return yield* new CodeRequiredError({ attemptID: input.attemptID })
           }
@@ -999,23 +993,17 @@ const layer = Layer.effect(
           yield* settle(input.attemptID, exit)
           if (Exit.isFailure(exit)) return yield* exit
         }),
-        cancel: Effect.fn("Integration.oauth.cancel")(function* (input) {
-          const attempt = yield* SynchronizedRef.modify(attempts, (current) => {
-            const match = current.get(input.attemptID)
-            if (!match || match.integrationID !== input.integrationID || match.status !== "pending" || match.persisting)
-              return [undefined, current]
-            const next = new Map(current)
-            next.delete(input.attemptID)
-            return [match, next]
-          })
-          if (!attempt) return
-          yield* Effect.logInfo("integration oauth attempt closed", {
-            integrationID: input.integrationID,
-            attemptID: input.attemptID,
-            reason: "cancelled",
-          })
-          yield* Scope.close(attempt.scope, Exit.void)
-        }),
+        cancel: Effect.fn("Integration.oauth.cancel")((input) =>
+          cancel(
+            attempts,
+            input,
+            Effect.logInfo("integration oauth attempt closed", {
+              integrationID: input.integrationID,
+              attemptID: input.attemptID,
+              reason: "cancelled",
+            }),
+          ),
+        ),
       },
       command: {
         connect: connectCommand,
@@ -1034,21 +1022,19 @@ const layer = Layer.effect(
           }
           return { status: attempt.status, time: attempt.time }
         }),
-        cancel: Effect.fn("Integration.command.cancel")(function* (input) {
-          const attempt = yield* SynchronizedRef.modify(commandAttempts, (current) => {
-            const match = current.get(input.attemptID)
-            if (!match || match.integrationID !== input.integrationID || match.status !== "pending" || match.persisting)
-              return [undefined, current]
-            const next = new Map(current)
-            next.delete(input.attemptID)
-            return [match, next]
-          })
-          if (attempt) yield* Scope.close(attempt.scope, Exit.void)
-        }),
+        cancel: Effect.fn("Integration.command.cancel")((input) => cancel(commandAttempts, input)),
       },
     })
   }),
 )
+
+const sameMethod = (a: Method, b: Method) => a.type === b.type && (!("id" in a) || !("id" in b) || a.id === b.id)
+
+// Methods without a form reject answers when named; OAuth ignores answers it has no form for.
+const answerError = (form: ReadonlyArray<Form.Field> | undefined, answer: Form.Answer, method?: string) => {
+  if (form) return Form.validateFields(form) ?? Form.validateAnswer(form, answer)
+  if (method && Object.keys(answer).length > 0) return `${method} method does not accept a form answer`
+}
 
 export const node = makeLocationNode({
   service: Service,

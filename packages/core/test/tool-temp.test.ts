@@ -9,6 +9,8 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { FileMutation } from "@opencode/core/file-mutation"
+import { FileWrite } from "@opencode/core/file-write"
+import { Flag } from "@opencode/core/flag"
 import { Formatter } from "@opencode/core/formatter"
 import { Location } from "@opencode/core/location"
 import { Permission } from "@opencode/core/permission"
@@ -38,6 +40,8 @@ const tools = makeLocationNode({
     Environment.node,
     FileAccess.node,
     FileMutation.node,
+    FileWrite.node,
+    Flag.node,
     Formatter.node,
     Location.node,
     Permission.node,

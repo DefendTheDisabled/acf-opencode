@@ -108,7 +108,9 @@ describe("Goal reminder on refusing routes", () => {
               expect(JSON.stringify(messages)).toBe(before)
               return
             }
-            const index = last === "user" ? messages.length - 2 : messages.length - 1
+            // ACF: upstream v2.4.3's placement (#65788): right after the first message (the compaction summary in a
+            // real request). B put it before a final user prompt, else at the end; both differ from index 1 here.
+            const index = 1
             const text = messages[index]!.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
             expect(text).toContain(reminder)
             expect(text).toContain(visible)

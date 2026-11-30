@@ -2,15 +2,20 @@ export * as SessionModelRequest from "./model-request.js"
 
 import {
   ai,
-  GenerationOptions,
+  AssistantMessage,
+  type ContentPart,
+  GENERATION_KEYS,
   type GenerationOptionsFields,
-  HttpOptions,
   LanguageModel,
   type LLM,
-  LLMRequest,
+  type LLMRequest,
   type Media,
+  type MediaPart,
   Message,
   SystemPart,
+  ToolMessage,
+  type ToolResultPart,
+  UserMessage,
 } from "@opencode/ai/effect"
 import type { HttpMiddleware, StreamOptions } from "@opencode/ai/route"
 import type {
@@ -20,6 +25,7 @@ import type {
   SessionGenerate,
   SessionRequest,
   SessionRequestKind,
+  SessionRequestMessage,
   SessionTitle,
   NoticePolicy,
 } from "@opencode/plugin/effect/session"
@@ -57,7 +63,6 @@ const IMAGE_BYTES_TRIGGER = 25 * 1024 * 1024 // 25 MiB
 const IMAGE_BYTES_TARGET = 15 * 1024 * 1024 // 15 MiB
 const IMAGE_REMOVED =
   "[This image was removed to reduce the request size and is no longer visible. Do not make claims about its contents from memory. If needed, retrieve it again with an available tool or ask the user to attach it again.]"
-const GENERATION_KEYS = new Set(Object.keys(GenerationOptions.fields))
 // Used when the catalog has no output limit for the model.
 const OUTPUT_TOKEN_FALLBACK = 32_000
 // No reply needs more, however much the model allows.
@@ -150,8 +155,8 @@ export interface Input {
   readonly model: SessionRunnerModel.Resolved
   readonly tools?: Tool.Snapshot
   readonly system: Array<SystemPart>
-  readonly messages: Array<Message>
-  readonly toolChoice?: LLM.RequestInput["toolChoice"]
+  readonly messages: Array<SessionRequestMessage>
+  readonly toolChoice?: LLM.LLMRequestInput["toolChoice"]
   /** Only the durable runner may use a stateful WebSocket. */
   readonly webSocket?: "session"
   /** Prompt size, measured by the provider or estimated. The default output limit leaves room for it. */
@@ -207,15 +212,45 @@ export const baseTranscript = (input: {
         metadata: { experimental: { instructions: input.initial } },
       },
     ].filter((part) => part.text.length > 0),
-    ...toLLMMessagesWithSources(
+    ...withMetadata(
       input.messages,
-      input.model.ref,
-      providerMetadataKey,
-      input.identities ?? false,
-      input.items,
-      input.labels,
+      toLLMMessagesWithSources(
+        input.messages,
+        input.model.ref,
+        providerMetadataKey,
+        input.identities ?? false,
+        input.items,
+        input.labels,
+      ),
     ),
   }
+}
+
+/**
+ * Hooks read each stored message's metadata on the messages built from it; `prepare` strips it before the request
+ * (upstream #63590). ACF: CP-ocp-097. The attach copies an item, so the copy takes its source. Exported for the
+ * handover oracle, which compares what hooks see before and after a handover.
+ */
+export const withMetadata = (
+  rows: ReadonlyArray<PresentedMessage>,
+  converted: ReturnType<typeof toLLMMessagesWithSources>,
+) => {
+  const metadata = new Map(rows.flatMap((row) => (row.metadata === undefined ? [] : [[row.id, row.metadata] as const])))
+  const messages = converted.messages.map((item, index): SessionRequestMessage => {
+    const value = item.id === converted.sources[index] ? metadata.get(item.id) : undefined
+    return value === undefined ? item : ContextIdentity.carry(item, { ...item, metadata: value }, converted.identities)
+  })
+  return { ...converted, messages }
+}
+
+/**
+ * Strips the stored metadata hooks could read, so it never reaches the provider (upstream #63590). ACF: CP-ocp-097.
+ * It also normalizes a hook's plain record to its role class here, as `ai.request` would later, so a certified plain
+ * replacement keeps its source; a class instance passes through and an unsourced record stays unsourced.
+ */
+const withoutMetadata = (message: SessionRequestMessage, sources: Map<Message, Source>): Message => {
+  const { metadata, ...rest } = message
+  return ContextIdentity.carry(message, Message.make(metadata === undefined ? message : rest), sources)
 }
 
 const mimeToModality = (mime: string) => {
@@ -258,30 +293,48 @@ const replaceMedia = (
   messages: LLMRequest["messages"],
   replace: (media: { mime: string; name: string | undefined; bytes: () => number }) => string | undefined,
   sources?: Map<Message, Source>,
-) =>
-  messages.map((message) => {
-    const content = message.content.map((part) => {
-      if (part.type === "media") {
-        const text = replace({ mime: part.media.mediaType, name: part.filename, bytes: () => mediaBytes(part.media) })
-        return text === undefined ? part : Message.text(text)
-      }
-      if (part.type !== "tool-result" || part.result.type !== "content") return part
-      const result = part.result
-      const value = result.value.map((item): Content => {
-        if (item.type !== "file") return item
-        const text = replace({ mime: item.mime, name: item.name, bytes: () => item.uri.length })
-        return text === undefined ? item : { type: "text", text }
-      })
-      return value.every((item, index) => item === result.value[index])
-        ? part
-        : { ...part, result: { ...result, value } }
+) => {
+  const media = (part: MediaPart) => {
+    const text = replace({ mime: part.media.mediaType, name: part.filename, bytes: () => mediaBytes(part.media) })
+    return text === undefined ? part : Message.text(text)
+  }
+  const toolResult = (part: ToolResultPart) => {
+    if (part.result.type !== "content") return part
+    const result = part.result
+    const value = result.value.map((item): Content => {
+      if (item.type !== "file") return item
+      const text = replace({ mime: item.mime, name: item.name, bytes: () => item.uri.length })
+      return text === undefined ? item : { type: "text", text }
     })
-    if (content.every((part, index) => part === message.content[index])) return message
-    const result = new Message({ ...message, content })
-    const source = sources?.get(message)
-    if (source) sources?.set(result, source)
-    return result
-  })
+    return value.every((item, index) => item === result.value[index]) ? part : { ...part, result: { ...result, value } }
+  }
+  const rewrite = (message: Message): Message => {
+    switch (message.role) {
+      case "system":
+        return message
+      case "user": {
+        const content = message.content.map((part) => (part.type === "media" ? media(part) : part))
+        return sameParts(content, message.content) ? message : new UserMessage({ ...message, content })
+      }
+      case "assistant": {
+        const content = message.content.map((part) => {
+          if (part.type === "media") return media(part)
+          return part.type === "tool-result" ? toolResult(part) : part
+        })
+        return sameParts(content, message.content) ? message : new AssistantMessage({ ...message, content })
+      }
+      case "tool": {
+        const content = message.content.map(toolResult)
+        return sameParts(content, message.content) ? message : new ToolMessage({ ...message, content })
+      }
+    }
+  }
+  // ACF: CP-ocp-097. A rewritten message keeps its source.
+  return messages.map((message) => ContextIdentity.carry(message, rewrite(message), sources))
+}
+
+const sameParts = (next: ReadonlyArray<ContentPart>, previous: ReadonlyArray<ContentPart>) =>
+  next.every((part, index) => part === previous[index])
 
 export const unsupportedParts = (
   messages: LLMRequest["messages"],
@@ -341,7 +394,7 @@ export const layer = Layer.effect(
   Effect.gen(function* () {
     const hooks = yield* PluginHooks.Service
     const transport = yield* SessionModelTransport.Service
-    const app = yield* App.Metadata
+    const app = yield* App.Service
     const bus = yield* Bus.Service
     const contextPreparation = yield* Effect.serviceOption(ContextPrepare.Service)
     const prepare = Effect.fn("SessionModelRequest.prepare")(function* <
@@ -403,41 +456,42 @@ export const layer = Layer.effect(
       const providerOptions = Object.fromEntries(entries.filter(([k]) => !GENERATION_KEYS.has(k)))
       const affinity = SessionAffinity.get(session)
       // Plugins' request-only messages go last, after every hook, flagged so automatic cache placement skips them
-      // and the conversation's cached prefix keeps advancing (CP-ocp-063).
+      // and the conversation's cached prefix keeps advancing (CP-ocp-063). Tail messages are new and unsourced, even
+      // when a caller passes a stored message's object.
       const messages = ContextIdentity.apply(
         [
-          ...shaped.messages,
-          ...(shaped.tail ?? []).map((message) => new Message({ ...Message.make(message), requestOnly: true })),
+          ...shaped.messages.map((message) => withoutMetadata(message, identities)),
+          ...(shaped.tail ?? []).map((message) => Message.make({ ...Message.make(message), requestOnly: true })),
         ],
         input.labels ?? [],
         identities,
       )
       const base = ai.request({
         model: model.model,
-        http: {
-          headers: {
-            "x-opencode-session-id": session.id,
-            ...(session.parentID ? { "x-opencode-parent-session-id": session.parentID } : {}),
-            "x-session-affinity": affinity,
-            "X-Session-Id": affinity,
-            ...(session.parentID ? { "x-parent-session-id": session.parentID } : {}),
-            "User-Agent": App.useragent(app),
-            "x-opencode-project": session.projectID,
-            "x-opencode-session": affinity,
-            "x-opencode-client": app.name,
-          },
+        headers: {
+          "x-opencode-session-id": session.id,
+          ...(session.parentID ? { "x-opencode-parent-session-id": session.parentID } : {}),
+          "x-session-affinity": affinity,
+          "X-Session-Id": affinity,
+          ...(session.parentID ? { "x-parent-session-id": session.parentID } : {}),
+          "User-Agent": App.useragent(app),
+          "x-opencode-project": session.projectID,
+          "x-opencode-session": affinity,
+          "x-opencode-client": app.name,
         },
         // TODO: Persist cache lineage so nested forks reuse the root session's cache key.
         promptCacheKey: /^ses_[0-9a-f]{64}$/.test(affinity) ? affinity.slice(4) : affinity,
         cache: model.cache?.ttl === undefined ? undefined : { ttl: model.cache.ttl },
         system: shaped.system,
+        // Upstream strips the stored metadata hooks could read here. ACF strips it with the tail above, before labels,
+        // so each rebuilt message keeps its source (CP-ocp-097); it still never reaches the provider.
         messages: boundImages(
           unsupportedParts(messages, model.capabilities, model.model.provider, identities),
           identities,
         ),
         tools: Array.from(hooked, ([name, t]) => ({ ...t, name })),
         toolChoice: input.toolChoice,
-        generation: Object.keys(generation).length === 0 ? undefined : generation,
+        ...generation,
         providerOptions: Object.keys(providerOptions).length === 0 ? undefined : providerOptions,
       })
 
@@ -445,13 +499,14 @@ export const layer = Layer.effect(
       const modelHook = yield* hooks.trigger("session", "model.request", {
         ...scope,
         baseURL,
-        headers: { ...base.http?.headers },
+        headers: { ...base.headers },
       })
       const route =
         modelHook.baseURL !== undefined && modelHook.baseURL !== baseURL
           ? base.model.route.with({ endpoint: { baseURL: modelHook.baseURL } })
           : base.model.route
-      // The warning used to end assistant. Preserve Copilot initiation without changing its general tail policy.
+      // ACF: CP-ocp-063. The warning used to end assistant. Preserve Copilot initiation without changing its general
+      // tail policy.
       const last = base.messages.at(-1)
       const warning =
         model.ref.providerID === "github-copilot" &&
@@ -465,13 +520,12 @@ export const layer = Layer.effect(
         for (const key of Object.keys(headers)) if (key.toLowerCase() === "x-initiator") delete headers[key]
         headers["x-initiator"] = "agent"
       }
-      const request = LLMRequest.update(base, {
+      // The spread keeps `base.messages`: context owners match their `project` captures by that array (ACF: CP-ocp-097).
+      const request = {
+        ...base,
         model: route === base.model.route ? base.model : LanguageModel.update(base.model, { route }),
-        http: new HttpOptions({
-          ...base.http,
-          headers: Object.keys(headers).length === 0 ? undefined : headers,
-        }),
-      })
+        headers: Object.keys(headers).length === 0 ? undefined : headers,
+      }
       const sources = ContextIdentity.current(request.messages, identities)
       const observation =
         kind === "primary" && input.context

@@ -4,6 +4,7 @@ import { Effect, Option, Schema } from "effect"
 import type { Model } from "@opencode/schema/model"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import { Database } from "../database/database.js"
+import { DatabaseBatch } from "../database/batch.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
@@ -25,7 +26,6 @@ const decodeStoredUser = Schema.decodeUnknownEffect(SessionStored.User)
 const decodeMedia = Schema.decodeUnknownEffect(SessionMessage.MediaInfo)
 const decodePartSync = Schema.decodeUnknownSync(SessionMessage.AssistantContent)
 export const encodePart = Schema.encodeSync(SessionMessage.AssistantContent)
-const PartQueryBatchSize = 500
 
 /**
  * Which completed compactions bound a history read. Local summaries always do. Native
@@ -90,12 +90,11 @@ export const latestCompaction = Effect.fnUntraced(function* (
     .pipe(Effect.orDie)
 })
 
-export const hasInlineContent = (data: typeof SessionMessageTable.$inferSelect.data): boolean =>
-  "content" in data && Array.isArray(data.content) && data.content.length > 0
-
 /**
  * Puts each assistant row's `session_part` rows into its `data.content`, in ordinal order. Rows without parts keep
- * their inline content, so legacy rows read unchanged. Runs before blob hydration so media in parts restores too.
+ * their inline content, so legacy rows read unchanged. A row an older build wrote inline content to after its parts
+ * were split reads as the parts followed by that content, the order the projector moves them in. Runs before blob
+ * hydration so media in parts restores too.
  */
 export const withParts = Effect.fnUntraced(function* (
   db: DatabaseService,
@@ -104,11 +103,11 @@ export const withParts = Effect.fnUntraced(function* (
   const assistantIDs = rows.flatMap((row) => (row.type === "assistant" ? [row.id] : []))
   if (assistantIDs.length === 0) return rows
   const partsByMessage = new Map<SessionMessage.ID, Array<(typeof SessionPartTable.$inferSelect)["data"]>>()
-  for (let index = 0; index < assistantIDs.length; index += PartQueryBatchSize) {
+  for (const ids of DatabaseBatch.batches(assistantIDs, 1)) {
     const partRows = yield* db
       .select()
       .from(SessionPartTable)
-      .where(inArray(SessionPartTable.message_id, assistantIDs.slice(index, index + PartQueryBatchSize)))
+      .where(inArray(SessionPartTable.message_id, ids))
       .orderBy(asc(SessionPartTable.message_id), asc(SessionPartTable.ordinal))
       .all()
       .pipe(Effect.orDie)
@@ -121,7 +120,9 @@ export const withParts = Effect.fnUntraced(function* (
   if (partsByMessage.size === 0) return rows
   return rows.map((row) => {
     const parts = partsByMessage.get(row.id)
-    return parts && "content" in row.data ? { ...row, data: { ...row.data, content: parts } } : row
+    if (!parts) return row
+    const inline = "content" in row.data ? row.data.content : undefined
+    return { ...row, data: { ...row.data, content: Array.isArray(inline) ? [...parts, ...inline] : parts } }
   })
 })
 
@@ -160,6 +161,15 @@ export const decodeMessageRows = Effect.fnUntraced(function* (
   return yield* Effect.forEach(yield* SessionBlob.hydrate(db, yield* withParts(db, rows)), decodeMessageRow, {
     concurrency: 1,
   })
+})
+
+/** {@link decodeMessageRows} for one row. */
+export const loadMessageRow = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  row: typeof SessionMessageTable.$inferSelect,
+) {
+  const [hydrated = row] = yield* SessionBlob.hydrate(db, yield* withParts(db, [row]))
+  return yield* decodeMessageRow(hydrated)
 })
 
 /** Decodes rows for clients that fetch media themselves, so files stored in `blob` stay `media:` refs. */
@@ -223,17 +233,52 @@ export const messageEntries = Effect.fnUntraced(function* (
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
   const native = entries.findLast((entry) => isNativeCompaction(entry.message))
+  // The instruction baseline covers every update before its epoch. A committed revert that removes an
+  // update clears the state, so the next baseline is rendered fresh and covers every surviving update.
+  const epoch = (yield* InstructionState.epochStart(db, sessionID)) ?? Number.POSITIVE_INFINITY
   // Skipped native checkpoints are not textual summaries. Their original transcript remains available.
+  // ACF: V2-38. Upstream's filter runs through `included`, and the managed source observes what it kept.
+  // ACF: CP-ocp-094 refines that rule. A refresh, an S2 rebaseline and a handover also move the epoch, but they keep
+  // the earlier rows: an update they retire carries `instructionsRebaselined` and stays in this window (the runner
+  // drops it from the model's view; see entriesForRunner), and a date row is never retired. So only an unretired
+  // non-date update before the epoch (InstructionState.kind "update") is superseded here.
   const shown = entries.filter((entry) =>
-    included(entry.message.type, entry.seq, native?.seq, replayable(entry.message, boundary)),
+    included(
+      entry.message.type,
+      entry.seq,
+      native?.seq,
+      replayable(entry.message, boundary),
+      supersededInstruction(entry.message, entry.seq, epoch),
+    ),
   )
   source?.observe(compaction?.seq ?? 0, entries, shown)
   return shown
 })
 
-/** Upstream's post-selection predicate, shared with metadata-only population reads. */
-export const included = (type: SessionMessage.Type, seq: number, native: number | undefined, replays: boolean) =>
-  !(type === "system" && native !== undefined && seq < native) && replays
+/**
+ * ACF: upstream's instruction-epoch rule (#63667) under CP-ocp-094's row kinds. An unretired non-date instruction
+ * update before the epoch start is already covered by its baseline (or, with no instruction state, by the next fresh
+ * one). Rows a refresh or rebaseline retired keep their mark and stay for history; date rows are never superseded.
+ * Shared by the history window and the context population, so both count the same rows.
+ */
+export const supersededInstruction = (
+  message: { readonly type: string; readonly text?: string; readonly metadata?: unknown },
+  seq: number,
+  epoch: number,
+) => seq < epoch && InstructionState.kind(message) === "update"
+
+/**
+ * ACF: upstream's post-selection predicate, shared with metadata-only population reads. `superseded` is
+ * `supersededInstruction`; it needs the row's metadata, so a caller with only type and seq passes nothing and counts
+ * that row as included.
+ */
+export const included = (
+  type: SessionMessage.Type,
+  seq: number,
+  native: number | undefined,
+  replays: boolean,
+  superseded = false,
+) => !(type === "system" && native !== undefined && seq < native) && !superseded && replays
 
 /**
  * A summary compaction references its kept messages by `metadata.keepID` instead of storing them, so
@@ -293,22 +338,22 @@ export const load = Effect.fn("SessionHistory.load")(function* (
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
-// Parts replace inline content. JSON1 can reject deep inputs that the normal decoder accepts.
+// A message reads as its part rows, then any inline content (withParts; upstream v2.4.3 keeps both for a row an
+// older build added inline content to after it was split), so either store can hold an unfinished call. JSON1 can
+// reject deep inputs that the normal decoder accepts, so unreadable JSON stays a candidate for the decoder to judge.
 // Shared verbatim by the full reader and the S14 delta (CP-ocp-097 §17.34).
-export const staleToolPredicate = sql`case when exists (
-          select 1 from ${SessionPartTable} where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
-        ) then exists (
+export const staleToolPredicate = sql`(exists (
           select 1 from ${SessionPartTable}
           where ${SessionPartTable.message_id} = ${SessionMessageTable.id}
             and case when json_valid(${SessionPartTable.data}) then
               json_extract(${SessionPartTable.data}, '$.type') = 'tool'
               and json_extract(${SessionPartTable.data}, '$.state.status') in ('streaming', 'running')
             else 1 end
-        ) else case when json_valid(${SessionMessageTable.data}) then exists (
+        ) or case when json_valid(${SessionMessageTable.data}) then exists (
           select 1 from json_each(${SessionMessageTable.data}, '$.content') as part
           where json_extract(part.value, '$.type') = 'tool'
             and json_extract(part.value, '$.state.status') in ('streaming', 'running')
-        ) else 1 end end`
+        ) else 1 end)`
 
 /** Assistant candidates for unfinished-tool settlement in the same window as `load(..., "latest")`. */
 export const staleTools = Effect.fn("SessionHistory.staleTools")(function* (
@@ -357,7 +402,12 @@ export const loadPresentedEntries = Effect.fn("SessionHistory.loadPresentedEntri
   sessionID: SessionSchema.ID,
   boundary: Boundary,
 ) {
-  return yield* db.transaction(() => presentedEntries(db, sessionID, boundary)).pipe(Effect.orDie)
+  // ACF: the presented reads below are pure reads. Upstream's SQLite drivers open an untagged transaction with BEGIN
+  // IMMEDIATE, which waits for (and then holds) the write lock; deferred reads the committed snapshot instead, so a
+  // writer on another connection cannot stall or fail request assembly (w1-db B1).
+  return yield* db
+    .transaction(() => presentedEntries(db, sessionID, boundary), { behavior: "deferred" })
+    .pipe(Effect.orDie)
 })
 
 export const loadPresented = (db: DatabaseService, sessionID: SessionSchema.ID, boundary: Boundary) =>
@@ -386,6 +436,8 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
           ...(shown.presentation ? { presentation: shown.presentation } : {}),
         }
       }),
+      // ACF: deferred, departing from upstream's untagged (immediate) default; see loadPresentedEntries.
+      { behavior: "deferred" },
     )
     .pipe(Effect.orDie)
 })
@@ -427,6 +479,8 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
           ...(shown.presentation ? { presentation: shown.presentation } : {}),
         }
       }),
+      // ACF: deferred, departing from upstream's untagged (immediate) default; see loadPresentedEntries.
+      { behavior: "deferred" },
     )
     .pipe(Effect.catch((error) => (error instanceof Instructions.InitializationBlocked ? error : Effect.die(error))))
 })
@@ -454,6 +508,32 @@ export const synthetics = Effect.fn("SessionHistory.synthetics")(function* (
     .all()
     .pipe(Effect.orDie)
   return yield* Effect.forEach(rows, decodeMessageRow, { concurrency: 1 })
+})
+
+/**
+ * The unfinished assistant messages `load(db, sessionID, "latest")` would return, read without the rest of the
+ * transcript. Only these can hold a tool call that is still streaming or running.
+ */
+export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistants")(function* (
+  db: DatabaseService,
+  sessionID: SessionSchema.ID,
+) {
+  const compaction = yield* latestCompaction(db, sessionID, "latest")
+  const rows = yield* db
+    .select()
+    .from(SessionMessageTable)
+    .where(
+      and(
+        eq(SessionMessageTable.session_id, sessionID),
+        eq(SessionMessageTable.type, "assistant"),
+        sql`json_extract(${SessionMessageTable.data}, '$.time.completed') is null`,
+        compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+      ),
+    )
+    .orderBy(asc(SessionMessageTable.seq))
+    .all()
+    .pipe(Effect.orDie)
+  return yield* decodeMessageRows(db, rows)
 })
 
 /** The id and text of the session's first user message. */

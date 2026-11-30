@@ -159,38 +159,40 @@ describe("a question whose tool call is not loaded", () => {
     expect(absent({ action: "read", resources: ["A.txt", "a.txt"] }).lines).toEqual(["Path: A.txt", "- a.txt"])
   })
 
-  test("audit B4-02: an unloaded patch lists every file it changes; its diff stays the first file's", () => {
+  test("audit B4-02/L1: loaded and unloaded patches list every requested file; the preview stays the first diff", () => {
     const first = "--- first.txt\n+++ first.txt\n@@ -1 +1 @@\n-old\n+new\n"
     const second = "--- second.txt\n+++ second.txt\n@@ -1 +1 @@\n-before\n+after\n"
-    // What native patch sends (core/src/tool/plugin/patch.ts): every target, an aggregate diff and one patch per file.
-    const value = absent({
+    // Model the patch request's resource list independently of the preview metadata.
+    const input = {
       action: "edit",
       resources: ["first.txt", "second.txt"],
       metadata: {
         filepath: "first.txt, second.txt",
         diff: first + second,
-        files: [
-          { path: "first.txt", patch: first },
-          { path: "second.txt", patch: second },
-        ],
+        files: [{ file: "first.txt", patch: first }],
       },
-    })
-    expect(value).toEqual({
+    }
+    const expected = {
       icon: "→",
       title: "Edit first.txt",
       lines: ["Also changes (diff not shown):", "- second.txt"],
       diff: first,
       file: "first.txt",
-      incomplete: DETAILS_NOT_LOADED,
-    })
-    // One file: nothing more to list, and a loaded edit keeps no lines.
+    }
+    // The permission's resource list still shows the second file if there is no matching per-file diff metadata.
+    expect(absent(input)).toEqual({ ...expected, incomplete: DETAILS_NOT_LOADED })
+    expect(permissionPresentation({ ...input, input: { patchText: "*** Begin Patch\n*** End Patch" } })).toEqual(expected)
+    // One file: nothing more to list, including when the raw tool input spells it differently.
     expect(absent({ action: "edit", resources: ["first.txt"], metadata: { files: [{ patch: first }] } }).lines).toEqual(
       [],
     )
     expect(
-      permissionPresentation({ action: "edit", resources: ["first.txt", "second.txt"], metadata: { diff: first } })
-        .lines,
+      permissionPresentation({ action: "edit", resources: ["first.txt"], input: { path: "dir/first.txt" } }).lines,
     ).toEqual([])
+    expect(permissionPresentation({ ...input, metadata: { diff: first + second } }).lines).toEqual([
+      "Also changes:",
+      "- second.txt",
+    ])
   })
 
   test("a body that never reads the call's input is unchanged and carries no notice", () => {

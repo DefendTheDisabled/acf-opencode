@@ -138,6 +138,8 @@ afterEach(async () => {
 
 const config: Config.Info = {
   animations: false,
+  // ACF: the frame anchor is the individual subagent card, not its low-verbosity activity summary (#63207).
+  session: { verbosity: "medium" },
   keybinds: { "session.page.up": "f8", "session.last": "f9" },
 }
 

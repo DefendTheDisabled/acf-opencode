@@ -4,29 +4,32 @@ import { expect, test } from "bun:test"
 import { mkdir } from "node:fs/promises"
 import path from "node:path"
 import { createSignal, Show, type JSX } from "solid-js"
-import { ConfigProvider, useConfig, type Info } from "../../../src/config"
+import { ConfigProvider, resolve, useConfig, type Info } from "../../../src/config"
 import { Keymap } from "../../../src/context/keymap"
-import { ThemeProvider } from "../../../src/context/theme"
+import { ThemeProvider, useThemes } from "../../../src/context/theme"
 import { DialogFooter, DialogHeader, DialogLayout, DialogProvider } from "../../../src/ui/dialog"
 import { ToastProvider } from "../../../src/ui/toast"
 import { emptyThemeSource, tmpdir } from "../../fixture/fixture"
 import { TestTuiContexts } from "../../fixture/tui-environment"
-import { createTuiResolvedConfig } from "../../fixture/tui-runtime"
 
 // A dialog with a legacy footer must build that footer once. Reading the JSX prop builds it again, so a second,
 // never-shown footer once came with every such dialog, each holding a renderer resize listener of its own; with
 // a toast and the Connect screen open over a session that reached the renderer's listener budget of 15.
 // The fix must keep the old choice of layout: a supplied legacy footer that currently renders nothing (the update
 // dialog while installing) still selects the legacy layout, not the new-designs footer.
-async function mountLayout(root: string, input: { newDesigns: boolean; legacy: () => JSX.Element }) {
+async function mountLayout(root: string, input: { classic?: boolean; legacy: () => JSX.Element }) {
   const state = path.join(root, "state")
   await mkdir(state, { recursive: true })
-  const settings: Info = input.newDesigns ? { experimental: { "new-designs": true } } : {}
+  // ACF: exercise both target configurations: both choices explicit in classic, neither in stock.
+  const settings: Info = input.classic
+    ? { theme: { name: "opencode-classic" }, experimental: { "new-designs": false } }
+    : {}
   const [open, setOpen] = createSignal(false)
-  const holder: { config?: ReturnType<typeof useConfig> } = {}
+  const holder: { config?: ReturnType<typeof useConfig>; themes?: ReturnType<typeof useThemes> } = {}
 
   function Probe() {
     holder.config = useConfig()
+    holder.themes = useThemes()
     return null
   }
 
@@ -34,7 +37,7 @@ async function mountLayout(root: string, input: { newDesigns: boolean; legacy: (
     () => (
       <TestTuiContexts directory={root} paths={{ home: root, state, worktree: root }}>
         <ConfigProvider
-          config={createTuiResolvedConfig(settings)}
+          config={resolve(settings, { terminalSuspend: process.platform !== "win32", environment: {} })}
           service={{
             get: async () => settings,
             update: async (update) => {
@@ -77,7 +80,7 @@ async function mountLayout(root: string, input: { newDesigns: boolean; legacy: (
       draft.experimental = { "new-designs": enabled }
     })
   }
-  return { app, designs, resize, setOpen }
+  return { app, designs, resize, setOpen, palette: () => holder.themes?.selected }
 }
 
 function counted() {
@@ -92,8 +95,9 @@ function counted() {
 test("a legacy footer is built once and adds one resize listener", async () => {
   await using tmp = await tmpdir()
   const footer = counted()
-  const layout = await mountLayout(tmp.path, { newDesigns: false, legacy: () => <footer.LegacyFooter /> })
+  const layout = await mountLayout(tmp.path, { classic: true, legacy: () => <footer.LegacyFooter /> })
   try {
+    expect(layout.palette()).toBe("opencode-classic")
     const before = layout.resize()
     layout.setOpen(true)
     await layout.app.waitForFrame((frame) => frame.includes("legacy-open"))
@@ -108,11 +112,12 @@ test("a legacy footer is built once and adds one resize listener", async () => {
   }
 })
 
-test("under the new designs the legacy footer is never built", async () => {
+test("under the default new designs the legacy footer is never built", async () => {
   await using tmp = await tmpdir()
   const footer = counted()
-  const layout = await mountLayout(tmp.path, { newDesigns: true, legacy: () => <footer.LegacyFooter /> })
+  const layout = await mountLayout(tmp.path, { legacy: () => <footer.LegacyFooter /> })
   try {
+    expect(layout.palette()).toBe("opencode")
     const before = layout.resize()
     layout.setOpen(true)
     await layout.app.waitForFrame((frame) => frame.includes("new-go"))
@@ -135,7 +140,7 @@ test("a supplied legacy footer that renders nothing keeps the legacy layout", as
       </Show>
     )
   }
-  const layout = await mountLayout(tmp.path, { newDesigns: false, legacy: () => <Conditional /> })
+  const layout = await mountLayout(tmp.path, { classic: true, legacy: () => <Conditional /> })
   try {
     const before = layout.resize()
     layout.setOpen(true)
@@ -158,13 +163,14 @@ test("a supplied legacy footer that renders nothing keeps the legacy layout", as
 test("switching designs while a dialog is open builds only the footer it shows", async () => {
   await using tmp = await tmpdir()
   const footer = counted()
-  const layout = await mountLayout(tmp.path, { newDesigns: false, legacy: () => <footer.LegacyFooter /> })
+  const layout = await mountLayout(tmp.path, { classic: true, legacy: () => <footer.LegacyFooter /> })
   try {
     const before = layout.resize()
     layout.setOpen(true)
     await layout.app.waitForFrame((frame) => frame.includes("legacy-open"))
     await layout.designs(true)
     await layout.app.waitForFrame((frame) => frame.includes("new-go") && !frame.includes("legacy-open"))
+    expect(layout.palette()).toBe("opencode-classic")
     expect(footer.built.legacy).toBe(1)
     expect(layout.resize()).toBe(before + 1)
     await layout.designs(false)

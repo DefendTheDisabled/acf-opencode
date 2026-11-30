@@ -164,8 +164,8 @@ change. Tool definitions and system prompt text come first, so a switch that cha
 resumes rebuild nearly all of its cache, once, at its next request. On Claude models that keep earlier thinking, a
 change before a kept thinking block also [makes that block
 unusable](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks), and from GPT-6.2 on,
-OpenAI's API [drops earlier reasoning](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) that follows
-such a change.
+OpenAI's Responses API [drops earlier
+reasoning](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) that follows such a change.
 Where you can, put nonurgent changes like these into one switch, at a time when fewer sessions are likely to resume
 with warm caches: a session whose cache has expired (at most an hour on Anthropic) rebuilds it anyway.
 
@@ -215,9 +215,9 @@ moved aside still holds it. Until you apply, `acf` refuses to start the newer bu
 migrate it again; after you apply, `acf-rollback` cannot return to the newer build for the same reason, as `prepare`
 says.
 
-If the new build migrates the database and then fails to start, the build you had cannot open it: ACF stays stopped,
-and the way on is a build that carries those migrations: `apply --migrate` again retries the same build, or prepare a
-corrected one first (see _Interrupted switches_).
+If a failed start leaves the database with migrations the previous build does not know, ACF stays stopped. The way on is
+a build that carries those migrations: `apply --migrate` again retries the same build, or prepare a corrected one first
+(see _Interrupted switches_).
 
 Going back to an older build runs it on your current configuration; settings only the newer build knows are not
 applied. A rollback does not undo files changed on disk or actions taken through tools or providers.

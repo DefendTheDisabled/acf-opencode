@@ -12,7 +12,7 @@
 import fs from "fs/promises"
 import os from "os"
 import path from "path"
-import { Context, Deferred, Effect, Exit, Layer, LayerMap, Schema, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Schema, Scope, Stream } from "effect"
 import { LanguageModel } from "@opencode/ai"
 import type { LLMRequest } from "@opencode/ai"
 import { OpenAIChat } from "@opencode/ai/protocols"
@@ -25,6 +25,7 @@ import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node
 import { Database } from "@opencode/core/database/database"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
+import { Flag } from "@opencode/core/flag"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { Agent } from "@opencode/core/agent"
@@ -382,7 +383,7 @@ export interface Runtime {
   readonly kv: KV.Interface
   readonly restart: SessionRestart.Interface
   readonly execution: SessionExecution.Interface
-  readonly locations: LayerMap.LayerMap<Location.Ref, Instance.Services, Instance.Error>
+  readonly locations: LocationServiceMap.Interface
   readonly database: Database.Interface
   readonly store: SessionStore.Interface
   readonly subagents: SubagentJob.Interface
@@ -392,6 +393,7 @@ export interface Runtime {
 }
 
 const modelLayer = Layer.succeed(SessionRunnerModel.Service, {
+  select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
   resolve: () =>
     Effect.succeed(
       SessionRunnerModel.resolved(LanguageModel.make({ id: "child", provider: "test", route: OpenAIChat.route }), {
@@ -449,6 +451,8 @@ export const buildRuntime = Effect.fn("TrackE.buildRuntime")(function* (input: {
       PluginHooks.node,
       // The optional registration's Effect requirements remain static in this shared node.
       Shell.node, ShellSelect.node, Environment.node, FileAccess.node, FSUtil.node, Global.node, Location.node,
+      // The shell tool registration also reads the flags and publishes to the bus (upstream v2.4).
+      Flag.node, Bus.node,
     ],
   })
   const llmLayer = TestLLM.testLayer({})
@@ -572,8 +576,15 @@ export const seedJob = (database: Database.Interface, record: Job.Background) =>
         session_id: recovery.kind === "subagent" ? recovery.parentSessionID : recovery.sessionID,
         child_session_id: recovery.kind === "subagent" ? recovery.childSessionID : null,
         kind: recovery.kind,
+        // Mirrors `recoveryTitle` in job.ts for every kind a fixture can seed.
         title:
-          recovery.kind === "shell" ? recovery.command : recovery.kind === "subagent" ? recovery.description : recovery.path,
+          recovery.kind === "shell"
+            ? recovery.command
+            : recovery.kind === "subagent"
+              ? recovery.description
+              : recovery.kind === "codemode"
+                ? "Code Mode script"
+                : recovery.path,
         status: record.status,
         output: record.output ?? null,
         error: record.error ?? null,

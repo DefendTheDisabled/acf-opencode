@@ -33,6 +33,8 @@ const permission = Layer.succeed(
     get: () => Effect.succeed(undefined),
     forSession: () => Effect.succeed([]),
     list: () => Effect.succeed([]),
+    // Upstream's nested-call rows (#66919).
+    nested: () => Effect.void,
   }),
 )
 
@@ -46,7 +48,7 @@ it.live("Promise plugins pass consent metadata and the tool source through asser
       async setup(context) {
         assertPermission = context.permission.assert
       },
-    }).effect(yield* PluginHost.make(yield* Plugin.Service))
+    }).effect(yield* PluginHost.make(yield* Plugin.Service, "test"))
 
     const metadata = {
       reason: "Remove the duplicate entry 1742",

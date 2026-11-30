@@ -10,11 +10,13 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode, makeLocationNode } from "@opencode/util/effect/app-node"
 import { filesystem } from "@opencode/util/effect/app-node-platform"
+import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
+import { Flag } from "@opencode/core/flag"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { Job } from "@opencode/core/job"
@@ -75,8 +77,11 @@ const shellPlugin = makeLocationNode({
   name: "test/shell-source-plugins",
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
+    Agent.node,
+    Bus.node,
     Config.node,
     FSUtil.node,
+    Flag.node,
     Global.node,
     Location.node,
     Environment.node,

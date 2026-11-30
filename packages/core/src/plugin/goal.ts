@@ -149,10 +149,14 @@ export const Plugin = define({
       if (goal?.status !== "active") return
       if (goal.boot !== boot())
         return yield* settle(sessionID, goal, "paused", "The server restarted while the goal was active")
-      // The Session's own running subagent or image job wakes it with its notice, and the hook runs again then. A
+      // The Session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then. A
       // grandchild reports to its own parent, so it would never wake this Session.
       if (
-        background.some((work) => (work.kind === "subagent" || work.kind === "image") && work.sessionID === sessionID)
+        background.some(
+          (work) =>
+            (work.kind === "subagent" || work.kind === "image" || work.kind === "video" || work.kind === "codemode") &&
+            work.sessionID === sessionID,
+        )
       )
         return
       if (goal.rounds >= goal.maxRounds)
@@ -226,11 +230,13 @@ export const Plugin = define({
       ),
     )
 
-    // Until the next continuation restates the objective, a compacted history may not show it. Under allow, add it near
-    // the tail without persisting it, so the cached prefix stays warm and the reminder stops once a continuation lands.
-    // Under refuse (the ACF default, CP-ocp-108) store it as a notice instead: the model reads it from the next request
-    // on, and the stored copy keeps the objective visible until a later compaction removes it. The key names this
+    // Until the next continuation restates the objective, a compacted history may not show it.
+    // ACF (CP-ocp-108): under refuse, the ACF default, store it as a notice: the model reads it from the next request on,
+    // and the stored copy keeps the objective visible until a later compaction removes it. The key names this
     // preparation, so a retried response reuses its copy. No goalID: a notice is not a kickoff for `usedTools`.
+    // Under allow (the request-only opt-in), upstream's placement: add it right after the first message, the compaction
+    // summary, without persisting it. The last message carries the conversation's cache point, so a reminder at the
+    // tail would move every step and no request would reuse the previous one's cache.
     yield* ctx.session.hook("context", (event) =>
       read(event.sessionID).pipe(
         Effect.flatMap((goal) => {
@@ -253,8 +259,7 @@ export const Plugin = define({
                 },
               })
               .pipe(Effect.asVoid)
-          const at = event.messages.at(-1)?.role === "user" ? event.messages.length - 1 : event.messages.length
-          event.messages.splice(at, 0, Message.user(text))
+          event.messages.splice(Math.min(1, event.messages.length), 0, Message.user(text))
           return Effect.void
         }),
         Effect.catchCause((cause) => Effect.logWarning("failed to remind the model of the goal", { cause })),

@@ -14,8 +14,10 @@ import { Effect, Schema, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Artifact } from "../artifact.js"
 import { AISDK } from "../aisdk.js"
+import { Automation } from "../automation.js"
 import { Command } from "../command.js"
 import { Credential } from "../credential.js"
+import { Environment } from "../environment/index.js"
 import { Bus } from "../bus.js"
 import { Integration } from "../integration.js"
 import { IntegrationConnection } from "../integration/connection.js"
@@ -99,14 +101,17 @@ function registerDefaults(reload: Reload, entries: Set<Permission.Ruleset>, rule
   }).pipe(Effect.uninterruptible)
 }
 
+// Upstream #61137 makes one host per plugin with its real ID (Plugin.load does). ACF: `binding` is the ACF
+// context-management seam (V2-22/V2-23), shared by every plugin's host.
 export const make = Effect.fn("PluginHost.make")(function* (
   plugin: Pick<Interface, "list">,
-  pluginID: string = "test",
+  pluginID: string,
   binding?: ContextBinding.Input,
 ) {
-  const app = yield* App.Metadata
+  const app = yield* App.Service
   const agents = yield* Agent.Service
   const artifacts = yield* Artifact.Service
+  const automations = yield* Automation.Service
   const aisdk = yield* AISDK.Service
   const providers = yield* Provider.Service
   const models = yield* Model.Service
@@ -115,6 +120,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
   const integration = yield* Integration.Service
   const kv = yield* KV.Service
   const mcp = yield* Mcp.Service
+  const environment = yield* Environment.Service
   const location = yield* Location.Service
   const reference = yield* Reference.Service
   const rpc = yield* Rpc.Service
@@ -139,12 +145,12 @@ export const make = Effect.fn("PluginHost.make")(function* (
     holds,
     remote: (ref) => CacheHold.Service.pipe(Effect.provide(locations.get(ref))),
   })
-  const currentWorktreeStrategies = location.workspaceID ? undefined : worktreeStrategies
-  const locationInfo = () =>
+  const currentWorktreeStrategies = environment.local ? worktreeStrategies : undefined
+  const locationInfo = (current: Location.Interface = location) =>
     new Location.Info({
-      directory: location.directory,
-      workspaceID: location.workspaceID,
-      project: location.project,
+      directory: current.directory,
+      workspaceID: current.workspaceID,
+      project: current.project,
     })
   const locationRef = (input?: { readonly location?: { readonly directory?: string; readonly workspace?: string } }) =>
     input?.location === undefined
@@ -158,6 +164,21 @@ export const make = Effect.fn("PluginHost.make")(function* (
     ref.directory === location.directory && ref.workspaceID === location.workspaceID
   const response = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(Effect.map((data) => ({ location: locationInfo(), data })))
+  const atLocation = <A, E, R>(ref: Location.Ref, effect: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      return { location: locationInfo(yield* Location.Service), data: yield* effect }
+    }).pipe(Effect.provide(locations.get(ref)))
+
+  const sessionPermission = (input: Parameters<Plugin.Context["permission"]["get"]>[0]) =>
+    permission
+      .get(input.requestID)
+      .pipe(
+        Effect.flatMap((request) =>
+          request?.sessionID === input.sessionID
+            ? Effect.succeed(request)
+            : Effect.fail(new Error(`Permission request not found: ${input.requestID}`)),
+        ),
+      )
 
   const decodeWorktree = Schema.decodeUnknownEffect(Worktree.Info)
   const decodeWorktrees = Schema.decodeUnknownEffect(Schema.Array(Worktree.ListEntry))
@@ -167,33 +188,17 @@ export const make = Effect.fn("PluginHost.make")(function* (
   permissionDefaults(agents.reload).set(pluginID, permissions)
 
   const listAgents = Effect.fn("PluginHost.listAgents")((ref: Location.Ref) =>
-    Effect.gen(function* () {
-      const location = yield* Location.Service
-      const agents = yield* Agent.Service
-      return {
-        location: new Location.Info({
-          directory: location.directory,
-          workspaceID: location.workspaceID,
-          project: location.project,
-        }),
-        data: yield* agents.list(),
-      }
-    }).pipe(Effect.provide(locations.get(ref)), Effect.orDie),
+    atLocation(
+      ref,
+      Effect.flatMap(Agent.Service, (agents) => agents.list()),
+    ).pipe(Effect.orDie),
   )
 
   const getAgent = Effect.fn("PluginHost.getAgent")((ref: Location.Ref, id: Agent.ID) =>
-    Effect.gen(function* () {
-      const location = yield* Location.Service
-      const agents = yield* Agent.Service
-      return {
-        location: new Location.Info({
-          directory: location.directory,
-          workspaceID: location.workspaceID,
-          project: location.project,
-        }),
-        data: yield* agents.get(id),
-      }
-    }).pipe(Effect.provide(locations.get(ref)), Effect.orDie),
+    atLocation(
+      ref,
+      Effect.flatMap(Agent.Service, (agents) => agents.get(id)),
+    ).pipe(Effect.orDie),
   )
 
   // Keep the instance graph's inferred types independent of Session handles.
@@ -285,10 +290,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
             add: (definition) =>
               editor.add({
                 ...definition,
-                sourceConnection:
-                  definition.sourceConnection?.type === "credential"
-                    ? credentialConnection(definition.sourceConnection)
-                    : definition.sourceConnection,
+                sourceConnection: definition.sourceConnection && connectionInfo(definition.sourceConnection),
               }),
             update: (id, update) => editor.update(Provider.ID.make(id), update),
             remove: (id) => editor.remove(Provider.ID.make(id)),
@@ -385,6 +387,18 @@ export const make = Effect.fn("PluginHost.make")(function* (
             })
           }),
       },
+      automation: {
+        // A plugin has no UI listener to answer an interactive ask, so asks settle unattended, as they do over HTTP.
+        // A JavaScript plugin can pass any shape, so validate it against the type-side schema before storing it.
+        create: (input) =>
+          Schema.decodeUnknownEffect(Schema.toType(Automation.CreateInput))(input).pipe(
+            Effect.mapError((error) => new Automation.InvalidError({ reason: error.message })),
+            Effect.flatMap((decoded) => automations.create(decoded)),
+            Effect.provideService(Permission.Unattended, []),
+          ),
+        list: (input) => automations.list(input),
+        delete: (input) => automations.remove(input.automationID),
+      },
     },
     generate: {
       text: generateText,
@@ -478,15 +492,11 @@ export const make = Effect.fn("PluginHost.make")(function* (
         remove: owned.remove,
         update: owned.update,
         active: (id) => integration.connection.active(Integration.ID.make(id)),
-        resolve: (connection) =>
-          integration.connection.resolve(
-            connection.type === "credential" ? credentialConnection(connection) : connection,
-          ),
+        resolve: (connection) => integration.connection.resolve(connectionInfo(connection)),
         status: (input) =>
           integration.connection.status({
             integrationID: Integration.ID.make(input.integrationID),
-            connection:
-              input.connection.type === "credential" ? credentialConnection(input.connection) : input.connection,
+            connection: connectionInfo(input.connection),
             status: input.status,
           }),
       },
@@ -496,18 +506,10 @@ export const make = Effect.fn("PluginHost.make")(function* (
       list: (input) => {
         const ref = locationRef(input)
         if (ref && !isCurrentLocation(ref))
-          return Effect.gen(function* () {
-            const location = yield* Location.Service
-            const mcp = yield* Mcp.Service
-            return {
-              location: new Location.Info({
-                directory: location.directory,
-                workspaceID: location.workspaceID,
-                project: location.project,
-              }),
-              data: yield* mcp.servers(),
-            }
-          }).pipe(Effect.provide(locations.get(ref)))
+          return atLocation(
+            ref,
+            Effect.flatMap(Mcp.Service, (mcp) => mcp.servers()),
+          )
         return response(mcp.servers())
       },
       reload: mcp.reload,
@@ -526,26 +528,13 @@ export const make = Effect.fn("PluginHost.make")(function* (
       defaults: (rules) => registerDefaults(agents.reload, permissions, rules),
       hook: (name, callback) => hooks.register("permission", name, callback),
       list: (input) => permission.forSession(input.sessionID),
-      get: (input) =>
-        permission
-          .get(input.requestID)
-          .pipe(
-            Effect.flatMap((request) =>
-              request?.sessionID === input.sessionID
-                ? Effect.succeed(request)
-                : Effect.fail(new Error(`Permission request not found: ${input.requestID}`)),
-            ),
-          ),
+      get: sessionPermission,
       reply: (input) =>
-        permission
-          .get(input.requestID)
-          .pipe(
-            Effect.flatMap((request) =>
-              request?.sessionID === input.sessionID
-                ? permission.reply({ requestID: input.requestID, reply: input.decision, message: input.message })
-                : Effect.fail(new Error(`Permission request not found: ${input.requestID}`)),
-            ),
+        sessionPermission(input).pipe(
+          Effect.andThen(() =>
+            permission.reply({ requestID: input.requestID, reply: input.decision, message: input.message }),
           ),
+        ),
       // Plain rejections stay defects, as for built-in tools, so they end the step.
       assert: (input) =>
         permission.assert(input).pipe(
@@ -686,7 +675,7 @@ export const make = Effect.fn("PluginHost.make")(function* (
       switchAgent: sessions.switchAgent,
       switchModel: sessions.switchModel,
       prompt: sessions.prompt,
-      generate: (input) => sessions.generate(input).pipe(Effect.map((text) => ({ text }))),
+      generate: sessions.generate,
       command: (input) => sessions.command({ ...input, command: input.name }),
       compact: sessions.compact,
       update: Effect.fn(function* (input) {
@@ -696,6 +685,8 @@ export const make = Effect.fn("PluginHost.make")(function* (
           yield* sessions.setMetadata({ sessionID: input.sessionID, metadata: input.metadata })
         if (input.permissions !== undefined)
           yield* sessions.setPermissions({ sessionID: input.sessionID, permissions: input.permissions })
+        if (input.archived !== undefined)
+          yield* (input.archived ? sessions.archive : sessions.unarchive)(input.sessionID)
       }),
       move: sessions.move,
       synthetic: (input) => sessions.synthetic(input),
@@ -736,6 +727,7 @@ export const requirements = LayerNode.group([
   Agent.node,
   Artifact.node,
   AISDK.node,
+  Automation.node,
   Provider.node,
   Model.node,
   Command.node,
@@ -743,6 +735,7 @@ export const requirements = LayerNode.group([
   Integration.node,
   KV.node,
   Mcp.node,
+  Environment.node,
   Location.node,
   Reference.node,
   Rpc.node,
@@ -915,6 +908,7 @@ function methodImplementation(input: IntegrationMethodRegistration): Integration
           }),
         ),
       ...(refresh ? { refresh: (value: Credential.OAuth) => refresh(value).pipe(Effect.map(credential)) } : {}),
+      ...(input.revoke ? { revoke: input.revoke } : {}),
       ...(input.label ? { label: input.label } : {}),
     }
   }
@@ -940,6 +934,15 @@ function methodImplementation(input: IntegrationMethodRegistration): Integration
     integrationID: Integration.ID.make(input.integrationID),
     method: input.method,
   }
+}
+
+// ACF: a credential row also carries its sign-in methodID (changes index V2-8), so it is branded field by field.
+function connectionInfo(
+  connection:
+    | (Parameters<typeof credentialConnection>[0] & { readonly type: "credential" })
+    | IntegrationConnection.EnvInfo,
+): IntegrationConnection.Info {
+  return connection.type === "credential" ? credentialConnection(connection) : connection
 }
 
 function credential(value: Credential.OAuth) {

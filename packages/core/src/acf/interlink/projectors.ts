@@ -1,13 +1,23 @@
 export * as InterlinkProjectors from "./projectors.js"
 
+import { resultCode } from "#sqlite"
 import { and, eq, inArray, sql } from "drizzle-orm"
+import { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import { Cause, Effect } from "effect"
+import { isSqlError } from "effect/sql/SqlError"
 import { Bus } from "../../bus.js"
 import { SessionEvent } from "../../session/event.js"
 import { InterlinkSql } from "./tables.js"
 import { Table, live, type DB } from "./contract.js"
 
-/** The SQLite result code a failure carries, found through its cause chain (bun:sqlite and node:sqlite set `code`). */
+// A second reason may mean the transaction rolled back or was interrupted. Only an unambiguous failure can be isolated.
+const soleFailure = (cause: Cause.Cause<unknown>) => {
+  const reason = cause.reasons.length === 1 ? cause.reasons[0] : undefined
+  if (reason === undefined || Cause.isInterruptReason(reason)) return undefined
+  return Cause.isFailReason(reason) ? reason.error : reason.defect
+}
+
+/** The symbolic SQLite code, or SQLITE_ERROR for its native numeric equivalent. */
 export const sqliteCode = (error: unknown): string | undefined => {
   const seen = new Set<unknown>()
   const queue: unknown[] = [error]
@@ -15,8 +25,22 @@ export const sqliteCode = (error: unknown): string | undefined => {
     const item = queue.shift()
     if (typeof item !== "object" || item === null || seen.has(item)) continue
     seen.add(item)
+    // ACF: Drizzle wraps the official driver's SqlError in a Cause.
+    if (item instanceof EffectDrizzleQueryError && Cause.isCause(item.cause)) {
+      const nested = soleFailure(item.cause)
+      if (nested === undefined) return undefined
+      queue.push(nested)
+      continue
+    }
+    if (isSqlError(item)) {
+      queue.push(item.reason.cause)
+      continue
+    }
     const record = item as { readonly code?: unknown; readonly cause?: unknown; readonly reason?: unknown }
     if (typeof record.code === "string" && record.code.startsWith("SQLITE_")) return record.code
+    // Bun has symbolic names; Node reports ERR_SQLITE_ERROR for every SQLite failure. Check the primary result code.
+    const native = resultCode(item)
+    if (native !== undefined) return (native & 0xff) === 1 ? "SQLITE_ERROR" : undefined
     queue.push(record.cause, record.reason)
   }
   return undefined
@@ -30,7 +54,7 @@ export const sqliteCode = (error: unknown): string | undefined => {
  * failure, and one with no SQLite code, is raised as before.
  */
 export const intact = (cause: Cause.Cause<unknown>) => {
-  const code = sqliteCode(Cause.squash(cause))
+  const code = sqliteCode(soleFailure(cause))
   return code === "SQLITE_ERROR" || code?.startsWith("SQLITE_ERROR_") === true
 }
 
@@ -38,7 +62,7 @@ export const intact = (cause: Cause.Cause<unknown>) => {
 const isolated = (effect: Effect.Effect<void>) =>
   effect.pipe(
     Effect.catchCause((cause) =>
-      Cause.hasInterruptsOnly(cause) || !intact(cause)
+      !intact(cause)
         ? Effect.failCause(cause)
         : Effect.logWarning("Interlink projector failed; native work continues").pipe(
             Effect.annotateLogs({ cause: Cause.pretty(cause) }),

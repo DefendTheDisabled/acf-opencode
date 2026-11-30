@@ -4,11 +4,13 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import path from "path"
 import { isDeepStrictEqual } from "node:util"
 import { applyEdits, modify, type ParseError, parse } from "jsonc-parser"
-import { Context, Effect, Exit, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
+import { Context, Effect, Exit, FiberHandle, FiberMap, Layer, Option, PubSub, Ref, Schema, Semaphore, Stream } from "effect"
 import { Directory, Document, Info, type Patch, type Entry, Event } from "@opencode/schema/config"
 import { ConfigMCP } from "@opencode/schema/config/mcp"
 import { LocalConfig, RemoteConfig, type ServerConfig } from "@opencode/schema/mcp"
+import { App } from "./app.js"
 import { Credential } from "./credential.js"
+import { FlagResolve } from "./flag/resolve.js"
 import { Bus } from "./bus.js"
 import { Watcher } from "./filesystem/watcher.js"
 import { FSUtil } from "@opencode/util/fs-util"
@@ -30,15 +32,16 @@ import type { ContextInventory } from "./acf/context/inventory.js"
 import { ProfileConfig } from "./acf/profiles/config.js"
 import type { ProfileAgent } from "./acf/profiles/agent.js"
 
-// ACF: CP-ocp-117. Config loads again after every change under its watched roots, once in each Location, so in the field
-// one diagnostic repeated several times a second. Each distinct diagnostic is logged once per app: the set is keyed by
-// the app's Global service, which its Locations share.
+// ACF: CP-ocp-117. Each distinct diagnostic is logged once per app, across config reloads and Locations. The app's
+// Global service owns the deduplication scope.
 const diagnosed = new WeakMap<object, Set<string>>()
 
 export function latest<K extends keyof Info>(entries: readonly Entry[], key: K): Info[K] | undefined {
   return entries.findLast((entry): entry is Document => entry.type === "document" && entry.info[key] !== undefined)
     ?.info[key]
 }
+
+export type IntegrationResult = ConfigIntegration.IntegrationResult
 
 export interface Interface {
   /** Returns location config documents and discovery sources from lowest to highest priority. */
@@ -68,7 +71,7 @@ export interface Interface {
   readonly integration?: (
     integrationID: ConfigIntegration.Document["integrationID"],
     document: ConfigIntegration.Document | undefined,
-  ) => Effect.Effect<void>
+  ) => Effect.Effect<IntegrationResult>
 }
 
 export const Options = Schema.Struct({
@@ -121,10 +124,18 @@ export const testLayer = (
         emitChange: (update) => PubSub.publish(updates, update).pipe(Effect.asVoid),
         integration: (integrationID, document) =>
           Ref.update(integrations, (current) => {
+            // Like config, keeps the document it holds when handed a deep-equal one.
+            if (isDeepStrictEqual(current.get(integrationID), document)) return current
             const next = new Map(current)
             next.delete(integrationID)
             return document ? next.set(integrationID, document) : next
-          }),
+          }).pipe(
+            Effect.andThen(Ref.get(integrations)),
+            Effect.map((documents): IntegrationResult => {
+              const document = documents.get(integrationID)
+              return document ? { _tag: "Applied", document } : { _tag: "Cleared" }
+            }),
+          ),
       })
       return Context.empty().pipe(Context.add(Service, service), Context.add(Test, service))
     }),
@@ -142,6 +153,8 @@ export const layer = (options?: Options) =>
       const globalService = yield* Global.Service
       const wellknown = yield* WellKnown.Service
       const processes = yield* AppProcess.Service
+      const app = yield* App.Service
+      const overrides = yield* FlagResolve.Overrides
       const integrations = new Map<string, ConfigIntegration.Document>()
       // ACF: CP-ocp-117. Logs a diagnostic the first time this app sees it.
       // Keyed by the path's segments, not its dotted display form: provider and model IDs can contain dots.
@@ -153,6 +166,7 @@ export const layer = (options?: Options) =>
           readonly action: string
         },
         segments: readonly string[] = [fields.path],
+        warn = true,
       ) =>
         Effect.suspend(() => {
           const seen = diagnosed.get(globalService) ?? new Set<string>()
@@ -160,7 +174,8 @@ export const layer = (options?: Options) =>
           const key = JSON.stringify([fields.source, segments, fields.kind, fields.action])
           if (seen.has(key)) return Effect.void
           seen.add(key)
-          return Effect.logWarning("configuration normalization diagnostic", fields)
+          const log = warn ? Effect.logWarning : Effect.logDebug
+          return log("configuration normalization diagnostic", fields)
         })
       // Integrations set their documents from outside this layer, so their reloads run with its services.
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
@@ -204,8 +219,21 @@ export const layer = (options?: Options) =>
         if (result.type === "rejected") incomplete(`Configuration document was rejected: ${source}`)
         if (result.diagnostics.some((diagnostic) => ["plugin", "plugins"].includes(diagnostic.path[0])))
           incomplete(`Configuration plugin list lost an invalid entry: ${source}`)
-        yield* Effect.forEach(result.diagnostics, (diagnostic) =>
-          diagnose(
+        yield* Effect.forEach(result.diagnostics, (diagnostic) => {
+          // ACF: Keep CP-117 and V2-15's compatibility warnings visible; upstream's routine notes stay DEBUG.
+          const retiredSwitch =
+            diagnostic.path[0] === "experimental" &&
+            (diagnostic.path[1] === "acf_role_profiles" || diagnostic.path[1] === "subagent_attached_return")
+          const omittedMcpEntry =
+            diagnostic.kind === "unsupported" && diagnostic.path[0] === "mcp" && diagnostic.path.length === 2
+          const warn =
+            result.type === "rejected" ||
+            diagnostic.kind === "invalid" ||
+            diagnostic.kind === "removed" ||
+            diagnostic.kind === "deprecated" ||
+            retiredSwitch ||
+            omittedMcpEntry
+          return diagnose(
             {
               source,
               path: diagnostic.path[0] === "$" ? "$" : `$.${diagnostic.path.join(".")}`,
@@ -213,8 +241,9 @@ export const layer = (options?: Options) =>
               action: diagnostic.message,
             },
             diagnostic.path,
-          ),
-        )
+            warn,
+          )
+        })
         if (result.type === "rejected") return
         const info = Option.getOrUndefined(decodeInfo(result.encoded))
         if (info && result.mcpEnabled && Object.keys(result.mcpEnabled).length)
@@ -230,7 +259,8 @@ export const layer = (options?: Options) =>
         })
       })
 
-      const loadFile = Effect.fnUntraced(function* (filepath: string) {
+      const loadFile = Effect.fnUntraced(function* (filepath: string, references: Set<string>) {
+        // ACF: A read failure is absent to the config loader, but not evidence to release an ICM owner.
         const text = yield* fs.readFileString(filepath).pipe(
           Effect.catch((error) => {
             if (error.reason._tag === "NotFound") return Effect.undefined
@@ -240,28 +270,34 @@ export const layer = (options?: Options) =>
           }),
         )
         if (text === undefined) return
-        const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text })
+        references.add(filepath)
+        const substituted = yield* ConfigVariable.substitute({ type: "path", path: filepath, text, references })
         const info = yield* parseInfo(substituted, filepath)
         if (!info) return
         return new Document({ type: "document", path: AbsolutePath.make(filepath), info })
       })
 
-      const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry) {
+      const loadWellknownEntry = Effect.fnUntraced(function* (entry: WellKnown.Entry, references: Set<string>) {
         const auth = entry.manifest.auth
         const credential = (yield* credentials.list(entry.integrationID)).at(-1)
         const variables = auth && credential?.value.type === "key" ? { [auth.env]: credential.value.key } : undefined
-        // A failed refresh, including a missing credential, keeps the last resolved config so remote providers
-        // and allowlists do not disappear; only removing the source clears it.
-        const configs = yield* (
-          variables ? wellknown.resolve(entry, variables) : Effect.fail(new Error("No usable wellknown credential"))
-        ).pipe(
-          Effect.catch((error) =>
-            Effect.sync(() => incomplete(`Wellknown configuration refresh failed: ${entry.origin}`)).pipe(
-              Effect.andThen(Effect.logWarning("failed to load wellknown config", { source: entry.origin, error })),
-              Effect.andThen(wellknown.cached(entry.origin)),
+        // Logging out drops the saved remote config, so the source supplies nothing until a fresh fetch succeeds.
+        if (!variables) {
+          // ACF: A configured but inaccessible source is not proof of deliberate ICM owner retirement.
+          incomplete(`Wellknown configuration has no usable credential: ${entry.origin}`)
+          return yield* wellknown.clearCached(entry.origin).pipe(Effect.as([]))
+        }
+        // A failed refresh keeps the last resolved config so remote providers and allowlists do not disappear.
+        const configs = yield* wellknown
+          .resolve(entry, variables)
+          .pipe(
+            Effect.catch((error) =>
+              Effect.sync(() => incomplete(`Wellknown configuration refresh failed: ${entry.origin}`)).pipe(
+                Effect.andThen(Effect.logWarning("failed to load wellknown config", { source: entry.origin, error })),
+                Effect.andThen(wellknown.cached(entry.origin)),
+              ),
             ),
-          ),
-        )
+          )
         return yield* Effect.forEach(configs, (config) =>
           ConfigVariable.substitute({
             type: "virtual",
@@ -269,6 +305,7 @@ export const layer = (options?: Options) =>
             dir: entry.origin,
             text: JSON.stringify(config),
             env: variables,
+            references,
           }).pipe(
             Effect.flatMap((text) => parseInfo(text, entry.origin)),
             Effect.map((info) =>
@@ -284,7 +321,7 @@ export const layer = (options?: Options) =>
         ).pipe(Effect.map((documents) => documents.filter((document) => document !== undefined)))
       })
 
-      const loadWellknown = Effect.fn("Config.loadWellknown")(function* () {
+      const loadWellknown = Effect.fn("Config.loadWellknown")(function* (references: Set<string>) {
         const entries = yield* wellknown
           .entries()
           .pipe(
@@ -296,7 +333,7 @@ export const layer = (options?: Options) =>
             ),
           )
         return yield* Effect.forEach(entries, (entry) =>
-          loadWellknownEntry(entry).pipe(
+          loadWellknownEntry(entry, references).pipe(
             Effect.map((documents) => ({ integrationID: entry.integrationID, documents })),
           ),
         )
@@ -319,7 +356,10 @@ export const layer = (options?: Options) =>
         return ManagedPolicy.decision(lockdown, "integration.use", resource) !== "deny"
       })
 
-      const loadPreferences = Effect.fn("Config.loadPreferences")(function* (plist: AbsolutePath) {
+      const loadPreferences = Effect.fn("Config.loadPreferences")(function* (
+        plist: AbsolutePath,
+        references: Set<string>,
+      ) {
         const result = yield* processes
           .run(ChildProcess.make("plutil", ["-convert", "json", "-o", "-", plist], { stdin: "ignore" }), {
             timeout: "10 seconds",
@@ -330,50 +370,52 @@ export const layer = (options?: Options) =>
           yield* Effect.logWarning("failed to convert managed preferences", { source: plist })
           return []
         }
+        references.add(plist)
         const text = yield* ConfigVariable.substitute({
           type: "virtual",
           source: plist,
           dir: path.dirname(plist),
           text: ConfigDiscovery.stripPreferenceMetadata(result.value.stdout.toString()),
+          references,
         })
         const info = yield* parseInfo(text, plist)
         return info ? [new Document({ type: "document", path: plist, info })] : []
       })
 
-      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath) {
+      const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
         return [
-          ...(yield* Effect.forEach(ConfigDiscovery.names, (file) => loadFile(path.join(directory, file))).pipe(
-            Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)),
-          )),
+          ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
+            loadFile(path.join(directory, file), references),
+          ).pipe(Effect.map((configs) => configs.filter((config): config is Document => config !== undefined)))),
           new Directory({ type: "directory", path: directory }),
         ]
       })
 
+      // ACF: Discovery treats denied roots as absent. That preserves ordinary config loading, but absence is not
+      // sufficient evidence to hand a previously managed session over. Check the optional overlay the same way.
+      const checkAbsentRoot = (root?: { readonly path: AbsolutePath; readonly present: boolean }) =>
+        root && !root.present
+          ? fs.stat(root.path).pipe(
+              Effect.catch((error) => {
+                if (error.reason._tag !== "NotFound")
+                  incomplete(`Configuration directory could not be read: ${root.path}`)
+                return Effect.void
+              }),
+            )
+          : Effect.void
+
       const load = Effect.fn("Config.load")(function* (sources: ConfigDiscovery.Sources) {
         inventoryReason = undefined
         profileLosses = []
-        // Discovery intentionally treats denied roots as absent. That preserves ordinary config loading,
-        // but absence is not sufficient evidence to hand a previously managed session over.
-        yield* Effect.forEach(
-          [
-            ...(sources.system && !sources.system.present ? [sources.system.path] : []),
-            ...sources.project.filter((root) => !root.present).map((root) => root.path),
-          ],
-          (root) =>
-            fs.stat(root).pipe(
-              Effect.catch((error) => {
-                if (error.reason._tag !== "NotFound") incomplete(`Configuration directory could not be read: ${root}`)
-                return Effect.void
-              }),
-            ),
-        )
-        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath)).pipe(
+        yield* Effect.forEach([sources.system, ...sources.project], checkAbsentRoot, { discard: true })
+        const references = new Set<string>()
+        const direct = yield* Effect.forEach(sources.direct, (filepath) => loadFile(filepath, references)).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.filter((entry): entry is Document => entry !== undefined)),
         )
 
         const explicit = sources.explicit
-          ? yield* loadFile(sources.explicit).pipe(
+          ? yield* loadFile(sources.explicit, references).pipe(
               Effect.map((config) => (config ? [config] : [])),
               Effect.orDie,
             )
@@ -385,6 +427,7 @@ export const layer = (options?: Options) =>
                 source: "OPENCODE_CONFIG_CONTENT",
                 dir: location.directory,
                 text: options.content,
+                references,
               }).pipe(
                 Effect.flatMap((text) => parseInfo(text, "OPENCODE_CONFIG_CONTENT")),
                 Effect.map((info) => (info ? [new Document({ type: "document", info })] : [])),
@@ -397,8 +440,8 @@ export const layer = (options?: Options) =>
         // in reverse load order, so managed policies split off and load first
         // to keep final file-based authority.
         const managed = [
-          ...(sources.system?.present ? yield* loadDirectory(sources.system.path).pipe(Effect.orDie) : []),
-          ...(sources.preferences ? yield* loadPreferences(sources.preferences).pipe(Effect.orDie) : []),
+          ...(sources.system?.present ? yield* loadDirectory(sources.system.path, references).pipe(Effect.orDie) : []),
+          ...(sources.preferences ? yield* loadPreferences(sources.preferences, references).pipe(Effect.orDie) : []),
         ]
         const managedPolicies = managed
           .flatMap((entry) =>
@@ -421,10 +464,12 @@ export const layer = (options?: Options) =>
         // Integration documents load right after managed policies: every remote, user, and project layer overrides
         // their settings, and since policies evaluate earliest-loaded first, only managed policies outrank theirs.
         // Global entries sit below explicit and direct files; project directories rank above them.
-        const globalSupplementary = sources.global ? yield* loadDirectory(sources.global).pipe(Effect.orDie) : []
+        const globalSupplementary = sources.global
+          ? yield* loadDirectory(sources.global, references).pipe(Effect.orDie)
+          : []
         const projectSupplementary = yield* Effect.forEach(
           sources.project.filter((root) => root.present),
-          (root) => loadDirectory(root.path),
+          (root) => loadDirectory(root.path, references),
         ).pipe(
           Effect.orDie,
           Effect.map((entries) => entries.flat()),
@@ -432,14 +477,10 @@ export const layer = (options?: Options) =>
         const lockdown = ManagedPolicy.statements(managedPolicies)
         const integrated = yield* Effect.forEach(integrations.values(), (document) =>
           supplies(lockdown, document.integrationID, document.connection).pipe(
-            Effect.map((allowed) =>
-              allowed
-                ? document
-                : new ConfigIntegration.Document({ ...document, info: new Info({ policies: document.info.policies }) }),
-            ),
+            Effect.map((allowed) => ConfigIntegration.result(document, allowed)),
           ),
         )
-        const wellknownDocuments = yield* Effect.forEach(yield* loadWellknown().pipe(Effect.orDie), (entry) =>
+        const wellknownDocuments = yield* Effect.forEach(yield* loadWellknown(references).pipe(Effect.orDie), (entry) =>
           supplies(lockdown, entry.integrationID).pipe(
             Effect.map((allowed) =>
               allowed
@@ -454,20 +495,38 @@ export const layer = (options?: Options) =>
             ),
           ),
         )
-        const entries = yield* applyMcpEnabled([
+        const below = [
           ...managedPolicies,
-          ...integrated,
+          ...integrated.map((result) => result.document),
           ...wellknownDocuments.flat(),
           ...globalSupplementary,
           ...explicit,
           ...direct,
           ...projectSupplementary,
-          ...content,
-          ...managedSettings,
+        ]
+        const above = [...content, ...managedSettings]
+        // Config can't read the Flag service, which reads Config, so it resolves project_overlay from everything but
+        // the overlay itself.
+        const overlay = FlagResolve.resolve({ entries: [...below, ...above], channel: app.channel, overrides })
+          .project_overlay.enabled
+          ? yield* ConfigDiscovery.overlay(options)
+          : undefined
+        yield* checkAbsentRoot(overlay)
+        const effective = overlay ? { ...sources, project: [...sources.project, overlay] } : sources
+        const configs = yield* applyMcpEnabled([
+          ...below,
+          ...(overlay?.present ? yield* loadDirectory(overlay.path, references).pipe(Effect.orDie) : []),
+          ...above,
         ])
-        inventories.set(entries, { complete: inventoryReason === undefined, reason: inventoryReason })
-        profileEvidence.set(entries, profileLosses)
-        return entries
+        // ACF: Keep evidence attached to the exact entries the consumers see, including the derived MCP toggles.
+        inventories.set(configs, { complete: inventoryReason === undefined, reason: inventoryReason })
+        profileEvidence.set(configs, profileLosses)
+        return {
+          integrationResults: new Map(integrated.map((result) => [result.document.integrationID, result])),
+          configs,
+          sources: effective,
+          isInput: yield* ConfigWatch.inputs(effective, references),
+        }
       })
 
       // ACF: V1 deep-merged config files, so a project's `mcp.<name>: { enabled }` switched on or off a server that a
@@ -520,8 +579,7 @@ export const layer = (options?: Options) =>
       })
 
       const initial = yield* ConfigDiscovery.discover(options)
-      let sources = initial
-      let configs = yield* load(initial)
+      let { configs, isInput, sources, integrationResults } = yield* load(initial)
       const updates = yield* PubSub.unbounded<Watcher.Update>()
       const reloads = yield* PubSub.sliding<void>(1)
       // Readiness rescans recover writes made before a watch attached.
@@ -533,53 +591,58 @@ export const layer = (options?: Options) =>
           if (!plan.has(key)) yield* FiberMap.remove(watched, key)
         }
         for (const [key, target] of plan) {
-          yield* watcher
-            .subscribe(target, requestReload)
-            .pipe(
-              Effect.flatMap(
-                Stream.runForEach((update) =>
-                  PubSub.publish(updates, update).pipe(
-                    Effect.andThen(
-                      ConfigWatch.isGlobalLogUpdate(sources.global, update.path) ? Effect.void : requestReload,
-                    ),
-                  ),
-                ),
+          let real = target.path
+          const ready = Effect.gen(function* () {
+            real = yield* fs.resolve(target.path)
+            yield* requestReload
+          })
+          yield* watcher.subscribe(target, ready).pipe(
+            Effect.flatMap(
+              Stream.runForEach((update) =>
+                Effect.gen(function* () {
+                  yield* PubSub.publish(updates, update)
+                  if (isInput(update.path)) return yield* requestReload
+                  // Native watches can report the canonical path even after the root was deleted.
+                  if (real === target.path || !FSUtil.contains(real, update.path)) return
+                  if (isInput(path.join(target.path, path.relative(real, update.path)))) yield* requestReload
+                }),
               ),
-              FiberMap.run(watched, key, { onlyIfMissing: true, startImmediately: true }),
-            )
+            ),
+            FiberMap.run(watched, key, { onlyIfMissing: true, startImmediately: true }),
+          )
         }
       })
 
-      const reload = Effect.fn("Config.reload")(
+      const reloadUnlocked = Effect.fn("Config.reload")(
         function* () {
-          const discovered = yield* ConfigDiscovery.discover(options)
-          const next = yield* load(discovered)
-          yield* reconcile(discovered)
+          const next = yield* load(yield* ConfigDiscovery.discover(options))
+          isInput = next.isInput
+          yield* reconcile(next.sources)
+          integrationResults = next.integrationResults
           const compatibilityChanged =
-            !isDeepStrictEqual(sources.claude, discovered.claude) ||
-            !isDeepStrictEqual(sources.agents, discovered.agents)
+            !isDeepStrictEqual(sources.claude, next.sources.claude) ||
+            !isDeepStrictEqual(sources.agents, next.sources.agents)
+          // ACF: A change in inventory health or lost declarations matters even with the same decoded documents.
           if (
-            isDeepStrictEqual(configs, next) &&
-            isDeepStrictEqual(inventories.get(configs), inventories.get(next)) &&
-            isDeepStrictEqual(profileEvidence.get(configs), profileEvidence.get(next)) &&
+            isDeepStrictEqual(configs, next.configs) &&
+            isDeepStrictEqual(inventories.get(configs), inventories.get(next.configs)) &&
+            isDeepStrictEqual(profileEvidence.get(configs), profileEvidence.get(next.configs)) &&
             !compatibilityChanged
           )
             return
-          sources = discovered
-          configs = next
+          sources = next.sources
+          configs = next.configs
           yield* bus.publish(Event.Updated, {})
         },
-        (effect) =>
-          reloadLock.withPermit(
-            effect.pipe(
-              Effect.onExit((exit) => {
-                if (Exit.isSuccess(exit)) return Effect.void
-                inventories.set(configs, { complete: false, reason: "Configuration reload failed" })
-                return bus.publish(Event.Updated, {}).pipe(Effect.asVoid)
-              }),
-            ),
-          ),
+        // ACF: Treat either watcher-driven or integration-driven reload failure as incomplete owner inventory.
+        Effect.onExit((exit) => {
+          if (Exit.isSuccess(exit)) return Effect.void
+          inventories.set(configs, { complete: false, reason: "Configuration reload failed" })
+          return bus.publish(Event.Updated, {}).pipe(Effect.asVoid)
+        }),
       )
+
+      const reload = () => reloadLock.withPermit(reloadUnlocked())
 
       // Subscribe eagerly so synchronous watch readiness isn't dropped.
       const pendingReloads = yield* PubSub.subscribe(reloads)
@@ -602,32 +665,39 @@ export const layer = (options?: Options) =>
         ),
         Effect.forkScoped({ startImmediately: true }),
       )
+      const wellknownPolling = yield* FiberHandle.make<void, never>()
+      const wellknownLoop = Effect.gen(function* () {
+        while (wellknown.snapshot().length > 0) {
+          yield* Effect.sleep("10 minutes")
+          if (!wellknown.snapshot().length) return
+          yield* Effect.gen(function* () {
+            const changed = yield* wellknown
+              .refresh()
+              .pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning("failed to refresh wellknown manifests", { error }).pipe(Effect.as(false)),
+                ),
+              )
+            if (!changed) yield* reload()
+          }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to refresh wellknown config", { cause })))
+        }
+      })
+      const syncWellknownPoll = Effect.suspend(() =>
+        wellknown.snapshot().length > 0
+          ? FiberHandle.run(wellknownPolling, wellknownLoop, { onlyIfMissing: true })
+          : FiberHandle.clear(wellknownPolling),
+      )
       yield* bus.subscribe(WellKnown.Event.Updated).pipe(
         Stream.runForEach(() =>
-          reload().pipe(Effect.catchCause((cause) => Effect.logError("failed to reload wellknown sources", { cause }))),
+          reload().pipe(
+            Effect.catchCause((cause) => Effect.logError("failed to reload wellknown sources", { cause })),
+            Effect.andThen(syncWellknownPoll),
+          ),
         ),
         Effect.forkScoped({ startImmediately: true }),
       )
-      yield* Effect.sleep("10 minutes").pipe(
-        Effect.andThen(
-          Effect.suspend(() => {
-            if (!wellknown.snapshot().length) return Effect.void
-            return Effect.gen(function* () {
-              const changed = yield* wellknown
-                .refresh()
-                .pipe(
-                  Effect.catch((error) =>
-                    Effect.logWarning("failed to refresh wellknown manifests", { error }).pipe(Effect.as(false)),
-                  ),
-                )
-              if (!changed) yield* reload()
-            }).pipe(Effect.catchCause((cause) => Effect.logWarning("failed to refresh wellknown config", { cause })))
-          }),
-        ),
-        Effect.forever,
-        Effect.forkScoped({ startImmediately: true }),
-      )
-      yield* reloadLock.withPermit(reconcile(initial))
+      yield* syncWellknownPoll
+      yield* reloadLock.withPermit(reconcile(sources))
 
       const update = Effect.fn("Config.update")(
         function* (patch: Patch) {
@@ -674,15 +744,32 @@ export const layer = (options?: Options) =>
           }),
         changes: () => Stream.fromPubSub(updates),
         update,
-        integration: Effect.fn("Config.integration")(function* (integrationID, document) {
-          if (isDeepStrictEqual(integrations.get(integrationID), document)) return
-          integrations.delete(integrationID)
-          if (document) integrations.set(integrationID, document)
-          yield* reload().pipe(
-            Effect.provide(context),
-            Effect.catchCause((cause) => Effect.logError("failed to reload config", { cause })),
-          )
-        }),
+        integration: Effect.fn("Config.integration")(
+          function* (integrationID, document) {
+            if (!isDeepStrictEqual(integrations.get(integrationID), document)) {
+              const previous = integrations.get(integrationID)
+              integrations.delete(integrationID)
+              if (document) integrations.set(integrationID, document)
+              const failed = yield* reloadUnlocked().pipe(
+                Effect.provide(context),
+                Effect.as(false),
+                Effect.catchCause((cause) =>
+                  Effect.logError("failed to reload integration config", { integrationID, cause }).pipe(
+                    Effect.as(true),
+                  ),
+                ),
+              )
+              if (failed) {
+                integrations.delete(integrationID)
+                if (previous) integrations.set(integrationID, previous)
+                // Fail closed with a stripped policies-only document so a failed reload never registers denied providers.
+                return document ? ConfigIntegration.result(document, false) : { _tag: "Cleared" as const }
+              }
+            }
+            return integrationResults.get(integrationID) ?? { _tag: "Cleared" as const }
+          },
+          (effect) => reloadLock.withPermit(effect),
+        ),
       })
     }),
   )
@@ -700,6 +787,7 @@ export function configured(options?: Options) {
       Credential.node,
       WellKnown.node,
       AppProcess.node,
+      App.node,
     ],
   })
 }

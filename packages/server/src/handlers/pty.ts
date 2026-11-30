@@ -9,14 +9,14 @@ import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { Socket } from "effect/socket"
 import { Api } from "../api"
 import { CorsConfig, isAllowedRequestOrigin } from "../cors"
-import { ForbiddenError, PtyNotFoundError } from "@opencode/protocol/errors"
+import { ForbiddenError, PtyNotFoundError, ServiceUnavailableError } from "@opencode/protocol/errors"
 import {
   PTY_CONNECT_TICKET_QUERY,
   PTY_CONNECT_TOKEN_HEADER,
   PTY_CONNECT_TOKEN_HEADER_VALUE,
 } from "@opencode/protocol/groups/pty"
 import { locationErrors, requestRef, response } from "../location"
-import { type Outbound, runPtySocket } from "./pty-socket"
+import { holdLocation, type Outbound, runPtySocket } from "./pty-socket"
 
 const notFound = (ptyID: Pty.ID) => new PtyNotFoundError({ ptyID, message: `PTY session not found: ${ptyID}` })
 
@@ -40,10 +40,14 @@ export const PtyHandler = HttpApiBuilder.group(Api, "server.pty", (handlers) =>
           const pty = yield* Pty.Service
           const location = yield* Location.Service
           return yield* response(
-            pty.create({
-              ...ctx.payload,
-              cwd: ctx.payload.cwd || location.directory,
-            }),
+            pty
+              .create({
+                ...ctx.payload,
+                cwd: ctx.payload.cwd || location.directory,
+              })
+              .pipe(
+                Effect.mapError((error) => new ServiceUnavailableError({ message: error.message, service: "pty" })),
+              ),
           )
         }),
       )
@@ -137,6 +141,7 @@ export const PtyHandler = HttpApiBuilder.group(Api, "server.pty", (handlers) =>
             const socket = yield* Effect.orDie(ctx.request.upgrade)
             // TODO: Integrate graceful-shutdown socket tracking before clients migrate to this route.
             const outbox = yield* Queue.unbounded<Outbound>()
+            yield* holdLocation(outbox)
             const attachment = yield* pty
               .attach(ctx.params.ptyID, {
                 cursor,
@@ -173,7 +178,7 @@ export const PtyHandler = HttpApiBuilder.group(Api, "server.pty", (handlers) =>
               detach: () => attachment?.detach(),
             })
             return HttpServerResponse.empty()
-          }).pipe(Effect.provide(locations.get(ref)), locationErrors)
+          }).pipe(Effect.scoped, Effect.provide(locations.get(ref)), locationErrors)
         }),
       )
   }),

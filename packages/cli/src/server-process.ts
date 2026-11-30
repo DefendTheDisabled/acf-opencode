@@ -1,7 +1,7 @@
 export * as ServerProcess from "./server-process"
 
 import { NodeServices } from "@effect/platform-node"
-import { Service } from "@opencode/client/effect/service"
+import { Service, refuse } from "@opencode/client/effect/service"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION } from "./version"
@@ -67,13 +67,18 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const foreground = options.mode === "default"
-      const serviceOptions = options.mode === "service" ? yield* ServiceConfig.options() : undefined
+      const registrationFile = options.mode === "service" ? yield* ServiceConfig.registrationFile() : undefined
       const config = options.mode === "service" ? yield* ServiceConfig.read() : {}
       const hostname = options.hostname ?? config.hostname ?? "127.0.0.1"
       const port = options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined)
+      // ACF: a registration file that exists but is not a registration (unreadable, undecodable, or an address that is
+      // not http: or https:) may still describe a running service. `incumbent` finds no match in it, which would let
+      // this start bind and register over it, so refuse first, naming the file and leaving it as it is: no bind and no
+      // Core. A missing file passes. A start through a client (`Service.ensure`) already refuses such a file.
+      if (registrationFile !== undefined) yield* Service.requireReadable({ file: registrationFile })
       const findIncumbent =
-        serviceOptions !== undefined && port !== undefined
-          ? Service.incumbent({ ...serviceOptions, url: serviceURL(hostname, port) })
+        registrationFile !== undefined && port !== undefined
+          ? Service.incumbent({ file: registrationFile, url: serviceURL(hostname, port) })
           : undefined
       if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
       // Desktop can launch the service directly without injecting its saved environment.
@@ -124,7 +129,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             project: !truthy(
               process.env.OPENCODE_CONFIG_PROJECT_DISABLE ?? process.env.OPENCODE_DISABLE_PROJECT_CONFIG,
             ),
-            // .claude is only read for skills, so both flags gate the same roots.
+            // Config reads .claude only for skills; CLAUDE.md is gated under instructions.
             claude: !(
               truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE) ||
               truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS)
@@ -132,8 +137,15 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             file: process.env.OPENCODE_CONFIG,
             content: process.env.OPENCODE_CONFIG_CONTENT,
           },
+          instructions: {
+            claude: !(
+              truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE) ||
+              truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT)
+            ),
+          },
           // ACF: CP-int-015. Only a managed service has a registration; standalone and foreground runs leave it unset.
-          ...(serviceOptions === undefined ? {} : { service: { registration: serviceOptions.file } }),
+          // Upstream #66687 names the managed path's registration `registrationFile`.
+          ...(registrationFile === undefined ? {} : { service: { registration: registrationFile } }),
           windows: {
             gitbash: process.env.OPENCODE_GIT_BASH_PATH,
           },
@@ -145,7 +157,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                 : !truthy(process.env.OPENCODE_DISABLE_FFF),
           },
         },
-        serviceOptions === undefined
+        registrationFile === undefined
           ? undefined
           : {
               onListen: (address, shutdown) =>
@@ -155,7 +167,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                     address,
                     password,
                     id: instanceID,
-                    file: serviceOptions.file,
+                    file: registrationFile,
                     shutdown,
                   })
                 }),
@@ -178,18 +190,21 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
               if (server !== undefined) return server
             }
             const owner = port === undefined ? undefined : yield* PortOwner.describe(port, hostname)
+            // ACF: a known refusal, printed as its message alone (refuse() in client/src/service-probe.ts).
             return yield* Effect.fail(
-              new Error(
-                `Managed service port ${port} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
-                  "Configure another port with `opencode service set port <port>` and start the service again.",
-                { cause: error },
+              refuse(
+                new Error(
+                  `Managed service port ${port} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
+                    "Configure another port with `opencode service set port <port>` and start the service again.",
+                  { cause: error },
+                ),
               ),
             )
           })
         }),
       )
       if (server === undefined) return
-      if (serviceOptions !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
+      if (registrationFile !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
         const bound = NetAddress.formatIp(server.address.address)
         // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.
         const target =

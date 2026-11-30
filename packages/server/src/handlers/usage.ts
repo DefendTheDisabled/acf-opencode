@@ -14,7 +14,8 @@ export const UsageHandler = HttpApiBuilder.group(Api, "server.usage", (handlers)
       .handle(
         "usage.limits",
         Effect.fn("server.usage.limits")(function* () {
-          // The OpenCode Console plugin registers the sign-in method that refreshes an expired credential.
+          // ACF: kept at v2.4.3 for parity. The OpenCode Console plugin registers the sign-in method that refreshes
+          // an expired credential.
           yield* awaitPlugins
           const limits = yield* UsageLimits.Service
           return yield* response(
@@ -31,7 +32,7 @@ export const UsageHandler = HttpApiBuilder.group(Api, "server.usage", (handlers)
           if (ctx.params.providerID !== "openai")
             return yield* response(Effect.succeed(OpenAIUsage.empty("unsupported")))
           const integration = yield* Integration.Service
-          const app = yield* App.Metadata
+          const app = yield* App.Service
           // ACF (CP-ocp-109): the OpenAI plugin registers the methods that refresh an expiring token, so an ask first
           // waits for plugins, inside its deadline. A cache-only read waits for nothing.
           return yield* response(

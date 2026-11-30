@@ -19,6 +19,7 @@ export const VoiceHandler = HttpApiBuilder.group(Api, "server.voice", (handlers)
         "voice.models",
         Effect.fn("server.voice.models")(
           function* () {
+            // ACF: voice providers are plugin-registered; wait for the Location's plugins (location.ts).
             yield* awaitPlugins
             const voice = yield* Voice.Service
             return { data: yield* voice.models() }
@@ -31,6 +32,7 @@ export const VoiceHandler = HttpApiBuilder.group(Api, "server.voice", (handlers)
         "voice.session",
         Effect.fn("server.voice.session")(
           function* (request) {
+            // ACF: as voice.models.
             yield* awaitPlugins
             const voice = yield* Voice.Service
             const transport = yield* voice

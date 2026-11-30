@@ -319,6 +319,160 @@ describe("CP-ocp-065 (switch on)", () => {
       60_000,
     )
 
+  // T-2d (queue; promise trace PT-4): a person's prompt queued for the next turn (v2.4.3's `queue` delivery) does not
+  // resume a stopped session under resume:true, and nothing else starts a turn for it: it stays pending for the
+  // session's next real turn. Counter-control: the same prompt sent as a steer resumes (T-2d steer, above).
+  it.live(
+    "T-2d: Stop with resume:true does not restart for a prompt queued for the next turn",
+    () =>
+      probe("T-2d-queue", (t) =>
+        Effect.gen(function* () {
+          const controls = new Controls()
+          const w: WorldType = yield* newWorld({
+            trace: t,
+            controls,
+            config: ON,
+            wake: true,
+            rootPrompt: "[[R]] launch C, then wait in a tool",
+            steps: {
+              R: [
+                () =>
+                  callTool("subagent", {
+                    agent: "reviewer",
+                    description: "child C",
+                    prompt: "[[C]] quick",
+                    background: true,
+                  }),
+                () => callTool("probe_wait", { label: "r" }),
+                () => say("R-resumed"),
+              ],
+              C: [() => say("C-done")],
+            },
+          })
+          yield* controls.reached("r")
+          yield* until("C's notice admitted into R", () =>
+            notices(w, w.root.id).pipe(Effect.map((list: any[]) => list.length >= 1)),
+          )
+          yield* w.rt.sessions
+            .prompt({ sessionID: w.root.id, text: "[[R]] a person's queued prompt", delivery: "queue" })
+            .pipe(Effect.orDie)
+          const before = w.rt.script.count("R")
+          yield* w.rt.subagents.stop(w.root.id, { resume: true })
+          yield* quiesce(w.rt)
+          expect(w.rt.script.count("R")).toBe(before)
+          expect(
+            (yield* inboxOf(w.rt, w.root.id)).filter((item: any) => item.delivery === "queue" && item.type === "user"),
+          ).toHaveLength(1)
+        }),
+      ),
+    60_000,
+  )
+
+  // T-2f (CR-01 re-check trace): a sub-helper G is stopped on its own (a client Job cancel of G alone) while its
+  // helper C holds for it. G's cancellation is G's own result, owed to C: it is not evidence, so C's run stays held
+  // until it is admitted, reads it as ordinary input and answers after it. So nothing of G's arrives after C's final,
+  // C runs no turn after that final, and R receives exactly one result for C: C's answer, not its yield. A later Stop
+  // of R still reaches what is left in its branch, its async helper K, and wakes nothing.
+  it.live(
+    "T-2f: a sub-helper stopped on its own is read in its helper's held run; nothing follows the helper's final",
+    () =>
+      probe("T-2f", (t) =>
+        Effect.gen(function* () {
+          const controls = new Controls()
+          const w: WorldType = yield* newWorld({
+            trace: t,
+            controls,
+            config: ON,
+            wake: true,
+            rootPrompt: "[[R]] launch K, then delegate to C in the foreground",
+            steps: {
+              R: [
+                () =>
+                  callTool("subagent", {
+                    agent: "reviewer",
+                    description: "helper K",
+                    prompt: "[[K]] long work",
+                    background: true,
+                  }),
+                () => callTool("subagent", { agent: "reviewer", description: "child C", prompt: "[[C]] use G" }),
+                () => say("R-final"),
+              ],
+              C: [
+                () =>
+                  callTool("subagent", {
+                    agent: "reviewer",
+                    description: "grandchild G",
+                    prompt: "[[G]] long work",
+                    background: true,
+                  }),
+                () => say("Y: waiting for G"),
+                () => say("Z: C's answer after G was cancelled"),
+                () => say("C-AFTER-FINAL (must not run)"),
+              ],
+              G: [() => gatedSay(controls, "g", "G-final (never)")],
+              K: [() => gatedSay(controls, "k", "K-final (never)")],
+            },
+          })
+          yield* until("C holding for G, K running", () =>
+            Effect.gen(function* () {
+              const C = t.idOf("C")
+              return (
+                C !== undefined &&
+                textsOf(t, "C").some((x) => x.startsWith("Y:")) &&
+                (yield* w.rt.execution.isActive(C as never)) &&
+                controls.hasReached("g") &&
+                controls.hasReached("k")
+              )
+            }),
+          )
+          const C = t.idOf("C")!
+          const G = t.idOf("G")!
+          const K = t.idOf("K")!
+          expect(w.rt.script.count("R")).toBe(2)
+
+          // A Job cancel of G alone: a branch Stop of G, not of C.
+          yield* w.rt.subagents.cancel(G as never)
+          expect(yield* settledNot(w, G)).toBe(true)
+          yield* until("R final", () => Effect.sync(() => textsOf(t, "R").includes("R-final")))
+          // Room for a wrong wake of C to start a turn after its final.
+          yield* Effect.sleep("200 millis")
+          expect(yield* w.rt.execution.isActive(C as never)).toBe(false)
+          // G's cancellation reached C once, as ordinary input C read in its held run.
+          const fromG = (yield* notices(w, C)).filter((payload: any) => payload.metadata?.childID === G)
+          expect(fromG).toHaveLength(1)
+          expect(fromG[0]?.text).toContain(cause(G))
+          expect(stored(fromG[0])).toBeUndefined()
+          expect(yield* inboxOf(w.rt, C as never)).toEqual([])
+          // One run of C, which answered after reading it; no turn after that final.
+          expect(starts(t, "C")).toBe(1)
+          expect(w.rt.script.count("C")).toBe(3)
+          expect(textsOf(t, "C").some((x) => x.startsWith("C-AFTER-FINAL"))).toBe(false)
+          // R received C's result once, as its call's result: C's answer, not its yield; and no notice about C.
+          expect(w.rt.script.count("R")).toBe(3)
+          const results = toolResults(w, "R", 2).filter((line) => line.includes(C))
+          expect(results).toHaveLength(1)
+          expect(results[0]).toContain("Z: C's answer after G was cancelled")
+          expect(results[0]).not.toContain("Y: waiting")
+          expect(
+            (yield* notices(w, w.root.id)).filter((payload: any) => payload.metadata?.childID === C),
+          ).toEqual([])
+
+          // R's Stop still reaches what is left in its branch, and wakes nothing.
+          expect((yield* w.rt.jobs.get(K))?.status).toBe("running")
+          expect(yield* w.rt.subagents.stop(w.root.id, { resume: true })).toBe(true)
+          expect(yield* settledNot(w, K)).toBe(true)
+          yield* quiesce(w.rt)
+          expect(w.rt.script.count("R")).toBe(3)
+          expect(w.rt.script.count("C")).toBe(3)
+          const fromK = (yield* notices(w, w.root.id)).filter((payload: any) => payload.metadata?.childID === K)
+          expect(fromK).toHaveLength(1)
+          expect(fromK[0]?.text).toContain(cause(w.root.id))
+          expect(yield* w.rt.jobs.pendingBackground).toEqual([])
+        }),
+      ),
+    60_000,
+  )
+
   // T-4 (DD-2 B): a follow-up joins the async run; the answer A0 finished before it is sent at once as its own
   // notice; the final notice carries A1 alone.
   it.live(

@@ -1,9 +1,12 @@
-import { describe, expect, spyOn } from "bun:test"
-import { Cause, Effect, Exit, Schema } from "effect"
+import { describe, expect, spyOn, test } from "bun:test"
+import { Database as SQLite } from "bun:sqlite"
+import path from "node:path"
+import { Cause, Duration, Effect, Exit, Schema } from "effect"
 import { eq, sql, type SQL } from "drizzle-orm"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Database } from "@opencode/core/database/database"
+import { LockWait } from "@opencode/core/database/lock-wait"
 import { V1Migration } from "@opencode/core/database/v1-migration"
 import { Bus } from "@opencode/core/bus"
 import { ProjectTable } from "@opencode/core/project/sql"
@@ -31,6 +34,7 @@ import { Money } from "@opencode/schema/money"
 import { it } from "../lib/effect"
 import { globalProjectNode } from "../lib/project"
 import { promptLocationNode } from "../fixture/prompt-location"
+import { tmpdir } from "../fixture/tmpdir"
 
 const graph = () =>
   AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node]), [
@@ -144,7 +148,9 @@ describe("CP-ocp-097 e-local differential", () => {
         yield* drain()
         yield* drain()
       }),
-    "existing parts replace inline; data.type and parent ID own selection": (f, drain) =>
+    // v2.4.3: a message reads as its parts then its inline content (upstream's mixed-row rule), so the inline running
+    // call beside the stored part settles on the first drain and the later call on the second.
+    "existing parts and inline content both count; data.type and parent ID own selection": (f, drain) =>
       Effect.gen(function* () {
         yield* start(f.bus)
         yield* running(f.bus)
@@ -318,10 +324,68 @@ describe("CP-ocp-097 e-local differential", () => {
         const actual = yield* oracle(scenario, false)
         expect(actual).toEqual(expected)
         expect(actual.length).toBeGreaterThan(0)
-        if (name.startsWith("existing parts")) expect(actual).toHaveLength(1)
+        if (name.startsWith("existing parts")) expect(actual).toHaveLength(2)
       }),
     )
 })
+
+// ACF: upstream v2.4.3 reads a mixed-storage row as its part rows then its inline content. The candidate predicate must
+// find an unfinished call in either store, on the cold scan and on the warm S14 delta, and settlement must persist.
+for (const cold of [true, false])
+  for (const settledCall of [false, true])
+    it.effect(
+      `mixed storage: ${settledCall ? "a settled" : "an unfinished"} inline call beside a stored part (${cold ? "cold scan" : "warm delta"})`,
+      () =>
+        scope(
+          Effect.gen(function* () {
+            const f = yield* seed()
+            const reader = cold ? full(f.store) : f.store
+            const failed: string[] = []
+            const publishing: Bus.Interface = {
+              ...f.bus,
+              publish: (...args) =>
+                Effect.gen(function* () {
+                  if (args[0].type === SessionEvent.Tool.Failed.type)
+                    failed.push(String((args[1] as { id: string }).id))
+                  return yield* f.bus.publish(...args)
+                }),
+            }
+            yield* start(f.bus)
+            yield* settleStaleTools(reader, publishing, id)
+            yield* running(f.bus)
+            if (settledCall)
+              yield* f.bus.publish(SessionEvent.Tool.Success, {
+                sessionID: id,
+                assistantMessageID: first,
+                id: "call",
+                content: [{ type: "text", text: "done" }],
+                executed: true,
+              })
+            // An older build's split part beside the inline content, written outside the change log.
+            yield* f.db
+              .insert(SessionPartTable)
+              .values({
+                message_id: first,
+                session_id: id,
+                ordinal: 0,
+                type: "text",
+                call_id: null,
+                data: { type: "text", text: "stored part" },
+                time_created: 0,
+                time_updated: 0,
+              })
+              .run()
+            yield* settleStaleTools(reader, publishing, id)
+            const message = (yield* f.store.messages({ sessionID: id }))[0]
+            const states =
+              message?.type === "assistant"
+                ? message.content.map((part) => (part.type === "tool" ? part.state.status : part.type))
+                : []
+            expect(failed).toEqual(settledCall ? [] : ["call"])
+            expect(states).toEqual(["text", settledCall ? "completed" : "error"])
+          }),
+        ),
+    )
 
 it.effect("early-mark mutant: failed publication must leave the first scan uncompleted", () =>
   scope(
@@ -449,6 +513,61 @@ it.effect("shared-session mutant: warm marks belong to each session, not one sha
     }),
   ),
 )
+
+// ACF (w1-db B1): the warm mark is captured in a pure-read transaction tagged deferred. While another connection holds
+// the write lock it still reads the committed snapshot, so the next preparation reuses the warm delta. A capture that
+// waited for the write lock would run out of budget, fall back to a full scan without a mark, and the next
+// preparation would scan in full again; settlement alone cannot tell the two apart.
+test("ACF: the warm mark is captured while another connection holds the write lock", async () => {
+  await using tmp = await tmpdir("b1-held-stale-")
+  const filename = path.join(tmp.path, "held.db")
+  const held = AppNodeBuilder.build(
+    LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node]),
+    [
+      Database.node.replace(Database.configured({ path: filename })),
+      Bus.node.replace(Bus.configured({ persist: true })),
+    ],
+  )
+  const holder = new SQLite(filename)
+  const original = SessionHistory.staleTools
+  const scans: string[] = []
+  const stub = spyOn(SessionHistory, "staleTools").mockImplementation((db, sessionID, boundary) => {
+    scans.push(sessionID)
+    return original(db, sessionID, boundary)
+  })
+  const result = await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const f = yield* seed()
+        yield* start(f.bus)
+        yield* running(f.bus)
+        holder.run("BEGIN IMMEDIATE")
+        holder.run("INSERT INTO session_message VALUES ('msg_uncommitted',?,'synthetic',99,0,0,?)", [
+          id,
+          JSON.stringify({ text: "uncommitted", time: { created: 0 } }),
+        ])
+        const cold = yield* Effect.gen(function* () {
+          const prepared = yield* f.store.prepareStaleTools(id)
+          yield* prepared.complete
+          return prepared.messages.map((message) => message.id)
+        }).pipe(
+          Effect.provideService(LockWait.Budget, Duration.millis(300)),
+          Effect.ensuring(Effect.sync(() => holder.run("ROLLBACK"))),
+        )
+        // Nothing changed since the mark, so the warm delta has no candidates; the call is deliberately left running.
+        const warm = yield* f.store.prepareStaleTools(id)
+        return { cold, warm: warm.messages.map((message) => message.id) }
+      }).pipe(Effect.provide(held)),
+    ),
+  ).finally(() => {
+    stub.mockRestore()
+    holder.close(true)
+  })
+
+  expect(result.cold).toEqual([first])
+  expect(scans).toEqual([id])
+  expect(result.warm).toEqual([])
+})
 
 it.effect("disclosed limit: an unrecorded old-row writer is invisible until reset", () =>
   scope(

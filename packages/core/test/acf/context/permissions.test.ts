@@ -204,7 +204,7 @@ for (const example of examples) {
     Effect.gen(function* () {
       const agents = yield* Agent.Service
       yield* agents.transform((editor) => editor.update(build, () => {}))
-      const base = yield* PluginHost.make(yield* Plugin.Service)
+      const base = yield* PluginHost.make(yield* Plugin.Service, "test")
       if (example.builtin) yield* AgentPlugin.Plugin.effect(base)
       const selected = example.builtin ? Agent.ID.make("explore") : build
       const baseline = [...(yield* agents.get(selected))!.permissions]
@@ -255,7 +255,8 @@ for (const example of examples) {
             execute: () => Effect.die("the matrix observes discovery and the real permission resolver, not execution"),
           })
       })
-      const snapshot = yield* tools.snapshot(rules)
+      // SessionContext hands the registry a `Permission.Policy` built from the same flat list.
+      const snapshot = yield* tools.snapshot(Permission.Policy.fromRules(rules))
       const visible = new Set(snapshot.definitions.map((definition) => definition.name))
       const permission = yield* Permission.Service
       for (const action of [...actions, "read"]) {

@@ -11,6 +11,7 @@ export const ProviderHandler = HttpApiBuilder.group(Api, "server.provider", (han
       .handle(
         "provider.list",
         Effect.fn(function* () {
+          // ACF: providers are plugin-registered; wait for the Location's plugins (location.ts awaitPlugins).
           yield* awaitPlugins
           const providers = yield* Provider.Service
           return yield* response(providers.available())

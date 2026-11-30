@@ -7,10 +7,13 @@ import { userOnly } from "@opencode/plugin/effect/acf-context"
 import {
   cacheReuseDrop,
   messageBoundaryIDs,
-  reduceSessionRows,
+  reduceSessionRows as reduceRows,
   sessionRowID,
   type SessionRow,
 } from "../../../src/routes/session/rows"
+
+const reduceSessionRows = (messages: SessionMessageInfo[], inputs = new Set<string>(), turnTokens = false) =>
+  reduceRows(messages, inputs, turnTokens, "medium")
 
 test("indexed tail footer calculations do not subscribe to an unrelated history prefix", () => {
   createRoot((dispose) => {
@@ -525,10 +528,10 @@ test.each(["medium", "low"] as const)("Q-AT cold notes do not finish active grou
     receipt("note"),
     assistant("after", [{ type: "tool", id: "read-2", name: "read", state: pending(), time: { created: 3 } }]),
   ]
-  const rows = reduceSessionRows(messages, new Set(), false, verbosity)
+  const rows = reduceRows(messages, new Set(), false, verbosity)
   expect(rows.filter((row) => row.type === "group").map((row) => row.completed)).toEqual([false, false])
   expect(rows.find((row) => row.type === "message")).toEqual({ type: "message", messageID: "note", userOnly: true })
-  const ordinary = reduceSessionRows([messages[0], receipt("plain", {}), messages[2]], new Set(), false, verbosity)
+  const ordinary = reduceRows([messages[0], receipt("plain", {}), messages[2]], new Set(), false, verbosity)
   expect(ordinary.filter((row) => row.type === "group").map((row) => row.completed)).toEqual([true, false])
   expect(ordinary.find((row) => row.type === "message")).toEqual({ type: "message", messageID: "plain" })
 })

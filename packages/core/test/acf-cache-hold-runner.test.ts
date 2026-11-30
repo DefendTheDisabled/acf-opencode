@@ -108,6 +108,9 @@ const layer = Layer.unwrap(
       ),
       SessionRunnerModel.node.replace(
         Layer.succeed(SessionRunnerModel.Service, {
+          // ACF: v2.4.3's runner model service also selects (context reads it); it selects as `resolve` resolves.
+          select: (session) =>
+            Effect.succeed({ info: info(session.model?.id === "fallback" ? fallback : selected), variant: undefined }),
           resolve: (session) =>
             Effect.succeed(
               session.model?.id === "fallback"
@@ -182,7 +185,7 @@ const ready = Effect.fnUntraced(function* (warmup = true, refusing = false) {
   const prompt = (text: string) =>
     sessions
       .prompt({ sessionID: current.root.id, text, resume: false })
-      .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id, force: false })))
+      .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id })))
   if (warmup) yield* prompt("warmup")
   const jobs = yield* Job.Service
   const child = yield* sessions.create({ parentID: current.root.id, title: "fixture child" })

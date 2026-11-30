@@ -6,6 +6,15 @@ import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { OpenCode, Session, SessionMessage } from "../src"
 
 const metadata = Schema.decodeUnknownSync(Schema.Struct({ account: Schema.String }))
+// ACF: CP-ocp-069 declares UnknownError on session.prompt (committing a staged revert can fail), and upstream #64022
+// answers a handler defect with a 500 UnknownError body. A prompt that fails admission therefore reaches the client as
+// that declared error, with the server's defect message and log ref, where upstream's client (no UnknownError on
+// prompt) reports ClientError UnexpectedStatus.
+const admissionDefect = {
+  _tag: "UnknownError",
+  message: "Server failed to handle the request. Check server logs for details.",
+  ref: expect.stringMatching(/^err_[0-9a-f]{8}$/),
+}
 const hostOptions = (directory: string) => ({
   database: { path: join(directory, "opencode.sqlite") },
   config: { directory, project: false, content: "{}" },
@@ -90,7 +99,7 @@ test("Promise instances are lazy, share by key and Location, and stay isolated b
   expect(setups).toEqual([])
   // Permission and form lists read instance services, so they acquire the Session's instance.
   expect(await first.permission.list({ sessionID })).toEqual([])
-  expect(await first.session.form.list({ sessionID })).toEqual([])
+  expect(await first.sessions.form.list({ sessionID })).toEqual([])
   expect(configured).toEqual(["first:alpha"])
 
   await Promise.all(
@@ -118,7 +127,10 @@ test("Promise instances are lazy, share by key and Location, and stay isolated b
   expect(fork.fork?.sessionID).toBe(sessionID)
   const inherited = await first.sessions.prompt({ sessionID: fork.id, text: "Review the fork", resume: false })
   expect(inherited.payload.text).toBe(`first:alpha@${directory.path}: Review the fork`)
-  expect(await first.sessions.inbox.list({ sessionID: fork.id })).toEqual([inherited])
+  expect(await first.sessions.inbox.list({ sessionID: fork.id })).toEqual([
+    expect.objectContaining({ type: "synthetic", sessionID: fork.id, id: `msg_fork_notice_${fork.id}` }),
+    inherited,
+  ])
 
   expect(configured.toSorted()).toEqual(["first:alpha", "first:alpha", "first:beta", "second:alpha"])
   expect(setups.toSorted()).toEqual(
@@ -141,6 +153,30 @@ test("Promise instances are lazy, share by key and Location, and stay isolated b
   await second.close()
   expect(cleanups.toSorted()).toEqual(setups.toSorted())
 }, 20_000)
+
+test("a throwing fork hook still returns the saved fork", async () => {
+  await using directory = await tmpdir("opencode-fork-hook-")
+  const seen: string[] = []
+  await using host = await OpenCode.create({
+    ...hostOptions(directory.path),
+    plugins: [
+      {
+        id: "broken-fork-hook",
+        async setup(ctx) {
+          await ctx.session.hook("fork", ({ sessionID }) => {
+            seen.push(sessionID)
+            throw new Error("fork hook failed")
+          })
+        },
+      },
+    ],
+  })
+  const parent = await host.sessions.create({ location: { directory: directory.path } })
+  await host.sessions.switchAgent({ sessionID: parent.id, agent: "plan" })
+  const fork = await host.sessions.fork({ sessionID: parent.id })
+  expect(seen).toEqual([fork.id])
+  expect(await host.sessions.get({ sessionID: fork.id })).toMatchObject({ id: fork.id, fork: { sessionID: parent.id } })
+})
 
 test.each(["configuration", "plugin setup"])(
   "Promise instance %s failure admits nothing, preserves healthy instances, and can be retried",
@@ -194,10 +230,7 @@ test.each(["configuration", "plugin setup"])(
     expect(before.payload.text).toBe("healthy: Before failure")
     const input = { sessionID: retry.id, id: SessionMessage.ID.create(), text: "Retry this input", resume: false }
 
-    expect(await opencode.sessions.prompt(input).catch((error: unknown) => error)).toMatchObject({
-      name: "ClientError",
-      reason: "UnexpectedStatus",
-    })
+    expect(await opencode.sessions.prompt(input).catch((error: unknown) => error)).toMatchObject(admissionDefect)
     expect(await opencode.sessions.inbox.list({ sessionID: retry.id })).toEqual([])
     expect((await opencode.message.list({ sessionID: retry.id })).data).toEqual([])
     expect(await opencode.sessions.get({ sessionID: retry.id })).toEqual(retry)
@@ -339,10 +372,7 @@ test("Promise instance plugin ID collisions reject admission and reconstruct on 
   const input = { sessionID: session.id, id: SessionMessage.ID.create(), text: "Retry this input", resume: false }
   expect(configured).toEqual([])
 
-  expect(await opencode.sessions.prompt(input).catch((error: unknown) => error)).toMatchObject({
-    name: "ClientError",
-    reason: "UnexpectedStatus",
-  })
+  expect(await opencode.sessions.prompt(input).catch((error: unknown) => error)).toMatchObject(admissionDefect)
   expect(await opencode.sessions.inbox.list({ sessionID: session.id })).toEqual([])
   expect((await opencode.message.list({ sessionID: session.id })).data).toEqual([])
   expect(configured).toEqual(["alpha"])

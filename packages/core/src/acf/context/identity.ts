@@ -1,6 +1,13 @@
 export * as ContextIdentity from "./identity.js"
 
-import { Message } from "@opencode/ai/effect"
+import {
+  AssistantMessage,
+  type ContentPart,
+  Message,
+  SystemMessage,
+  ToolMessage,
+  UserMessage,
+} from "@opencode/ai/effect"
 import type { PresentedMessage, Source, Sources } from "@opencode/plugin/effect/acf-context"
 import type { LabelPlan } from "./labels.js"
 import type { SessionMessage } from "@opencode/schema/session-message"
@@ -115,10 +122,33 @@ export function apply(messages: Message[], plan: readonly LabelPlan[], sources: 
           })
     if (content.length === message.content.length && content.every((part, index) => part === message.content[index]))
       return message
-    const result = new Message({ ...message, content })
-    sources.set(result, source)
-    return result
+    return carry(message, withContent(message, content), sources)
   })
+}
+
+/**
+ * Rebuilds a message in its own role's class (v2.4.3 split `Message` by role). A label adds a text part or edits a
+ * tool result, so each role keeps its part types; a trailing label never ends on a tool message, whose rows get a
+ * tool label instead. The role constructor rejects any other part.
+ */
+const withContent = (message: Message, content: ReadonlyArray<ContentPart>): Message => {
+  switch (message.role) {
+    case "system":
+      return new SystemMessage({ ...message, content: content as SystemMessage["content"] })
+    case "user":
+      return new UserMessage({ ...message, content: content as UserMessage["content"] })
+    case "assistant":
+      return new AssistantMessage({ ...message, content: content as AssistantMessage["content"] })
+    case "tool":
+      return new ToolMessage({ ...message, content: content as ToolMessage["content"] })
+  }
+}
+
+/** Every Core copy of a sourced request message keeps its source; an unchanged message is returned as it is. */
+export const carry = <M extends Message>(message: Message, result: M, sources?: Map<Message, Source>): M => {
+  const source = result === message ? undefined : sources?.get(message)
+  if (source) sources?.set(result, source)
+  return result
 }
 
 /** Only current request objects are exposed to projection; historical identities are not a second transcript. */

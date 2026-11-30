@@ -33,7 +33,7 @@ const transport = SessionModelTransport.Service.of({
   closeAll: Effect.void,
 })
 const setup = Effect.gen(function* () {
-  const host = yield* PluginHost.make(yield* Plugin.Service)
+  const host = yield* PluginHost.make(yield* Plugin.Service, "test")
   yield* AcfSpeed.Plugin.effect(host)
   const root = yield* host.session.create({ metadata: { other: "preserved" } })
   const requests = yield* SessionModelRequest.Service.pipe(

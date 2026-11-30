@@ -9,6 +9,7 @@ import { beforeEach, describe, expect } from "bun:test"
 import { sql } from "drizzle-orm"
 import { Deferred, Effect, Fiber } from "effect"
 import { Message as LLMMessage } from "@opencode/ai/effect"
+import type { SessionRequestMessage } from "@opencode/plugin/effect/session"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 import { Money } from "@opencode/schema/money"
 import { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
@@ -19,6 +20,7 @@ import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { Database } from "@opencode/core/database/database"
+import { Permission } from "@opencode/core/permission"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { SdkPlugins } from "@opencode/core/plugin/sdk"
 import { Session } from "@opencode/core/session"
@@ -898,21 +900,17 @@ describe("CP-ocp-123 U3: v0.8 rows, order, cancel, the cap and session_status (T
 // (`session/model-request.ts`), so the branch must edit the same object: a replacement would render the same bytes
 // and lose its source, which only a context-managed session's request would show.
 const converted = (task: string, subject: string) => ({
-  answer: LLMMessage.make({
-    id: "msg_answer_row",
-    role: "user",
-    content: [LLMMessage.text("Thursday works.")],
+  answer: {
+    ...LLMMessage.make({ id: "msg_answer_row", role: "user", content: [LLMMessage.text("Thursday works.")] }),
     metadata: { acf: { origin: { kind: "user", channel: "tui", at: 1, answers: { task, subject } } } },
-  }),
-  chat: LLMMessage.make({
-    id: "msg_chat_row",
-    role: "user",
-    content: [LLMMessage.text("an ordinary message")],
+  } satisfies SessionRequestMessage,
+  chat: {
+    ...LLMMessage.make({ id: "msg_chat_row", role: "user", content: [LLMMessage.text("an ordinary message")] }),
     metadata: tui,
-  }),
+  } satisfies SessionRequestMessage,
 })
 
-const trigger = (from: Party, kind: "context" | "compaction" | "generate", messages: LLMMessage[]) =>
+const trigger = (from: Party, kind: "context" | "compaction" | "generate", messages: SessionRequestMessage[]) =>
   Effect.gen(function* () {
     const hooks = yield* PluginHooks.Service.pipe(Effect.provide(from.scoped))
     return yield* hooks.trigger("session", kind, {
@@ -923,7 +921,7 @@ const trigger = (from: Party, kind: "context" | "compaction" | "generate", messa
       messages,
       options: {},
       tools: {},
-    } as never)
+    })
   })
 
 const texts = (message: LLMMessage) => message.content.map((part) => (part.type === "text" ? part.text : part.type))
@@ -969,7 +967,7 @@ describe("CP-ocp-123 U3: the request hook's tag branch (T21)", () => {
         // The plugin's own switch follows through its observer: the tool is gone once it has.
         yield* eventually(
           p.registry
-            .snapshot([{ action: "*", resource: "*", effect: "allow" }])
+            .snapshot(Permission.Policy.fromRules([{ action: "*", resource: "*", effect: "allow" }]))
             .pipe(Effect.map((snapshot) => !snapshot.definitions.some((item) => item.name === InterlinkText.name))),
         )
         const { answer: reply } = converted("msg_task_b", SUBJECT)

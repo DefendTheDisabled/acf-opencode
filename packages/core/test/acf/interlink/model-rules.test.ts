@@ -5,7 +5,7 @@
 // OFF and no-model-rule paths keep their native input. Through the real graph (harness.ts); no provider is called.
 import { beforeEach, describe, expect, spyOn } from "bun:test"
 import { Database as Native } from "bun:sqlite"
-import { Effect, Exit, Fiber, Option, RcMap, Stream } from "effect"
+import { Effect, Exit, Fiber, Option, Stream } from "effect"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { InterlinkSql } from "@opencode/core/acf/interlink/tables"
 import { ProfileIdentity } from "@opencode/core/acf/profiles/identity"
@@ -731,7 +731,7 @@ const observe = <A, E, R>(where: Location.Ref, body: Effect.Effect<A, E, R>) =>
     const selected = spyOn(ProfileIdentity, "selected")
     const available = spyOn(models, "available")
     const fallback = spyOn(models, "default")
-    const built = Array.from(yield* RcMap.keys(locations.rcMap)).length
+    const built = (yield* locations.keys).length
     // Read before restoring: restoring a spy clears what it recorded.
     const recorded = {
       snapshots: [] as unknown[],
@@ -744,7 +744,11 @@ const observe = <A, E, R>(where: Location.Ref, body: Effect.Effect<A, E, R>) =>
     const run = yield* traced(body).pipe(
       Effect.ensuring(
         Effect.sync(() => {
-          recorded.snapshots = snapshot.mock.calls.map((args) => args[0])
+          recorded.snapshots = snapshot.mock.calls.map((args) => {
+            const policy = args[0]
+            // Keep comparing the complete ordered rules; a non-flat policy will not satisfy those assertions.
+            return policy?._tag === "rules" ? policy.rules : policy
+          })
           recorded.resolved = resolve.mock.calls.length
           recorded.selected = selected.mock.calls.length
           recorded.selectedWith = selected.mock.calls.map((args) => args[1])
@@ -761,7 +765,7 @@ const observe = <A, E, R>(where: Location.Ref, body: Effect.Effect<A, E, R>) =>
       value: run.value,
       sql: run.all,
       ...recorded,
-      built: Array.from(yield* RcMap.keys(locations.rcMap)).length - built,
+      built: (yield* locations.keys).length - built,
     }
   })
 

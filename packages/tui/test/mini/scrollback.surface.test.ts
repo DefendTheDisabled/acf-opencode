@@ -1,7 +1,9 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import type { SessionMessageAssistantTool } from "@opencode/client/promise"
+import { Writable } from "node:stream"
 import {
   CliRenderEvents,
+  EmbeddedTerminalRenderable,
   MarkdownRenderable,
   ResourceContext,
   RGBA,
@@ -9,13 +11,14 @@ import {
   TextAttributes,
   TextRenderable,
 } from "@opentui/core"
-import { MockTreeSitterClient, createTestRenderer, type TestRenderer } from "@opentui/core/testing"
+import { ManualClock, MockTreeSitterClient, createTestRenderer, type TestRenderer } from "@opentui/core/testing"
 import { monoSnapshot } from "../../src/mini/mono"
 import { RunScrollbackStream } from "../../src/mini/scrollback.surface"
 import { entryLook } from "../../src/mini/scrollback.shared"
 import { entryGroupKey, entryWriter } from "../../src/mini/scrollback.writer"
 import { RUN_THEME_FALLBACK, RUN_THEME_MONO, type RunTheme } from "../../src/mini/theme"
 import type { StreamCommit } from "../../src/mini/types"
+import * as pathMarkdown from "../../src/ui/windows-path-markdown"
 import { canonicalToolPart } from "./fixture/tool-part"
 
 type ClaimedCommit = {
@@ -81,6 +84,8 @@ async function setup(
     onThemeRelease?: (theme: RunTheme) => void
     mono?: boolean
     failHighlight?: boolean
+    markdown?: "source" | "rendered"
+    clock?: ManualClock
   } = {},
 ) {
   const out = await createTestRenderer({
@@ -89,6 +94,7 @@ async function setup(
     footerHeight: 6,
     externalOutputMode: "capture-stdout",
     consoleMode: "disabled",
+    clock: input.clock,
   })
   active.push(out.renderer)
   if (input.mono) out.renderer.on(CliRenderEvents.EXTERNAL_OUTPUT, monoSnapshot)
@@ -110,6 +116,7 @@ async function setup(
       wrote: input.wrote ?? false,
       onThemeRelease: input.onThemeRelease,
       mono: input.mono,
+      markdown: input.markdown,
     }),
   }
 }
@@ -135,6 +142,148 @@ function reasoning(text: string, phase: StreamCommit["phase"] = "progress"): Str
     partID: "part-r-1",
   }
 }
+
+const windowsPath = "C:\\fixture\\repo\\_agent-worktrees"
+const uncPath = "\\\\server\\share\\_draft.txt"
+const windowsCases = [
+  ["plain prose", `Saved ${windowsPath} now; keep \\*literal\\*.`, `Saved ${windowsPath} now; keep *literal*.`],
+  ["table cell", `| Location | Path |\n| --- | --- |\n| Working tree | ${windowsPath} |`, windowsPath],
+  ["UNC path", `Open ${uncPath} now.`, `Open ${uncPath} now.`],
+  ["inline code", `Saved \`${windowsPath}\` now.`, `Saved ${windowsPath} now.`],
+  ["ordinary escape", "Keep \\*literal\\* here.", "Keep *literal* here."],
+] as const
+
+// ACF V2-90: inspect the terminal snapshots Mini publishes, not the renderable's Markdown source.
+for (const [label, source, drawn] of windowsCases) {
+  for (const retained of [false, true]) {
+    test(`CRC-1 Mini ${retained ? "retained" : "static"} Markdown keeps ${label}`, async () => {
+      const out = await setup({ width: 110 })
+      try {
+        if (retained) {
+          await out.scrollback.append(assistant(source))
+          await out.scrollback.append(assistant("\n\nTrailing block"))
+          await out.scrollback.complete()
+        } else {
+          out.renderer.writeToScrollback(
+            entryWriter({
+              commit: assistant("", "final"),
+              body: { type: "markdown", content: source },
+              theme: RUN_THEME_FALLBACK,
+            }),
+          )
+        }
+        const commits = claim(out.renderer)
+        try {
+          expect(render(commits)).toContain(drawn)
+        } finally {
+          destroy(commits)
+        }
+      } finally {
+        out.scrollback.destroy()
+      }
+    })
+  }
+}
+
+for (const markdown of ["rendered", "source"] as const) {
+  test(`CRC-1 Mini reasoning uses the ${markdown} spelling`, async () => {
+    const out = await setup({ markdown, width: 110 })
+    const text = `Saved ${windowsPath} as \\*literal\\*.`
+    try {
+      await out.scrollback.append(reasoning(text))
+      await out.scrollback.complete()
+      const commits = claim(out.renderer)
+      try {
+        expect(render(commits)).toContain(markdown === "source" ? text : `Saved ${windowsPath} as *literal*.`)
+      } finally {
+        destroy(commits)
+      }
+    } finally {
+      out.scrollback.destroy()
+    }
+  })
+}
+
+test("CRC-1 Mini coalesces repairs and emits stable, repaired blocks on a pause", async () => {
+  const clock = new ManualClock()
+  const out = await setup({ clock, width: 110 })
+  const transform = spyOn(pathMarkdown, "windowsPathMarkdown")
+  const first = "First block: C:\\fixture\\one\\_pending."
+  const second = "Second block: C:\\fixture\\two\\_pending."
+  const last = "Third block has an exact end."
+  try {
+    await out.scrollback.append(assistant(first))
+    await out.scrollback.append(assistant(`\n\n${second}`))
+    await out.scrollback.append(assistant(`\n\n${last}`))
+    expect(transform).toHaveBeenCalledTimes(1)
+    clock.advance(249)
+    await out.renderOnce()
+    expect(out.externalOutput.takeText()).toBe("")
+    expect(transform).toHaveBeenCalledTimes(1)
+    clock.advance(1)
+    expect(transform).toHaveBeenCalledTimes(2)
+    // Native settling can finish asynchronously after the timer, without another assistant delta or completion.
+    let printed = ""
+    for (let attempt = 0; attempt < 100 && !printed; attempt++) {
+      await out.renderOnce()
+      printed += out.externalOutput.takeText()
+    }
+    expect(printed).toContain(first)
+    expect(printed).toContain(second)
+    expect(printed).not.toContain(last)
+    await out.scrollback.complete()
+    await out.renderOnce()
+    printed += out.externalOutput.takeText()
+    expect(printed).toContain(last)
+    expect(transform).toHaveBeenCalledTimes(3)
+
+    // The exact final sample (not a streaming prefix) is also the one-shot writer's cache entry.
+    out.renderer.writeToScrollback(
+      entryWriter({
+        commit: assistant("", "final"),
+        body: { type: "markdown", content: [first, second, last].join("\n\n") },
+      }),
+    )
+    await out.renderOnce()
+    const lines = (value: string) => value.split("\n").filter((line) => line.trim() !== "")
+    expect(lines(out.externalOutput.takeText())).toEqual(lines(printed))
+    expect(transform).toHaveBeenCalledTimes(3)
+  } finally {
+    transform.mockRestore()
+    out.scrollback.destroy()
+  }
+})
+
+test("CRC-1 Mini finish wins over a deferred repair and publishes the exact suffix once", async () => {
+  const clock = new ManualClock()
+  const out = await setup({ clock, width: 110 })
+  const transform = spyOn(pathMarkdown, "windowsPathMarkdown")
+  const first = "Opening: C:\\fixture\\crc-finish\\_segment"
+  const last = "Trailing path: C:\\fixture\\crc-finish\\.config"
+  const commits: ClaimedCommit[] = []
+  try {
+    await out.scrollback.append(assistant(first))
+    await out.scrollback.append(assistant(`\n\n${last}`))
+    expect(transform).toHaveBeenCalledTimes(1)
+    await out.scrollback.complete()
+    commits.push(...claim(out.renderer))
+    expect(render(commits)).toContain(first)
+    expect(render(commits)).toContain(last)
+    expect(transform).toHaveBeenCalledTimes(2)
+    clock.advance(1_000)
+    expect(transform).toHaveBeenCalledTimes(2)
+    const later = claim(out.renderer)
+    try {
+      expect(later).toHaveLength(0)
+    } finally {
+      destroy(later)
+    }
+  } finally {
+    transform.mockRestore()
+    destroy(commits)
+    out.scrollback.destroy()
+  }
+})
 
 test("turn summary starts at the left edge", async () => {
   const out = await setup()
@@ -295,10 +444,17 @@ test.each([false, true])("monochrome switches preserve printed blocks and open f
   }
 })
 
-test.each([false, true])(
-  "monochrome switches finish pending reasoning without repeating it (initial=%s)",
-  async (mono) => {
-    const out = await setup()
+// Source reasoning is a code entry, which a switch finishes; rendered reasoning is Markdown, which a switch rebuilds,
+// as it does answers, and which ends at the next chunk of another kind. Either way each chunk prints once.
+test.each([
+  [false, "source"],
+  [true, "source"],
+  [false, "rendered"],
+  [true, "rendered"],
+] as const)(
+  "monochrome switches finish pending reasoning without repeating it (initial=%s, %s)",
+  async (mono, markdown) => {
+    const out = await setup({ markdown })
     const output: string[] = []
     out.renderer.on(CliRenderEvents.EXTERNAL_OUTPUT, (event) => {
       output.push(decoder.decode(event.snapshot.getRealCharBytes(true)))
@@ -307,7 +463,7 @@ test.each([false, true])(
       await out.scrollback.setMono(mono)
       await out.scrollback.append(reasoning("Before switch"))
       await out.scrollback.setMono(!mono)
-      expect(output.join("")).toContain("Before switch")
+      if (markdown === "source" || mono) expect(output.join("")).toContain("Before switch")
       await out.scrollback.append(reasoning(" after switch"))
       await out.scrollback.complete()
       expect(output.join("").match(/Before switch/g)).toHaveLength(1)
@@ -341,15 +497,9 @@ test("renders monochrome scrollback as ASCII markdown", async () => {
       active && typeof active === "object" && "renderable" in active && active.renderable instanceof MarkdownRenderable
         ? active.renderable
         : undefined
-    expect(renderable?._blockStates.slice(-3).map((state) => state.token.type)).toEqual([
-      "paragraph",
-      "paragraph",
-      "paragraph",
-    ])
-    const link = renderable?._blockStates.at(-1)?.token
-    const tokens = link && "tokens" in link && Array.isArray(link.tokens) ? link.tokens : []
-    const href = tokens.find((token) => "href" in token)
-    expect(href && "href" in href ? href.href : undefined).toBe("https://example.com/café")
+    // Mono mode changes what shows, not what Markdown parses: the bullet, the dashes and the link stay paragraphs.
+    expect(renderable?.blocks.slice(-3).map((block) => block.kind)).toEqual(["paragraph", "paragraph", "paragraph"])
+    expect(renderable?.content.endsWith("[café](https://example.com/café)")).toBe(true)
     await out.scrollback.complete()
     out.renderer.writeToScrollback((ctx) => ({
       root: new TextRenderable(ctx.renderContext, {
@@ -363,7 +513,7 @@ test("renders monochrome scrollback as ASCII markdown", async () => {
     }))
 
     const rendered = output.join("").replace(/ +\n/g, "\n")
-    expect(rendered).toContain("# H?ading ->")
+    expect(rendered).toContain("H?ading ->")
     expect(rendered).toContain('| "quote"')
     expect(rendered).toContain("------------------------------------------------------------")
     expect(rendered).toContain("?  ?")
@@ -375,6 +525,100 @@ test("renders monochrome scrollback as ASCII markdown", async () => {
     out.scrollback.destroy()
     destroy(claim(out.renderer))
   }
+})
+
+// What a terminal shows: the renderer writes to a recorded stdout, and the bytes replay in a VT.
+class Stdout extends Writable {
+  readonly isTTY = true
+  readonly chunks: Buffer[] = []
+  constructor(
+    readonly columns: number,
+    readonly rows: number,
+  ) {
+    super()
+  }
+  override _write(chunk: Uint8Array, _encoding: BufferEncoding, done: () => void) {
+    this.chunks.push(Buffer.from(chunk))
+    done()
+  }
+  getColorDepth() {
+    return 24
+  }
+}
+
+async function terminalText(commits: StreamCommit[], width = 60) {
+  const stdout = new Stdout(width, 16)
+  const out = await createTestRenderer({
+    width,
+    height: 16,
+    screenMode: "split-footer",
+    footerHeight: 6,
+    externalOutputMode: "capture-stdout",
+    consoleMode: "disabled",
+    stdout: stdout as unknown as NodeJS.WriteStream,
+    bufferedOutput: "stdout",
+    remote: true,
+    clock: new ManualClock(),
+  })
+  active.push(out.renderer)
+  const driver = out.renderer.nativeScene.driver
+  const frame = async () => {
+    await out.renderOnce()
+    await driver.idle()
+  }
+  await out.renderer.setupTerminal()
+  await driver.idle()
+  out.renderer.stdin.emit("data", Buffer.from("\x1b[1;1R"))
+  await driver.idle()
+  stdout.chunks.length = 0
+  const treeSitterClient = new MockTreeSitterClient({ autoResolveTimeout: 0 })
+  treeSitterClient.setMockResult({ highlights: [] })
+  const scrollback = new RunScrollbackStream(out.renderer, RUN_THEME_FALLBACK, { treeSitterClient, wrote: false })
+  for (const commit of commits) {
+    await scrollback.append(commit)
+    await frame()
+  }
+  await scrollback.complete()
+  await frame()
+  scrollback.destroy()
+  // The caller left the line open (complete(false)); a later write continues it.
+  out.renderer.writeToScrollback(({ renderContext }) => ({
+    root: new TextRenderable(renderContext, { content: "!", width: 1, height: 1 }),
+    startOnNewLine: false,
+    trailingNewline: false,
+  }))
+  await frame()
+  const view = await createTestRenderer({ width, height: 16 })
+  active.push(view.renderer)
+  const vt = new EmbeddedTerminalRenderable(view.renderer, { cols: width, rows: 16 })
+  view.renderer.root.add(vt)
+  vt.write(Buffer.concat(stdout.chunks).toString())
+  await view.renderOnce()
+  return view
+    .captureCharFrame()
+    .split("\n")
+    .map((row) => row.trimEnd())
+    .join("\n")
+}
+
+test("markdown written in several commits keeps its blank rows on the terminal", async () => {
+  const subagent = toolCommit({
+    tool: "subagent",
+    phase: "final",
+    toolState: "completed",
+    state: {
+      status: "completed",
+      input: { description: "Inspect reducer", agent: "explore" },
+      content: [{ type: "text", text: "# Findings\n\n- stable" }],
+      metadata: { sessionID: "ses-child-1", status: "completed", output: "# Findings\n\n- stable" },
+    },
+  })
+  // A finished tool entry ends its line itself.
+  expect(await terminalText([subagent])).toContain("Findings\n\n- stable\n!")
+  const streamed = await terminalText([assistant("A\n\n"), assistant("B\n\n"), assistant("C")])
+  expect(streamed).toContain("A\n\nB\n\nC!")
+  // A heading that was the whole committed text when the entry completed (bigboi-r2-2).
+  expect(await terminalText([assistant("# A\n")])).toContain("A!")
 })
 
 test("renders completed subagent markdown in monochrome mode", async () => {
@@ -401,10 +645,10 @@ test("renders completed subagent markdown in monochrome mode", async () => {
 
     const commits = claim(out.renderer)
     try {
-      expect(commits).toHaveLength(1)
-      expect(commits[0]?.trailingNewline).toBe(true)
+      // The heading is final before the list, so it can go out first.
+      expect(commits.at(-1)?.trailingNewline).toBe(true)
       const output = render(commits)
-      expect(output).toContain("# Findings")
+      expect(output).toContain("Findings\n\n- Caf? -> stable")
       expect(output).toContain("- Caf? -> stable")
       expect(output).not.toMatch(/[^\x00-\x7f]/)
     } finally {

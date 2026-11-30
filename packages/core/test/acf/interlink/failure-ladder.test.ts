@@ -62,6 +62,11 @@ const it = testEffect(
         AcfInterlink.node.replace(AcfInterlink.configured({ enabled: true })),
         SessionRunnerModel.node.replace(
           Layer.succeed(SessionRunnerModel.Service, {
+            select: (session) =>
+              Effect.succeed({
+                info: Model.Info.default(Provider.ID.make("test"), session.model?.id ?? Model.ID.make("parent")),
+                variant: session.model?.variant,
+              }),
             resolve: (session) =>
               Effect.succeed(
                 SessionRunnerModel.resolved(

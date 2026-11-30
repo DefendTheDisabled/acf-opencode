@@ -19,6 +19,7 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRunCoordinator } from "@opencode/core/session/run-coordinator"
+import { SessionRetrySettings } from "@opencode/core/session/retry-settings"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -39,7 +40,7 @@ import { OptimizePlugin } from "@opencode/core/plugin/optimize"
 import { IdentityPlugin } from "@opencode/core/plugin/identity"
 import { describe, expect } from "bun:test"
 import { eq } from "drizzle-orm"
-import { Effect, Layer } from "effect"
+import { Effect, Layer, Option, Tracer } from "effect"
 import path from "node:path"
 import { testEffect } from "./lib/effect"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -61,10 +62,12 @@ const model = OpenAIChat.route
   .with({
     endpoint: { baseURL: "https://api.openai.com/v1" },
     auth: Auth.bearer(process.env.OPENAI_API_KEY ?? "fixture"),
-    generation: { maxTokens: 20, temperature: 0 },
+    maxTokens: 20,
+    temperature: 0,
   })
-  .model({ id: "gpt-4o-mini", compatibility: { supportsPromptCacheKey: true } })
+  .model({ id: "gpt-4o-mini", capabilities: { promptCacheKey: true } })
 const models = Layer.mock(SessionRunnerModel.Service)({
+  select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
   resolve: () =>
     Effect.succeed(
       SessionRunnerModel.resolved(model, {
@@ -78,6 +81,7 @@ const systemContext = Layer.mock(InstructionBuiltIns.Service, { load: () => Effe
 const instructionContext = Layer.mock(InstructionDiscovery.Service, {
   project: true,
   global: true,
+  claude: true,
   load: () => Effect.succeed(Instructions.empty),
 })
 const skillInstructions = Layer.mock(SkillInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
@@ -86,6 +90,15 @@ const referenceInstructions = Layer.mock(ReferenceInstructions.Service, {
 })
 const mcpInstructions = Layer.mock(McpInstructions.Service, { load: () => Effect.succeed(Instructions.empty) })
 const config = Config.testLayer()
+// ACF: replay with the stock retry policy so a cassette mismatch surfaces instead of waiting on persistent retry.
+const retry = Layer.effect(
+  SessionRetrySettings.Service,
+  Effect.gen(function* () {
+    const settings = yield* SessionRetrySettings.Service
+    yield* settings.transform((editor) => editor.configure({ persistent: false }))
+    return settings
+  }).pipe(Effect.provide(SessionRetrySettings.layer)),
+)
 const promptModels = Layer.mock(Model.Service, {
   get: () => Effect.undefined,
   all: () => Effect.succeed([]),
@@ -105,6 +118,7 @@ const runnerLayer = (llmClient: Layer.Layer<LLMClientService>) =>
     ReferenceInstructions.node.replace(referenceInstructions),
     McpInstructions.node.replace(mcpInstructions),
     Config.node.replace(config),
+    SessionRetrySettings.node.replace(retry),
     Permission.node.replace(permission),
     PluginSupervisor.node.replace(Layer.empty),
     Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
@@ -115,7 +129,8 @@ const execution = (llmClient: Layer.Layer<LLMClientService>) =>
     Effect.gen(function* () {
       const sessionRunner = yield* SessionRunner.Service
       const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
-        drain: (sessionID, force) => sessionRunner.drain({ sessionID, force }).pipe(Effect.asVoid),
+        drain: (sessionID, force) =>
+          sessionRunner.drain({ sessionID, at: { _tag: "Fresh", forced: force } }).pipe(Effect.asVoid),
       })
       return SessionExecution.Service.of({
         active: coordinator.active,
@@ -163,13 +178,22 @@ const testLayer = (llmClient: Layer.Layer<LLMClientService>) =>
       SkillInstructions.node.replace(skillInstructions),
       ReferenceInstructions.node.replace(referenceInstructions),
       Config.node.replace(config),
+      SessionRetrySettings.node.replace(retry),
       Snapshot.node.replace(Snapshot.noopLayer),
       PluginSupervisor.node.replace(Layer.empty),
       Plugin.node.replace(Layer.mock(Plugin.Service, { awaitActivation: Effect.void })),
       SessionExecution.node.replace(execution(llmClient)),
     ],
   )
-const it = testEffect(testLayer(client))
+const spans: Tracer.NativeSpan[] = []
+const tracer = Tracer.make({
+  span(options) {
+    const span = new Tracer.NativeSpan(options)
+    spans.push(span)
+    return span
+  },
+})
+const it = testEffect(testLayer(client).pipe(Layer.provide(Layer.succeed(Tracer.Tracer, tracer))))
 const sessionID = Session.ID.make("ses_runner_recorded")
 
 describe("SessionRunnerLLM recorded", () => {
@@ -192,6 +216,12 @@ describe("SessionRunnerLLM recorded", () => {
       })
       yield* Effect.forEach(OptimizePlugin.Plugins, (plugin) => plugin.effect(pluginHost), { discard: true })
       yield* IdentityPlugin.Plugin.effect(pluginHost)
+      // A cassette mismatch is deterministic. The stock transport retry would still wait on the test clock.
+      yield* hooks.register("session", "retry", (event) =>
+        Effect.sync(() => {
+          event.decision = { retry: false }
+        }),
+      )
       const { db } = yield* Database.Service
       yield* db
         .insert(ProjectTable)
@@ -240,11 +270,40 @@ describe("SessionRunnerLLM recorded", () => {
         "session.instructions.updated.2",
         "session.inbox.delivered.1",
         "session.step.started.1",
+        "session.step.first-token.1",
         "session.text.started.1",
         "session.text.ended.1",
         "session.step.streamed.1",
         "session.step.ended.1",
       ])
-    }),
+
+      // The turn is its own trace, every span in it names the session, and the attempt names the model and tokens.
+      const drain = spans.find((span) => span.name === "SessionRunner.drain")
+      expect(drain).toBeDefined()
+      expect(Option.isNone(drain!.parent)).toBe(true)
+      const turn = spans.filter((span) => span.traceId === drain!.traceId)
+      expect(turn.filter((span) => span.attributes.get("session.id") !== sessionID).map((span) => span.name)).toEqual(
+        [],
+      )
+      const attempt = turn.find((span) => span.name === "SessionStep.attempt")
+      expect(Object.fromEntries(attempt?.attributes ?? [])).toMatchObject({
+        "gen_ai.agent.name": "build",
+        "gen_ai.provider.name": "openai",
+        "gen_ai.request.model": "gpt-4o-mini",
+        "gen_ai.response.finish_reasons": ["stop"],
+        "gen_ai.usage.input_tokens": 465,
+        "gen_ai.usage.output_tokens": 2,
+        "opencode.usage.cost_usd": 0,
+      })
+      expect(attempt?.attributes.get("opencode.llm.first_output_ms")).toBeNumber()
+      // The provider stream has its own span under the attempt, so model time splits from tool time.
+      const stream = turn.find((span) => span.name === "LLM.stream")
+      expect(Option.getOrUndefined(stream!.parent)?.spanId).toBe(attempt!.spanId)
+      expect(Object.fromEntries(stream!.attributes)).toMatchObject({
+        "gen_ai.provider.name": "openai",
+        "gen_ai.request.model": "gpt-4o-mini",
+      })
+      expect(stream!.status._tag).toBe("Ended")
+    }).pipe(Effect.withSpan("fixture.request")),
   )
 })

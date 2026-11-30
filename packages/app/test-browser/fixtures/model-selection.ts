@@ -67,7 +67,14 @@ mock.module("@/runtime/server/client", () => ({ useServerSDK: () => active.sdk }
 
 mock.module("@/runtime/server/runtime", () => ({ useGlobal: () => ({ models: active.preferences }) }))
 
-mock.module("@/workspaces/location", () => ({ useWorkspaceLocation: () => () => ({ directory: active.directory }) }))
+// Like the real provider, every read builds a new location object, and loading its info builds another.
+mock.module("@/workspaces/location", () => ({
+  useWorkspaceLocation: () => {
+    const owner = active
+
+    return () => ({ directory: owner.directory, loaded: owner.state.locationLoads })
+  },
+}))
 
 mock.module("@/settings/model", () => ({
   useSettings: () => ({ visibility: { customAgents: () => active.state.visible } }),
@@ -91,11 +98,13 @@ const { LocalProvider, useLocal } = await import("@/providers/models/selection")
 const { ModelsProvider } = await import("@/providers/models/models")
 
 const { Persist } = await import("@/runtime/persistence/storage")
+const { flushPersisted } = await import("@/runtime/persistence/persist")
 
 const { createMemoryComposerState } = await import("@/composer/state")
 
 const { createComposerControls, createComposerModelSelection } = await import("@/composer/selection")
 const { createComposerSubmit } = await import("@/composer/submit")
+const { composerSubmitView } = await import("@/composer/machine")
 
 const cleanups: Array<() => void> = []
 
@@ -107,7 +116,7 @@ afterEach(() =>
 )
 
 function fixture(
-  input: { session?: Commit; agents?: Array<Agent | AgentInfo>; config?: ConfigModel; preferred?: string } = {},
+  input: { session?: Commit; agents?: readonly (Agent | AgentInfo)[]; config?: ConfigModel; preferred?: string } = {},
 ) {
   const directory = `/selection-test/${crypto.randomUUID()}`
 
@@ -116,8 +125,9 @@ function fixture(
     visible: true,
     configLoaded: true,
     connection: "connected",
+    locationLoads: 0,
     route: { id: "ses_a" as string | undefined },
-    agents: (input.agents ?? [agent("build"), agent("plan")]) as Array<Agent | AgentInfo> | undefined,
+    agents: [...(input.agents ?? [agent("build"), agent("plan")])] as Array<Agent | AgentInfo> | undefined,
     config: input.config,
     sessions: Object.fromEntries([["ses_a", input.session]]),
     providers: [{ id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" }],
@@ -232,6 +242,13 @@ function fixture(
   return result
 }
 
+function stored(directory: string) {
+  const target = Persist.serverWorkspace(ServerScope.local, directory, "model-selection")
+  const raw = localStorage.getItem(`${target.storage}:${target.key}`)
+
+  return raw === null ? undefined : JSON.parse(raw)
+}
+
 function selection(local: ReturnType<typeof useLocal>) {
   return {
     agent: local.agent.current()?.name,
@@ -246,13 +263,19 @@ function submission(f: ReturnType<typeof fixture>, controls: () => ComposerContr
   const state = createMemoryComposerState({ prompt: text }).capture()
   const calls: string[] = []
   const notices: string[] = []
+  const timeline: string[] = []
   const sent = Promise.withResolvers<void>()
   const session: ComposerSession = {
     id,
     directory: f.directory,
     current: () => f.data.session.get(id),
     admitted: () => false,
-    handoff: { set() {}, clear() {} },
+    handoff: {
+      hold: () => timeline.push("hold"),
+      set: () => timeline.push("set"),
+      clear: () => timeline.push("clear"),
+      settle: () => timeline.push("settle"),
+    },
     api: {
       switchAgent: async (value) => {
         expect(value.agent).not.toBe("")
@@ -266,10 +289,16 @@ function submission(f: ReturnType<typeof fixture>, controls: () => ComposerContr
       shell: async () => void calls.push("shell"),
       revert: { commit: async () => {} },
     },
+    file: { list: async () => ({ data: [] }) },
     data: {
       location: { command: { list: () => [{ name: "review" }] } },
       session: {
         setStatus() {},
+        acceptSend() {},
+        sequence: async (_sessionID, send, prepare) => {
+          await prepare?.()
+          return send()
+        },
         prompt: async (value) => {
           calls.push("admit")
           await value.prepare?.()
@@ -309,18 +338,17 @@ function submission(f: ReturnType<typeof fixture>, controls: () => ComposerContr
       addToHistory() {},
       removeFromHistory() {},
       resetHistory() {},
-      setMode() {},
       closePopover() {},
       notify: {
         missingSelection: () => void notices.push("missing"),
         unqueueable: () => void notices.push("unqueueable"),
         failed: (_kind, error) => void notices.push(String(error)),
       },
-      comments: { capture: () => [], clear() {}, restore() {} },
+      comments: { capture: () => [], clear() {}, remove() {}, restore() {} },
       clientCommand: (value) => (value.startsWith("/btw ") ? () => void calls.push("client-command") : undefined),
     })
   })
-  return { state, calls, notices, submit, sent: sent.promise }
+  return { state, calls, notices, timeline, submit, sent: sent.promise }
 }
 
 for (const profiles of [false, true]) {
@@ -340,22 +368,25 @@ for (const profiles of [false, true]) {
       expect(mounted.controls().model.loading).toBe(true)
       const value = submission(f, mounted.controls, text)
       const pending = value.submit.submit(new Event("submit"))
-      expect(value.submit.held()).toBe(true)
+      expect(composerSubmitView(value.submit.state()).held).toBe(true)
       expect(value.calls).toEqual([])
       expect(value.notices).toEqual([])
+      const command = text.startsWith("/")
+      // ACF: a native cold hold now appears in the timeline for steers, but commands still wait in the composer.
+      expect(value.timeline).toEqual(command ? [] : ["hold"])
       expect(
         value.state
           .current()
           .map((part) => ("content" in part ? part.content : ""))
           .join(""),
-      ).toBe(text)
+      ).toBe(command ? text : "")
       f.set("agents", [
         { ...agent("build"), ...(profiles ? { roleProfiles: true } : {}) },
         { ...agent("old"), mode: "subagent", hidden: true, ...(profiles ? { roleProfiles: true } : {}) },
       ])
       await pending
       await value.sent
-      expect(value.submit.held()).toBe(false)
+      expect(composerSubmitView(value.submit.state()).held).toBe(false)
       expect(value.notices).toEqual([])
       expect(value.calls.filter((call) => call.startsWith("agent:"))).toEqual(profiles ? [] : ["agent:build"])
       expect(value.calls.filter((call) => call === "command" || call.startsWith("prompt:"))).toEqual([
@@ -382,7 +413,7 @@ test.each(["blank", "client-command", "quote"] as const)(
     if (kind === "quote") {
       value.state.context.add({ type: "quote", text: "Selected text", commentID: "quote", comment: "typed comment" })
       const quote = value.state.context.items()[0]
-      expect(await value.submit.submitQuote(quote.key, "typed comment")).toBe(false)
+      expect(await value.submit.submitComment(quote.key, "typed comment")).toBe(false)
       expect(value.state.context.items()).toContainEqual(quote)
       expect(
         value.state
@@ -391,7 +422,7 @@ test.each(["blank", "client-command", "quote"] as const)(
           .join(""),
       ).toBe(text)
     } else await value.submit.submit(new Event("submit"))
-    expect(value.submit.held()).toBe(false)
+    expect(composerSubmitView(value.submit.state()).held).toBe(false)
     expect(value.calls).toEqual(kind === "client-command" ? ["client-command"] : [])
     // The quote's existing native missing-selection notice leaves its editor/context intact; it is not a new C5 toast.
     expect(value.notices).toEqual(kind === "quote" ? ["missing"] : [])
@@ -612,6 +643,51 @@ test.each([false, true])(
   },
 )
 
+test.each(["a", "b"])(
+  "ACF: an ambiguous session effort remains inherited when picking %s and leaving the role",
+  async (id) => {
+    const f = fixture({
+      session: { agent: "build" },
+      agents: [
+        {
+          ...agent("build", key("a")),
+          roleProfiles: true,
+          modelProfiles: ["a", "b"].flatMap((model) =>
+            ["high", "low"].map((variant) => ({
+              alias: `${model}-${variant}`,
+              model: { providerID: "provider", id: model, variant },
+            })),
+          ),
+        },
+        { ...agent("plan", key("c")), roleProfiles: true },
+      ],
+    })
+    const { local } = f.mount()
+    await local.model.ready.promise
+    expect(local.model.key()).toEqual(key("a"))
+    expect(local.model.error?.()).toContain("Ambiguous model profile: provider/a")
+
+    local.model.set(key(id))
+    const inherited = { ...key(id), variant: { type: "inherit" } }
+    flushPersisted()
+    expect(stored(f.directory).session.ses_a.choice).toEqual(inherited)
+    expect(local.model.error?.()).toContain(`Ambiguous model profile: provider/${id}`)
+
+    local.agent.set("plan")
+    expect(local.agent.current()?.name).toBe("plan")
+    flushPersisted()
+    expect(stored(f.directory).session.ses_a.choices.build).toEqual(inherited)
+    local.agent.set("build")
+    expect(local.model.key()).toEqual(key(id))
+    expect(local.model.error?.()).toContain(`Ambiguous model profile: provider/${id}`)
+
+    local.model.variant.set(undefined)
+    flushPersisted()
+    expect(stored(f.directory).session.ses_a.choice).toEqual({ ...key(id), variant: { type: "default" } })
+    expect(local.model.error?.()).toBeUndefined()
+  },
+)
+
 test("native Agent.Info survives web projection with both the role signal and model profiles", () => {
   const f = fixture({
     session: durable("a", "high", "old"),
@@ -706,10 +782,47 @@ test("waits for initial configuration and reloads it after reconnecting", () => 
 test("new-session promotion does not mask a command's durable overrides", () => {
   const f = fixture({ session: durable("a", "low") })
   const { local } = f.mount()
-  local.session.promote(f.directory, "ses_a", { agent: "build", model: key("a"), variant: "low" })
+  local.session.promote(f.directory, "ses_a", { agent: "build", model: key("a"), variant: "low", choices: {} })
   f.set("sessions", "ses_a", durable("b", "high", "plan"))
   expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
 })
+
+test.each(["old", "build"])(
+  "ACF: new-session promotion only settles on the canonical role and same model (saved %s)",
+  async (saved) => {
+    const f = fixture({
+      agents: [
+        { ...agent("build"), roleProfiles: true },
+        {
+          ...agent("plan", key("b")),
+          roleProfiles: true,
+          agentResolution: { old: { agent: "plan", profile: "plan-default" } },
+          modelProfiles: [{ alias: "plan-default", model: { providerID: "provider", id: "b" } }],
+        },
+      ],
+    })
+    f.set("route", "id", undefined)
+    const { local } = f.mount()
+    await local.model.ready.promise
+    local.agent.set("plan")
+    f.set("sessions", "ses_a", durable("b", "default", saved))
+    const choices = { build: { ...key("a"), variant: { type: "inherit" as const } } }
+    local.session.promote(f.directory, "ses_a", { agent: "plan", model: key("b"), variant: undefined, choices })
+    f.set("route", "id", "ses_a")
+    flushPersisted()
+    const persisted = stored(f.directory).session.ses_a
+    expect(persisted.choices).toEqual(choices)
+    if (saved === "old") {
+      expect(persisted.choice).toBeUndefined()
+      f.set("sessions", "ses_a", durable("c", "high", "old"))
+      expect(selection(local)).toEqual({ agent: "plan", model: "c", variant: "high" })
+    } else {
+      expect(persisted).toMatchObject({ agent: "plan", choice: { ...key("b"), variant: { type: "default" } } })
+      f.set("sessions", "ses_a", durable("c", "high", "build"))
+      expect(local.model.key()).toEqual(key("b"))
+    }
+  },
+)
 
 test("new-session drafts remember each agent's model and hand off inactive choices", () => {
   const f = fixture({ agents: [agent("build", key("a")), agent("plan", key("b"))] })
@@ -728,10 +841,149 @@ test("new-session drafts remember each agent's model and hand off inactive choic
   local.agent.set("plan")
   const choices = composer.remembered()
   f.set("sessions", "ses_a", durable("b", undefined, "plan"))
-  local.session.promote(f.directory, "ses_a", { agent: "plan", model: key("b"), choices })
+  local.session.promote(f.directory, "ses_a", { agent: "plan", model: key("b"), variant: undefined, choices })
   f.set("route", "id", "ses_a")
   local.agent.set("build")
   expect(local.model.current()?.id).toBe("c")
+})
+
+test("a draft speed switch uses the target's legacy variant instead of its sibling's", () => {
+  const f = fixture()
+  f.set("route", "id", undefined)
+  f.set("models", (models) => [
+    ...models,
+    { ...models[0], id: "a-fast", modelID: "a-fast", experimental: { speed: { base: "a", id: "fast", faster: true } } },
+    {
+      ...models[0],
+      id: "a-ultrafast",
+      modelID: "a-ultrafast",
+      experimental: { speed: { base: "a", id: "ultrafast", faster: true } },
+    },
+  ])
+  f.setPreferences("variant", "provider/a-fast", "low")
+  f.setPreferences("variant", "provider/a-ultrafast", "high")
+  const { composer } = f.mount(true)
+
+  if (!composer) throw new Error("missing draft composer")
+  expect(composer.current()?.id).toBe("a")
+  expect(composer.variant.current()).toBe("low")
+  composer.speed.set("ultrafast")
+  expect(composer.current()?.id).toBe("a-ultrafast")
+  expect(composer.variant.current()).toBe("high")
+
+  composer.variant.set(undefined)
+  f.setPreferences("variant", "provider/a", "high")
+  composer.speed.set("fast")
+  expect(composer.variant.current()).toBeUndefined()
+})
+
+test.each([
+  { source: "agent", input: { agents: [agent("build", key("a"), "high")] } },
+  { source: "global", input: { config: { providerID: "provider", model: "a", variant: "high" } } },
+])("a draft speed switch falls back to the $source-configured variant", ({ input }) => {
+  const f = fixture(input)
+  f.set("route", "id", undefined)
+  f.set("models", (models) => [
+    ...models,
+    ...["fast", "ultrafast"].map((id) => ({
+      ...models[0],
+      id: `a-${id}`,
+      modelID: `a-${id}`,
+      experimental: { speed: { base: "a", id, faster: true } },
+    })),
+  ])
+  const { composer } = f.mount(true)
+
+  if (!composer) throw new Error("missing draft composer")
+  expect(composer.current()?.id).toBe("a")
+  expect(composer.variant.current()).toBe("high")
+  composer.speed.set("fast")
+  expect(composer.current()?.id).toBe("a-fast")
+  expect(composer.variant.current()).toBe("high")
+
+  f.setPreferences("variant", "provider/a-ultrafast", "low")
+  expect(composer.variant.current()).toBe("high")
+  f.setPreferences("variant", "provider/a-fast", "low")
+  expect(composer.variant.current()).toBe("low")
+})
+
+test.each([false, true])("legacy fast ID and its picker affordance follow published speed metadata=%s", (speeds) => {
+  const f = fixture()
+  f.set("route", "id", undefined)
+  // The same real model ID is published in both modes. Only the flag-on catalog marks it as a speed.
+  f.set("models", (models) => [
+    ...models,
+    {
+      ...models[0],
+      id: "a-fast",
+      modelID: "a-fast",
+      ...(speeds ? { experimental: { speed: { base: "a", id: "fast", faster: true } } } : {}),
+    },
+  ])
+  const { composer } = f.mount(true)
+  if (!composer) throw new Error("missing draft composer")
+
+  expect(composer.current()?.id).toBe("a")
+  expect(composer.list().some((model) => model.id === "a-fast")).toBe(!speeds)
+  expect(composer.speed.list()).toEqual(speeds ? [{ id: "fast", faster: true }] : [])
+  if (speeds) composer.speed.set("fast")
+  else composer.set(key("a-fast"))
+  expect(composer.current()?.id).toBe("a-fast")
+  expect(composer.standard()?.id).toBe(speeds ? "a" : "a-fast")
+  expect(composer.speed.current()).toBe(speeds ? "fast" : undefined)
+})
+
+test("a promoted draft leaves the next draft empty even when its Session is never opened", () => {
+  const f = fixture()
+  f.set("route", "id", undefined)
+  const { local } = f.mount()
+  local.agent.set("plan")
+  local.model.set(key("b"))
+  local.model.variant.set("high")
+  local.session.promote(f.directory, "ses_a", { agent: "plan", model: key("b"), variant: "high", choices: {} })
+  expect(selection(local)).toEqual({ agent: "build", model: "a", variant: undefined })
+  f.set("route", "id", "ses_a")
+  expect(selection(local)).toEqual({ agent: "plan", model: "b", variant: "high" })
+})
+
+test("promoting into a workspace no provider shows writes it there and only there", () => {
+  const draft = fixture()
+  const worktree = fixture()
+  draft.set("route", "id", undefined)
+  const { local } = draft.mount()
+  const choices = { plan: { providerID: "provider", modelID: "c", variant: { type: "named", value: "low" } } } as const
+  local.session.promote(worktree.directory, "ses_wt", { agent: "build", model: key("b"), variant: "high", choices })
+  local.session.promote(worktree.directory, "ses_other", {
+    agent: "build",
+    model: key("a"),
+    variant: undefined,
+    choices,
+  })
+  expect(stored(worktree.directory).session).toEqual({
+    ses_wt: {
+      agent: "build",
+      explicitAgent: false,
+      choice: { providerID: "provider", modelID: "b", variant: { type: "named", value: "high" } },
+      choices,
+    },
+    ses_other: {
+      agent: "build",
+      explicitAgent: false,
+      choice: { providerID: "provider", modelID: "a", variant: { type: "default" } },
+      choices,
+    },
+  })
+  expect(stored(draft.directory)).toBeUndefined()
+
+  worktree.set("route", "id", "ses_wt")
+  const opened = worktree.mount().local
+  expect(selection(opened)).toEqual({ agent: "build", model: "b", variant: "high" })
+  opened.agent.set("plan")
+  expect(selection(opened)).toEqual({ agent: "plan", model: "c", variant: "low" })
+  worktree.set("route", "id", "ses_other")
+  expect(selection(opened)).toEqual({ agent: "build", model: "a", variant: undefined })
+  opened.agent.set("plan")
+  expect(selection(opened)).toEqual({ agent: "plan", model: "c", variant: "low" })
 })
 
 test("session model picks snapshot the variant rather than following another session's preferences", () => {
@@ -935,6 +1187,19 @@ test("a commit received while its session is inactive does not discard its local
   expect(selection(local)).toEqual({ agent: "build", model: "a", variant: "high" })
 })
 
+test("a commit keeps waiting for its echo when the same folder's location reloads", () => {
+  const f = fixture()
+  const { local } = f.mount()
+  local.model.set(key("a"))
+  local.model.variant.set("high")
+  local.model.trackSessionCommit("ses_a", { agent: "build", model: key("a"), variant: "high" })
+  f.set("locationLoads", 1)
+  f.set("sessions", "ses_a", durable("a", "high"))
+  f.emit("session.model.selected")
+  f.set("sessions", "ses_a", durable("c", "low"))
+  expect(selection(local)).toEqual({ agent: "build", model: "c", variant: "low" })
+})
+
 test("cancelling a failed commit retains the draft and does not cancel a newer commit", () => {
   const f = fixture()
   const { local } = f.mount()
@@ -1035,10 +1300,9 @@ test.each([true, false])(
         addToHistory() {},
         removeFromHistory() {},
         resetHistory() {},
-        setMode() {},
         closePopover() {},
         notify: { missingSelection() {}, unqueueable() {}, failed() {} },
-        comments: { capture: () => [], clear() {}, restore() {} },
+        comments: { capture: () => [], clear() {}, remove() {}, restore() {} },
       })
     })
 

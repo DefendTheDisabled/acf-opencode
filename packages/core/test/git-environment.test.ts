@@ -14,6 +14,7 @@ import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
 import { gitExecutable } from "@opencode/core/util/git-executable"
 import { AppProcess } from "@opencode/util/process"
+import { hostEnvironmentLayer } from "./fixture/environment"
 import { directoryState, redirects, runProbe } from "./fixture/git-environment"
 import { initRepo } from "./fixture/git"
 import { location } from "./fixture/location"
@@ -133,7 +134,10 @@ describe("Git child constructors", () => {
         const indexed = observed.filter(
           (command) =>
             ChildProcess.isStandardCommand(command) &&
-            command.args.some((arg) => ["diff-files", "ls-files", "update-index", "write-tree"].includes(arg)),
+            // A redacted argument (`Redacted<string>`) is never one of these subcommands.
+            command.args.some(
+              (arg) => typeof arg === "string" && ["diff-files", "ls-files", "update-index", "write-tree"].includes(arg),
+            ),
         )
         expect(indexed).toHaveLength(4)
         const indexes = new Set<string>()
@@ -141,7 +145,7 @@ describe("Git child constructors", () => {
           if (!ChildProcess.isStandardCommand(command)) throw new Error("Expected a standard Git command")
           const index = command.options.env?.GIT_INDEX_FILE
           expect(index).toStartWith(path.join(repository.gitDirectory, "index.opencode-"))
-          if (!index) throw new Error("Command-owned index was discarded")
+          if (!index || typeof index !== "string") throw new Error("Command-owned index was discarded")
           indexes.add(index)
           expect(command.options.env).toEqual({ ...GitEnvironment.gitEnvironment(process.env), GIT_INDEX_FILE: index })
           expect(command.options.extendEnv).toBe(false)
@@ -189,7 +193,12 @@ describe("Git child constructors", () => {
       const context = host()
       yield* VcsGitPlugin.Plugin.effect(
         host({ vcs: { ...context.vcs, transform: state.transform, reload: state.reload } }),
-      ).pipe(Effect.provideService(Location.Service, value), Effect.provideService(AppProcess.Service, fake))
+      ).pipe(
+        Effect.provideService(Location.Service, value),
+        Effect.provideService(AppProcess.Service, fake),
+        // The plugin registers only in the host's own environment, which it now reads as `Environment.Service`.
+        Effect.provide(hostEnvironmentLayer),
+      )
       const definition = state.get().get("git")
       if (!definition?.init) throw new Error("Git initializer was not registered")
       const scope = { directory, worktree: directory, canonical: directory }

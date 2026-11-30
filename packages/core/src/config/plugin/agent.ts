@@ -4,10 +4,11 @@ import { define } from "@opencode/plugin/effect/plugin"
 import { Document, Info, type Entry } from "@opencode/schema/config"
 import { ConfigAgent } from "@opencode/schema/config/agent"
 import path from "path"
-import { Effect, Option, PubSub, Schema, Stream } from "effect"
+import { Effect, Option, Result, SchemaIssue, SchemaParser } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { ConfigMarkdown } from "../markdown.js"
+import { ConfigEntryObserver } from "./entry-observer.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { ConfigAgentV1 } from "../../v1/config/agent.js"
 import { ConfigMigrateV1 } from "../../v1/config/migrate.js"
@@ -32,11 +33,11 @@ const legacySources = [
 ] as const
 // Keep in sync with the legacySources patterns and the name-strip regex in decode.
 const sourceDirectories = ["agent", "agents", "mode", "modes"] as const
-const decodeAgent = Schema.decodeUnknownOption(ConfigAgent.Info)
-const decodeLegacyAgent = Schema.decodeUnknownOption(ConfigAgentV1.Info)
+const decodeAgent = SchemaParser.decodeUnknownResult(ConfigAgent.Info)
+const decodeLegacyAgent = SchemaParser.decodeUnknownResult(ConfigAgentV1.Info)
+const formatIssue = SchemaIssue.makeFormatterDefault()
 type PathAction = FileAccess.ExternalDirectoryAuthorization["action"] | typeof ReadTool.name | typeof EditTool.name
-const pathActions = ["external_directory", "read", "edit"] as const satisfies readonly PathAction[]
-const agentKeys = new Set(["variant", "superseded_by", "unavailable", ...Object.keys(ConfigAgent.Info.fields)])
+const agentKeys = new Set(["name", "variant", "superseded_by", "unavailable", ...Object.keys(ConfigAgent.Info.fields)])
 // Fields only V2 understands. A file that uses any of them is read as V2, whatever else it contains.
 const nativeKeys = ["permissions", "request", "system", "disabled", "superseded_by", "unavailable"]
 
@@ -149,43 +150,25 @@ export const Plugin = define({
         } satisfies ProfileAgent.Scope,
       }
     })
-    const loaded = { documents: [] as Document[], scope: { enabled: false } as ProfileAgent.Scope }
-    const reload = load().pipe(
-      Effect.tap((next) => Effect.sync(() => Object.assign(loaded, next))),
-      Effect.andThen(ctx.agent.reload()),
-    )
-    // One trigger feed serializes reloads and shares one debounce window;
-    // subscribing before the initial scan means updates racing the scan still
-    // trigger a rebuild. Each source is subscribed eagerly on its own fiber
-    // (Stream.merge and Stream.debounce both open upstream a fiber hop later)
-    // so no update slips through while the debounce starts its pull.
-    const changes = yield* PubSub.sliding<void>(1)
-    const notify = () => PubSub.publish(changes, undefined)
-    yield* config.changes().pipe(
-      Stream.filterEffect((update) => Effect.map(config.entries(), (entries) => isAgentSource(entries, update.path))),
-      Stream.runForEach(notify),
-      Effect.forkScoped({ startImmediately: true }),
-    )
-    yield* ctx.event
-      .subscribe({ types: ["config.updated"] })
-      .pipe(Stream.runForEach(notify), Effect.forkScoped({ startImmediately: true }))
-    const updates = yield* PubSub.subscribe(changes)
-    yield* Stream.fromSubscription(updates).pipe(
-      Stream.debounce("100 millis"),
-      Stream.runForEach(() => reload),
-      Effect.forkScoped({ startImmediately: true }),
-    )
-    Object.assign(loaded, yield* load())
-    // Core-only scope shares this transform's generation; the public plugin editor remains unchanged.
+    const loaded = yield* ConfigEntryObserver.observeSources({
+      config,
+      event: ctx.event,
+      directories: sourceDirectories,
+      // ACF: Publish one snapshot so documents and their role evidence enter the same Agent generation.
+      load: () => load().pipe(Effect.map((snapshot) => [snapshot])),
+      reload: ctx.agent.reload(),
+    })
+    // ACF: The observer returns only after the initial load; every load supplies one snapshot. Role scope is internal.
     yield* agents.transform((editor) => {
-      Agent.profiles(editor, loaded.scope)
-      for (const loss of loaded.scope.enabled ? (loaded.scope.lost ?? []) : [])
+      const snapshot = loaded.documents[0]
+      Agent.profiles(editor, snapshot.scope)
+      for (const loss of snapshot.scope.enabled ? snapshot.scope.lost : [])
         editor.update(Agent.ID.make(loss.agent), (agent) => {
           if (loss.mode !== undefined) agent.mode = loss.mode
           if (loss.hidden !== undefined) agent.hidden = loss.hidden
         })
       const user = expandPermissions(
-        loaded.documents.flatMap((document) => document.info.permissions ?? []),
+        snapshot.documents.flatMap((document) => document.info.permissions ?? []),
         global.home,
       )
       const literal = user.filter((rule) => !/[*?]/.test(rule.action))
@@ -199,14 +182,14 @@ export const Plugin = define({
         // Do not move user rules: a wildcard after this resource literal can still override the default.
         permissions.splice(first ? permissions.indexOf(first) : permissions.length, 0, rule)
       }
-      const configuredDefault = Config.latest(loaded.documents, "default_agent")
+      const configuredDefault = Config.latest(snapshot.documents, "default_agent")
       if (configuredDefault !== undefined) editor.default(Agent.ID.make(configuredDefault))
       for (const current of editor.list()) {
         editor.update(current.id, (agent) => agent.permissions.push(...permissions))
       }
 
       const retired = new Set<string>()
-      for (const document of loaded.documents) {
+      for (const document of snapshot.documents) {
         for (const [id, item] of Object.entries(document.info.agents ?? {})) {
           const agentID = Agent.ID.make(id)
           if (ConfigAgent.retired(item)) {
@@ -250,7 +233,7 @@ export const Plugin = define({
             }
             // Never feed model literals into `user` or the S12 literal-suppression scan. Resolution appends
             // this model-only contribution AFTER the complete native global/S12/agent prefix and before session rules.
-            if (loaded.scope.enabled && item.model_permissions !== undefined) {
+            if (snapshot.scope.enabled && item.model_permissions !== undefined) {
               agent.modelPermissions ??= {}
               for (const [model, rules] of Object.entries(item.model_permissions))
                 agent.modelPermissions[model] = [
@@ -262,22 +245,12 @@ export const Plugin = define({
         }
       }
     })
-    if (loaded.scope.enabled)
+    if (loaded.documents[0].scope.enabled)
       for (const agent of yield* agents.list())
         for (const collision of AcfAgentIdentity.collisions(agent.modelProfiles))
           yield* Effect.logWarning("ambiguous model-profile membership", { agent: agent.id, ...collision })
   }),
 })
-
-// Matches anything at or under <root>/{agent,agents,mode,modes}. No file-suffix
-// check: directory-level events such as renames carry no per-file paths.
-function isAgentSource(entries: Entry[], file: string) {
-  return entries.some(
-    (entry) =>
-      entry.type === "directory" &&
-      sourceDirectories.some((name) => FSUtil.contains(path.join(entry.path, name), file)),
-  )
-}
 
 function expandPermissions(rules: Permission.Ruleset, home: string): Permission.Ruleset {
   // Expand only resources tools resolve as filesystem paths. Bash resources are raw shell text:
@@ -288,7 +261,7 @@ function expandPermissions(rules: Permission.Ruleset, home: string): Permission.
 }
 
 function isPathAction(action: string): action is PathAction {
-  return pathActions.some((item) => item === action)
+  return (Permission.pathActions satisfies readonly PathAction[]).some((item) => item === action)
 }
 
 function expandHome(resource: string, home: string) {
@@ -305,7 +278,7 @@ function expandHome(resource: string, home: string) {
 function discover(fs: FSUtil.Interface, directory: string) {
   return Effect.forEach(legacySources, (source) =>
     fs
-      .scan(source.pattern, { cwd: directory, absolute: true, dot: true, symlink: true })
+      .scan(source.pattern, { cwd: directory, absolute: true, dot: true, symlink: true, ignore: FSUtil.ignoreGlobs })
       .pipe(
         Effect.map((files) => files.toSorted().map((filepath) => ({ directory, filepath, primary: source.primary }))),
       ),
@@ -319,16 +292,18 @@ const decode = Effect.fnUntraced(function* (
   file: { directory: string; filepath: string; primary: boolean },
   content: string,
 ) {
-  const name = path
+  const fallback = path
     .relative(file.directory, file.filepath)
     .replaceAll("\\", "/")
     .replace(/^(agent|agents|mode|modes)\//, "")
     .replace(/\.md$/, "")
   const markdown = ConfigMarkdown.parseOption(content)
   if (!markdown) {
+    yield* Effect.logWarning("agent file skipped", { filepath: file.filepath, reason: "markdown" })
+    // ACF: Preserve recognizable role losses under the file ID when frontmatter cannot be decoded.
     const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(content)?.[1]
     const lost = ProfileConfig.declaration(
-      name,
+      fallback,
       {
         ...(frontmatter && /^[ \t]*model_permissions[ \t]*:/m.test(frontmatter) ? { model_permissions: {} } : {}),
         system: content,
@@ -337,8 +312,12 @@ const decode = Effect.fnUntraced(function* (
     )
     return { documents: [], lost, declarations: [] } satisfies Source
   }
+  const name = typeof markdown.data.name === "string" ? markdown.data.name : fallback
   const body = markdown.content.trim()
-  const retirement = ProfileConfig.retirement(name, { ...markdown.data, ...(body ? { system: body } : {}) })
+  // ACF: A string `name` selects the record's ID; it is not a definition field that invalidates a retirement.
+  const retirementInput: Record<string, unknown> = { ...markdown.data, ...(body ? { system: body } : {}) }
+  if (typeof retirementInput.name === "string") delete retirementInput.name
+  const retirement = ProfileConfig.retirement(name, retirementInput)
   if (retirement)
     return {
       documents: [
@@ -348,7 +327,7 @@ const decode = Effect.fnUntraced(function* (
           info: Info.make({ agents: { [name]: retirement } }),
         }),
       ],
-      lost: ProfileConfig.losses({ agents: { [name]: { ...markdown.data, ...(body ? { system: body } : {}) } } }),
+      lost: ProfileConfig.losses({ agents: { [name]: retirementInput } }),
       declarations: [],
     } satisfies Source
   const keys = Object.keys(markdown.data)
@@ -356,25 +335,23 @@ const decode = Effect.fnUntraced(function* (
   const legacy = unsupported.length > 0 && !keys.some((key) => nativeKeys.includes(key))
   if (!legacy && unsupported.length > 0)
     yield* Effect.logWarning("ignored unsupported agent fields", { path: file.filepath, fields: unsupported })
-  // Join legacy model + variant without sending native request/permissions through migration.
-  // Embedded and structured native selections, and a variant without a model, stay unchanged.
-  const data =
-    typeof markdown.data.model === "string" &&
-    !markdown.data.model.includes("#") &&
-    typeof markdown.data.variant === "string" &&
-    /^[^#]+$/.test(markdown.data.variant)
-      ? { ...markdown.data, model: `${markdown.data.model}#${markdown.data.variant}` }
-      : markdown.data
-  const agent = legacy
-    ? Option.getOrUndefined(
-        Option.map(
-          decodeLegacyAgent({ name, ...markdown.data, prompt: body }, { errors: "all" }),
-          ConfigMigrateV1.migrateAgent,
-        ),
+  // Native files join a legacy model + variant without sending request/permissions through migration.
+  const decoded = legacy
+    ? Result.map(
+        decodeLegacyAgent({ name, ...markdown.data, prompt: body }, { errors: "all" }),
+        ConfigMigrateV1.migrateAgent,
       )
-    : Option.getOrUndefined(decodeAgent({ ...data, system: body }, { errors: "all" }))
+    : decodeAgent({ ...ConfigMarkdown.joinLegacyVariant(markdown.data), system: body }, { errors: "all" })
   const declarations = ProfileConfig.declaration(name, { ...markdown.data, system: body }, file.filepath)
-  if (!agent) return { documents: [], lost: declarations, declarations: [] } satisfies Source
+  if (Result.isFailure(decoded)) {
+    yield* Effect.logWarning("agent file skipped", {
+      filepath: file.filepath,
+      reason: "frontmatter",
+      issue: formatIssue(decoded.failure),
+    })
+    // ACF: Do not silently lose the role declaration with the undecodable definition.
+    return { documents: [], lost: declarations, declarations: [] } satisfies Source
+  }
   const lost =
     legacy && Object.hasOwn(markdown.data, "model_permissions")
       ? declarations.map((loss) => ({
@@ -382,6 +359,18 @@ const decode = Effect.fnUntraced(function* (
           reason: "model_permissions requires native permissions syntax; it is not a provider request option",
         }))
       : []
+  // Native rules may still name the media tools by their old experimental names.
+  const renameTools = (rules: Permission.Ruleset) =>
+    rules.map((rule) => ({ ...rule, action: ConfigMigrateV1.renamedTool(rule.action) }))
+  const permissions = decoded.success.permissions && renameTools(decoded.success.permissions)
+  // ACF: Rename model-scoped rules too; e.g. a configured deny must follow the renamed tool.
+  const modelPermissions =
+    decoded.success.model_permissions &&
+    Object.fromEntries(Object.entries(decoded.success.model_permissions).map(([key, rules]) => [key, renameTools(rules)]))
+  const agent =
+    permissions || modelPermissions
+      ? ConfigAgent.Info.make({ ...decoded.success, permissions, model_permissions: modelPermissions })
+      : decoded.success
   const info = Info.make({
     agents: { [name]: file.primary ? ConfigAgent.Info.make({ ...agent, mode: "primary" }) : agent },
   })

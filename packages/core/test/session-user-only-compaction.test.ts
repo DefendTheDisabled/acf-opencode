@@ -261,7 +261,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const compaction = yield* SessionCompaction.Service
-      yield* compaction.transform((editor) => editor.configure({ precompute: true }))
+      yield* compaction.transform((editor) => editor.configure({ background: true }))
       const session = yield* insertSession(Session.ID.create())
       // 200k window: compaction at 170k, a background summary from 144.5k. The anchor ends past that point.
       yield* append(session.id, [textUser("First question"), answered("First answer", 80_000)])
@@ -332,7 +332,17 @@ const sent = (request: LLMRequest) =>
   JSON.stringify({
     system: request.system,
     tools: request.tools,
-    generation: request.generation,
+    // Upstream v2.4.3 moved the generation knobs to the top level of the request.
+    generation: {
+      maxTokens: request.maxTokens,
+      temperature: request.temperature,
+      topP: request.topP,
+      topK: request.topK,
+      frequencyPenalty: request.frequencyPenalty,
+      presencePenalty: request.presencePenalty,
+      seed: request.seed,
+      stop: request.stop,
+    },
     messages: request.messages.map((message) => ({
       role: message.role,
       content: message.content,

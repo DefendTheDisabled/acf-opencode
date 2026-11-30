@@ -257,8 +257,9 @@ function lower(files: ReadonlyArray<FileAttachment>) {
   )
   return toLLMMessages([stored], model)
 }
+// Upstream v2.4 splits `Message` by role, so `content` is a union of arrays; spreading it gives `flatMap` one element type.
 const parts = (messages: ReturnType<typeof toLLMMessages>) =>
-  messages.flatMap((message) => (typeof message.content === "string" ? [] : message.content))
+  messages.flatMap((message) => (typeof message.content === "string" ? [] : [...message.content]))
 
 describe("V1Attachment", () => {
   describe("acquire", () => {
@@ -442,7 +443,9 @@ describe("V1Attachment", () => {
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0xff])
     const zip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x01, 0xff, 0xfe])
     const binary = Buffer.from([0x00, 0xff, 0x00, 0xff, 0x01, 0xfe])
-    const bmp = Buffer.from([0x42, 0x4d, 0x00, 0xff, 0x00])
+    // ACF: upstream #63822 (e6fc58886a) detects a bitmap only from a valid header, so text that starts with "BM" stays
+    // text. This is the OS/2 bitmap header from mime.test.ts, standing for the file the test calls a bmp signature.
+    const bmp = Buffer.from("424d1e000000000000001a0000000c000000010001000100180000000000", "hex")
     const table: Array<{
       name: string
       bytes: Uint8Array

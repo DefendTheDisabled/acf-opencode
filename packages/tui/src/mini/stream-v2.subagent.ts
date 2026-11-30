@@ -253,6 +253,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
       label: FALLBACK_LABEL,
       description: "",
       status: "running",
+      // ACF: CP-ocp-122. Mini's blocking-to-async action and its statusline read this with `call` (upstream #63382 removed it).
       background: false,
       lastUpdatedAt: 0,
       frames: [],
@@ -306,6 +307,7 @@ export function createSubagentTracker(input: SubagentTrackerInput): SubagentTrac
     if (agent) child.label = Locale.titlecase(agent)
     const description = text(meta.description)
     if (description) child.description = description
+    // ACF: an async subagent call (`async: true`, the base tool's `background`) runs in the background from its start.
     if (meta.background === true) child.background = true
   }
 

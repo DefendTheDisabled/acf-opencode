@@ -71,15 +71,49 @@ value in effect. `cache_hold` is the exception: any top-level value replaces the
 policy turns holds off for every agent and is reported. Between files, the usual order of configuration sources applies.
 `experimental.acf_role_profiles` is ignored with a warning.
 
+## Experimental features in source runs
+
+Upstream turns on its experimental features, the ones registered as feature flags, when OpenCode runs from source,
+except opt-in-only flags. ACF runs from source, so in ACF they start off. Turn one on with `OPENCODE_FLAGS=<flag>` or
+`experimental.<flag>: true`; this does not lift the refusals [ACF-CHANGES](../../ACF-CHANGES.md) describes for some of
+them. Other experimental settings keep their own defaults. Running from source still uses OpenCode's `local` channel,
+with its own database file and service registration ([First run](first-run.md)).
+
+## Scheduled prompts
+
+ACF keeps upstream's automations on by default but allows only scheduled prompts: a scheduled prompt starts or steers an
+ordinary agent turn with that session's usual permissions. A prompt can run once, at a set time or after a delay, or
+repeat on an interval or a cron schedule. ACF refuses command jobs, Code Mode scripts and MCP event watches, and no
+setting enables them. Agents can schedule prompts only for their own session, and can pause, resume or delete only their
+own session's scheduled prompts. To schedule a prompt in another session, run `/automation` in that session, or use the
+service's HTTP API, which this limit does not cover. Agents can list the project's scheduled prompts, with other
+sessions' prompt text: up to 80 characters of each, or all of it when the agent reads the list through Code Mode. Do not
+put secrets in a scheduled prompt. To turn scheduled prompts off in a project, set top-level `"automations": false` in
+its configuration: the automation tools and `/automation` go away there, and its scheduled prompts no longer start; a
+prompt that came due meanwhile can run once they are turned back on. `experimental.schedules` and
+`experimental.automations` are ignored, with this warning: "This experimental setting is ignored. Scheduled prompts are
+enabled by default. To disable them, set top-level "automations": false. This setting does not prevent migration of the
+old schedule table." The first start of v2.4.3-acf on an older database converts or removes old schedules either way
+([ACF-CHANGES](../../ACF-CHANGES.md#upgrading-from-v225-acf)).
+
+## The terminal's look
+
+The full TUI uses upstream's new layout and colours by default. For the previous look, set both of these in `cli.json`:
+`"experimental": { "new-designs": false }` for the layout and `"theme": "opencode-classic"` for the colours; each works
+without the other. These switches choose the layout and the colours; both layouts include ACF's Sessions window, Stop,
+replies and User Task routing.
+
 ## Where OpenCode looks for configuration
 
 By default OpenCode looks for configuration in the project's folder and in every folder above it, up to the root of the
 drive the project is on: `opencode.json` and `opencode.jsonc` files, and `.opencode` folders, which can hold plugins.
 `.claude` and `.agents` folders on that path can supply skills. This is upstream behaviour. A configuration file or
 `.opencode` folder there can load plugins (code that runs with your rights), start MCP servers, remove your plugins, and
-change agents, instructions and permission rules; `.claude` and `.agents` folders add skills. If other accounts can
-create folders or files along that path, check it, including the drive root, for unexpected files or folders of these
-names before opening the project.
+change agents, instructions and permission rules; `.claude` and `.agents` folders add skills. OpenCode also reads a
+folder's `CLAUDE.md` as its instructions where that folder has no `AGENTS.md`; `OPENCODE_DISABLE_CLAUDE_CODE_PROMPT=1`,
+or the broader `OPENCODE_DISABLE_CLAUDE_CODE=1`, turns this off.
+If other accounts can create folders or files along that path, check it, including the drive root, for unexpected files
+or folders of these names before opening the project.
 
 ## MCP boot wait
 
@@ -88,19 +122,18 @@ after idle eviction (after 60 minutes without session activity, by default, Open
 services, MCP connections included), its MCP servers connect in the background. If a model request goes out before they
 are ready, the missing tools can invalidate the session's cached prompt prefix and the model's earlier reasoning:
 Claude's [preserved thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks),
-and from GPT-6.2 on, the reasoning items OpenAI's API [drops after a prefix
-change](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged). A new chat's first
-request goes out before any usage is recorded, so it keeps the two-second grace this fork carries from upstream (#60490;
-upstream v2.2.5 has none). The longer wait uses recorded token usage from earlier requests, including title generation
-and compaction, not a count of saved replies. Sessions without recorded usage, including a fork that has not yet
-recorded its own usage, keep the two-second grace.
+and from GPT-6.2 on, the reasoning items OpenAI's Responses API [can drop after a prefix
+change](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged). A new chat's first request normally has no
+recorded usage yet, so it keeps upstream's two-second grace (#60490). The longer wait uses recorded token usage from
+earlier requests, including title generation and compaction, not a count of saved replies. Sessions without recorded
+usage, including a fork that has not yet recorded its own usage, keep the two-second grace.
 
 For a qualifying session, a request can wait up to 15 seconds from the start of the project's first connection attempts,
 not 15 seconds per server or per request. It proceeds once those servers connect or fail. Disabled servers do not hold
-it up, and a later reconnect still gets two seconds. If time runs out, the request goes ahead with tools that are ready.
-Set top-level `mcp_boot_wait_ms` to change the cap; `0` through `2000` turn off the extension without shortening the
-two-second grace. Use a nonnegative whole number. The setting is read when the project starts, and does not change any
-server's connection timeout.
+it up, and a later reconnect, or a server added later, still gets two seconds. If time runs out, the request goes ahead
+with tools that are ready. Set top-level `mcp_boot_wait_ms` to change the cap; `0` through `2000` turn off the extension
+without shortening the two-second grace. Use a nonnegative whole number. The setting is read when the project starts,
+and does not change any server's connection timeout.
 
 ## Delegation cache keep-alive
 

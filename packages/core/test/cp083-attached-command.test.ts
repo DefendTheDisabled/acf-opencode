@@ -25,16 +25,20 @@ import {
   Controls,
   callTool,
   childOf,
+  claims,
   gatedSay,
   interceptJobWrites,
   makeTrace,
   newWorld,
   parentModel,
+  quiesce,
   say,
   seedJob,
+  until,
   type Responder,
   type WorldType,
 } from "./track-e-harness"
+import { storedNoticeKey } from "@opencode/plugin/effect/session"
 
 const it = testEffect(Layer.empty)
 // CP-ocp-117: attached return is always on; `attach: true` on a command is its only opt-in.
@@ -85,13 +89,17 @@ const services = (w: WorldType) =>
   })
 
 // A real command runs, but its result becomes visible to Job only when the test opens the gate.
+// ACF: v2.4.3's shell tool also reads a bounded result itself when a stop reaches the call through its `cancel`
+// (upstream's stop path, `result(info, { wait })`); that read is the tool's own, not the result Job observes, so it is
+// not gated.
 const gateShell = (w: WorldType) =>
   Effect.gen(function* () {
     const local = yield* services(w)
     const original = local.shell.result
     const seen: Parameters<Shell.Interface["result"]>[0][] = []
-    yield* replace(local.shell, "result", (info) =>
+    yield* replace(local.shell, "result", (info, options) =>
       Effect.gen(function* () {
+        if (options?.wait !== undefined) return yield* original(info, options)
         const index = seen.length + 1
         seen.push(info)
         yield* w.controls.signal(`shell:${index}`)
@@ -102,13 +110,15 @@ const gateShell = (w: WorldType) =>
     return { ...local, seen }
   })
 
+// ACF: v2.4.3's shell tool reads the location's permission service when a call runs, not when the plugin loads, so a
+// call made directly from the test runs in the location's services, as a runner's call does.
 const invoke = (w: WorldType, input: Record<string, unknown>, owner = w.root.id) =>
   executeTool(w.registry, {
     sessionID: owner,
     agent: Agent.ID.make("build"),
     messageID: SessionMessage.ID.create(),
     call: { type: "tool-call", id: SessionMessage.ID.create(), name: "shell", input },
-  })
+  }).pipe(Effect.provide(w.rt.locations.get(w.location)))
 
 const rows = (w: WorldType, owner: Session.ID) =>
   Effect.gen(function* () {
@@ -522,13 +532,19 @@ describe("CP-083 Stop", () => {
         expect(row.metadata?.attach).toBe(true)
         expect(row.text).toContain('state="cancelled"')
         expect(log.filter((id) => id === owner)).toEqual([])
-        expect(
-          Exit.isFailure(
-            yield* local.shell
+        // ACF: v2.4.3's shell job cancel stops the command and keeps its record and output (upstream); B removed it. The
+        // attached command stops either way; the kept record leaves running once the daemon reports the exit.
+        yield* until(
+          "attached command stopped",
+          () =>
+            local.shell
               .get(record.recovery.kind === "shell" ? (record.recovery.shellID as never) : ("" as never))
-              .pipe(Effect.exit),
-          ),
-        ).toBe(true)
+              .pipe(
+                Effect.exit,
+                Effect.map((kept) => Exit.isFailure(kept) || kept.value.status !== "running"),
+              ),
+          3_000,
+        )
         const summary = (yield* rows(w, stopped)).find((row) => row.metadata?.source === "subagent-stop")!
         expect(summary.text).toContain("process exit is not confirmed here")
         expect(summary.text).toContain(record.id)
@@ -1054,8 +1070,11 @@ describe("CP-083 raw-history consumers", () => {
         })
         const local = yield* services(w)
         const resolve = local.model.resolve
-        yield* replace(local.model, "resolve", (session, available) =>
-          resolve(session, available).pipe(Effect.map((model) => ({ ...model, notices: { requestOnly: policy } }))),
+        // ACF: v2.4.3's resolve also takes the request (its kind and agent); passed through unchanged.
+        yield* replace(local.model, "resolve", (session, available, request) =>
+          resolve(session, available, request).pipe(
+            Effect.map((model) => ({ ...model, notices: { requestOnly: policy } })),
+          ),
         )
         yield* gateShell(w)
         const ack = yield* acknowledgements(w)
@@ -1141,6 +1160,60 @@ describe("CP-083 recovery, termination and exhaustion", () => {
       yield* ack(record.notificationID)
     }),
   )
+
+  // KNOWN GAP (the November 28 lost return; repair "R1" not built). An async helper starts a background command
+  // without `attach`, its run ends on an interim line (delivered to the caller as `completed`), and the command's
+  // completion later wakes the helper outside any delegated run. The helper's reply to that wake reaches no caller:
+  // nothing relays a reply written outside a run. This asserts today's behavior so the gap stays visible; whoever
+  // builds R1 turns the final expectation into exactly one later-reply notice tied to the original delegation.
+  // An explicit assertion, not `test.failing`: a failing-test marker would also pass on an unrelated harness failure.
+  it.live("KNOWN GAP: an async helper's reply to its own unattached command reaches no caller", () =>
+    Effect.gen(function* () {
+      const w = yield* world({
+        C: [
+          () => callTool("shell", { command, background: true }),
+          () => say("INTERIM-ANSWER"),
+          () => say("LATE-FINAL-ANSWER"),
+        ],
+      })
+      yield* gateShell(w)
+      const ack = yield* acknowledgements(w)
+      const receipt = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] work", async: true }, "late")
+      const owner = childOf(receipt)
+      // The first answer is the interim line, delivered once as the delegation's completed result.
+      yield* ack(token(receipt))
+      const first = (yield* rows(w, w.root.id)).filter((row) => row.text.includes("INTERIM-ANSWER"))
+      expect(first).toHaveLength(1)
+      expect(first[0]?.text).toContain('state="completed"')
+      const record = yield* recordOf(w, owner)
+      expect(record.recovery).not.toHaveProperty("attach")
+
+      // The command finishes after the run settled; its notice wakes the helper, which replies.
+      const late = yield* event(w, "session.step.ended", owner)
+      yield* w.controls.release("shell:1")
+      yield* ack(record.notificationID)
+      yield* Fiber.join(late)
+      yield* w.rt.sessions.wait(owner)
+      // Positive control: the helper did write its final reply, in its own session.
+      const written = (yield* w.rt.store.messages({ sessionID: owner, order: "asc" }))
+        .flatMap((row) => (row.type === "assistant" ? row.content : []))
+        .some((part) => part.type === "text" && part.text.includes("LATE-FINAL-ANSWER"))
+      expect(written).toBe(true)
+      // Today: the caller receives nothing after the first answer. R1 changes this to exactly one notice.
+      expect((yield* rows(w, w.root.id)).filter((row) => row.text.includes("LATE-FINAL-ANSWER"))).toEqual([])
+      expect((yield* rows(w, w.root.id)).filter((row) => row.text.includes("INTERIM-ANSWER"))).toHaveLength(1)
+      // Reader control (review S1): a late notice in the caller is visible to the same reader, so the empty result
+      // above is not the reader missing it. A future asynchronous relay needs its own end-of-delivery witness here.
+      yield* w.rt.sessions.synthetic({
+        sessionID: w.root.id,
+        text: "control: LATE-FINAL-ANSWER",
+        description: "Reader control",
+        resume: false,
+      })
+      expect((yield* rows(w, w.root.id)).filter((row) => row.text.includes("LATE-FINAL-ANSWER"))).toHaveLength(1)
+    }),
+  )
+
   for (const kind of ["timeout", "remove"] as const)
     it.live(`T-9 ${kind} settles attached debt and admits the terminal notice`, () =>
       Effect.gen(function* () {
@@ -1186,11 +1259,113 @@ describe("CP-083 recovery, termination and exhaustion", () => {
         yield* ack(record.notificationID)
         yield* ack(token(result))
         const row = (yield* rows(w, owner)).find((row) => row.id === record.notificationID)!
-        expect(row.text).toContain(kind === "timeout" ? "exceeded timeout" : 'state="error"')
+        // ACF: v2.4.3's shell result words a timeout as "timed out after" (upstream's ShellResult); B said "exceeded".
+        expect(row.text).toContain(kind === "timeout" ? "timed out after" : 'state="error"')
         expect(yield* AttachedReturn.owed(w.rt.jobs, w.rt.database.db, owner)).toEqual([])
         expect((yield* rows(w, w.root.id)).find((row) => row.id === token(result))!.text).toContain("TERMINAL-ANSWER")
       }),
     )
+
+  // ACF: forks (upstream's fork notice, v2.4.3). A fork is a new top-level session with copied rows under new IDs;
+  // ACF's debt and finals are read from Job records and the owning session's own rows, so neither the copies nor the
+  // fork notice can make a fork owe, hold or receive anything, and the original's helper keeps its debt, its hold and
+  // its one final. The caller has a stored turn (a fork needs stored history), forks are stopped through the branch
+  // stop, and a caller forked after its final was projected holds a copy of that final, never its delivery.
+  it.live("T-9f forks of a holding helper and of its caller owe nothing and receive nothing", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-fork"),
+        shell: true,
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        wake: true,
+        steps: {
+          R: [() => say("ROOT-READY"), () => say("ROOT-SAW-FINAL")],
+          C: [
+            () => callTool("shell", { command, background: true, attach: true }),
+            () => gatedSay(controls, "yield", "WAITING-FORK"),
+            () => say("FORK-TERMINAL-ANSWER"),
+          ],
+        },
+      })
+      yield* until("root's first turn", () =>
+        w.rt.store
+          .messages({ sessionID: w.root.id, order: "asc" })
+          .pipe(Effect.orDie, Effect.map((messages) => messages.some((message) => message.type === "assistant"))),
+      )
+      yield* w.rt.sessions.wait(w.root.id)
+      yield* gateShell(w)
+      const ack = yield* acknowledgements(w)
+      const result = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] task", async: true }, "fork")
+      const owner = childOf(result)
+      yield* controls.reached("yield")
+      const record = yield* recordOf(w, owner)
+      yield* controls.signal("expect-hold")
+      yield* controls.release("yield")
+      yield* controls.reached("coordinator-held")
+
+      // Fork the holding helper and its caller; give each the fork notice the fork hook admits: a stored notice
+      // (admitted as a steer that never counts as input), without a wake.
+      const forks = [yield* w.rt.sessions.fork({ sessionID: owner }), yield* w.rt.sessions.fork({ sessionID: w.root.id })]
+      const read = { jobs: w.rt.jobs, db: w.rt.database.db, store: w.rt.store }
+      for (const fork of forks) {
+        expect(fork.parentID).toBeUndefined()
+        yield* w.rt.sessions.synthetic({
+          sessionID: fork.id,
+          id: SessionMessage.ID.make(`msg_fork_notice_${fork.id}`),
+          text: "<fork-notice>\nThis conversation is a fork of another conversation.\n</fork-notice>",
+          description: "Fork notice",
+          resume: false,
+          metadata: { [storedNoticeKey]: { producer: "opencode.fork-notice", key: `fork:${fork.id}`, kind: "event" } },
+        })
+        expect(yield* w.rt.jobs.get(fork.id)).toBeUndefined()
+        expect(yield* AttachedReturn.outstanding(w.rt.jobs, w.rt.database.db, fork.id)).toEqual([])
+        expect(yield* AttachedReturn.zero(read, fork.id)).toBe(false)
+        expect(yield* AttachedReturn.decide(read, fork.id, "input")).toBe("end")
+      }
+      // Stopping either fork through the branch stop stops nothing of the original's branch: a fork has no children
+      // and no jobs.
+      for (const fork of forks) yield* w.rt.subagents.stop(fork.id)
+      expect((yield* w.rt.jobs.get(owner))?.status).toBe("running")
+      // The original helper still owes its attached command, and its record still names it.
+      expect((yield* AttachedReturn.owed(w.rt.jobs, w.rt.database.db, owner)).map((row) => row.id)).toEqual([record.id])
+
+      yield* controls.release("shell:1")
+      yield* ack(record.notificationID)
+      yield* ack(token(result))
+      // One final, to the original caller only; neither fork received a notice or the answer.
+      const finals = (yield* rows(w, w.root.id)).filter((row) => row.text.includes("FORK-TERMINAL-ANSWER"))
+      expect(finals.map((row) => String(row.id))).toEqual([token(result)])
+      for (const fork of forks) {
+        const copies = yield* rows(w, fork.id)
+        expect(copies.filter((row) => row.text.includes("FORK-TERMINAL-ANSWER"))).toEqual([])
+        expect(copies.some((row) => String(row.id) === record.notificationID || String(row.id) === token(result))).toBe(
+          false,
+        )
+      }
+
+      // The caller takes its final into a turn; a fork made now copies that final under a new ID, and the copy is not
+      // a delivery: only the original holds the admitted notice.
+      yield* until("root takes its final", () =>
+        w.rt.store
+          .messages({ sessionID: w.root.id, order: "asc" })
+          .pipe(Effect.orDie, Effect.map((messages) => messages.some((message) => String(message.id) === token(result)))),
+      )
+      yield* w.rt.sessions.wait(w.root.id)
+      const late = yield* w.rt.sessions.fork({ sessionID: w.root.id })
+      const copied = (yield* w.rt.store.messages({ sessionID: late.id, order: "asc" })).filter(
+        (message) => message.type === "synthetic" && message.text.includes("FORK-TERMINAL-ANSWER"),
+      )
+      expect(copied).toHaveLength(1)
+      expect(String(copied[0]?.id)).not.toBe(token(result))
+      expect(yield* AttachedReturn.admitted(w.rt.database.db, late.id, token(result) as SessionMessage.ID)).toBe(false)
+      expect(yield* AttachedReturn.admitted(w.rt.database.db, w.root.id, token(result) as SessionMessage.ID)).toBe(true)
+      expect(yield* AttachedReturn.outstanding(w.rt.jobs, w.rt.database.db, late.id)).toEqual([])
+    }),
+  )
 
   for (const kind of ["ordinary", "stored", "fresh", "unmarked"] as const)
     it.live(`T-10 restart preserves first admission (${kind}) and continues later work`, () =>
@@ -1350,4 +1525,457 @@ describe("CP-083 recovery, termination and exhaustion", () => {
       expect(yield* AttachedReturn.outstanding(w.rt.jobs, w.rt.database.db, w.root.id)).toEqual([])
     }),
   )
+})
+
+// ACF: review B1. Upstream's job endpoint cancels a job by closing its scope; a subagent's job only awaits the child's
+// execution, so that alone would report the helper cancelled while it ran on. SubagentJob.cancel, which the endpoint
+// calls, makes it the helper's branch stop. No shell here: the plain tool's `background` launches the helper.
+describe("CP-083 Job cancel", () => {
+  it.live("T-7j a client Job cancel of a running helper stops its branch and tells its caller once", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-job-cancel"),
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        steps: { C: [() => gatedSay(controls, "helper", "NEVER-SENT")] },
+      })
+      const ack = yield* acknowledgements(w)
+      const result = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] task", background: true }, "cancel")
+      const owner = childOf(result)
+      yield* controls.reached("helper")
+      expect((yield* w.rt.jobs.get(owner))?.status).toBe("running")
+      expect(yield* w.rt.execution.isActive(owner)).toBe(true)
+
+      yield* w.rt.subagents.cancel(owner)
+      yield* ack(token(result))
+      // The helper's own execution ended with the stop, not only the job's wait on it.
+      expect(yield* w.rt.execution.isActive(owner)).toBe(false)
+      expect((yield* w.rt.jobs.get(owner))?.status).not.toBe("running")
+      const notices = (yield* rows(w, w.root.id)).filter((row) => String(row.id) === token(result))
+      expect(notices).toHaveLength(1)
+      expect(notices[0]?.text).toContain('state="cancelled"')
+      expect(notices[0]?.text).toContain(`stopped by a stop request to ${owner}`)
+      expect((yield* rows(w, w.root.id)).some((row) => row.text.includes("NEVER-SENT"))).toBe(false)
+      // A job that is not a subagent's is cancelled as upstream cancels it.
+      const other = yield* w.rt.jobs.start({ id: "job_cancel_other", type: "probe", run: Effect.never })
+      yield* w.rt.subagents.cancel(other.id)
+      expect((yield* w.rt.jobs.get(other.id))?.status).toBe("cancelled")
+    }),
+  )
+
+  // ACF: review B1. A Job cancel stops the run it looked up. When that run finishes and a successor takes the same
+  // helper ID between the lookup and the stop, the cancel does nothing: the successor runs on and answers.
+  it.live("T-7k a Job cancel whose run was replaced after its lookup leaves the successor running", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-job-cancel-successor"),
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        steps: { C: [() => gatedSay(controls, "first", "FIRST-ANSWER"), () => gatedSay(controls, "second", "SECOND-ANSWER")] },
+      })
+      const ack = yield* acknowledgements(w)
+      const first = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] task", background: true }, "one")
+      const owner = childOf(first)
+      yield* controls.reached("first")
+      const looked = (yield* w.rt.jobs.get(owner))!
+      expect(looked.status).toBe("running")
+
+      // The cancel's own lookup sees the first run, then waits while it finishes and a successor starts.
+      const get = w.rt.jobs.get
+      const armed = { value: true }
+      yield* replace(w.rt.jobs, "get", (id) =>
+        get(id).pipe(
+          Effect.tap(() => {
+            if (!armed.value || id !== owner) return Effect.void
+            armed.value = false
+            return controls.signal("lookup").pipe(Effect.andThen(controls.hold("lookup")))
+          }),
+        ),
+      )
+      const cancelling = yield* w.rt.subagents.cancel(owner).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* controls.reached("lookup")
+      yield* controls.release("first")
+      yield* ack(token(first))
+      yield* until("first run settled", () => get(owner).pipe(Effect.map((job) => job?.status !== "running")), 3000)
+      const second = yield* w.call(
+        { agent: "reviewer", description: "C", prompt: "[[C]] again", background: true, sessionID: owner },
+        "two",
+      )
+      yield* controls.reached("second")
+      const successor = (yield* get(owner))!
+      expect(successor.status).toBe("running")
+      expect(successor.generation).not.toBe(looked.generation)
+
+      yield* controls.release("lookup")
+      yield* Fiber.join(cancelling)
+      expect((yield* get(owner))?.status).toBe("running")
+      expect(yield* w.rt.execution.isActive(owner)).toBe(true)
+
+      // The successor answers normally; nothing reports it cancelled.
+      yield* controls.release("second")
+      yield* ack(token(second))
+      const answers = (yield* rows(w, w.root.id)).filter((row) => String(row.id) === token(second))
+      expect(answers).toHaveLength(1)
+      expect(answers[0]?.text).toContain("SECOND-ANSWER")
+      expect(answers[0]?.text).not.toContain('state="cancelled"')
+    }),
+  )
+
+  // ACF: review B1. The stop's native interrupt is session-wide, so a successor run admitted while a stop of its
+  // session is still in progress starts only once that stop has finished: it is not the stopped run, and runs on.
+  it.live("T-7l a successor admitted during its session's stop starts after the stop and answers", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-stop-successor"),
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        steps: { C: [() => gatedSay(controls, "first", "NEVER-SENT"), () => gatedSay(controls, "second", "SECOND-ANSWER")] },
+      })
+      const ack = yield* acknowledgements(w)
+      const first = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] task", background: true }, "one")
+      const owner = childOf(first)
+      yield* controls.reached("first")
+      // Hold the stop in its branch walk, after its native interrupt of the first run.
+      const live = w.rt.jobs.live
+      const held = { value: true }
+      yield* replace(
+        w.rt.jobs,
+        "live",
+        live.pipe(
+          Effect.tap(() => {
+            if (!held.value) return Effect.void
+            held.value = false
+            return controls.signal("census").pipe(Effect.andThen(controls.hold("census")))
+          }),
+        ),
+      )
+      const stopping = yield* w.rt.subagents.stop(owner).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* controls.reached("census")
+      yield* ack(token(first))
+      const second = yield* w.call(
+        { agent: "reviewer", description: "C", prompt: "[[C]] again", background: true, sessionID: owner },
+        "two",
+      )
+      expect((yield* w.rt.jobs.get(owner))?.status).toBe("running")
+      // Admitted, but not started while the stop is in progress.
+      yield* Effect.sleep("100 millis")
+      expect(yield* w.rt.execution.isActive(owner)).toBe(false)
+      yield* controls.release("census")
+      yield* Fiber.join(stopping)
+      yield* controls.reached("second")
+      yield* controls.release("second")
+      yield* ack(token(second))
+      const answers = (yield* rows(w, w.root.id)).filter((row) => String(row.id) === token(second))
+      expect(answers).toHaveLength(1)
+      expect(answers[0]?.text).toContain("SECOND-ANSWER")
+    }),
+  )
+
+  // ACF: review B1 (third review's repro). A further follow-up joins the waiting successor: it wakes nothing, so the
+  // successor still starts only once the stop has finished, takes both follow-ups in its run, and answers once.
+  it.live("T-7m a follow-up joining a successor during its session's stop starts nothing until the stop ends", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-stop-joined"),
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        steps: { C: [() => gatedSay(controls, "first", "NEVER-SENT"), () => gatedSay(controls, "second", "SECOND-ANSWER")] },
+      })
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(["first", "second", "census"], (id) => controls.release(id), { discard: true }),
+      )
+      const ack = yield* acknowledgements(w)
+      const first = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] task", background: true }, "one")
+      const owner = childOf(first)
+      yield* controls.reached("first")
+      const live = w.rt.jobs.live
+      const held = { value: true }
+      yield* replace(
+        w.rt.jobs,
+        "live",
+        live.pipe(
+          Effect.tap(() => {
+            if (!held.value) return Effect.void
+            held.value = false
+            return controls.signal("census").pipe(Effect.andThen(controls.hold("census")))
+          }),
+        ),
+      )
+      const stopping = yield* w.rt.subagents.stop(owner).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* controls.reached("census")
+      yield* ack(token(first))
+      yield* w.rt.execution.awaitIdle(owner)
+      const second = yield* w.call(
+        { agent: "reviewer", description: "C", prompt: "[[C]] again", background: true, sessionID: owner },
+        "two",
+      )
+      expect(second.metadata?.receipt).toBe("started")
+      const third = yield* w.call(
+        { agent: "reviewer", description: "C", prompt: "[[C]] and this", background: true, sessionID: owner },
+        "three",
+      )
+      expect(third.metadata?.receipt).toBe("joined-async")
+      yield* Effect.sleep("100 millis")
+      expect(yield* w.rt.execution.isActive(owner)).toBe(false)
+      expect(stopping.pollUnsafe()).toBeUndefined()
+      yield* controls.release("census")
+      yield* Fiber.join(stopping)
+      yield* controls.reached("second")
+      // The successor's one request carries both follow-ups.
+      const request = w.rt.script.requests.filter((entry) => entry.key === "C").at(-1)?.rendered.join("\n") ?? ""
+      expect(request).toContain("again")
+      expect(request).toContain("and this")
+      yield* controls.release("second")
+      yield* ack(token(second))
+      const answers = (yield* rows(w, w.root.id)).filter((row) => row.text.includes("SECOND-ANSWER"))
+      expect(answers).toHaveLength(1)
+    }),
+  )
+
+  // ACF: review B1 (third review). A follow-up that arrives while a stop is still ending the run it would join does not
+  // join it, since that run's answers would never come: it waits for the stop, then starts the successor, which answers.
+  it.live("T-7n a follow-up never joins a run its session's stop is ending; it starts the successor after the stop", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-stop-ending"),
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        steps: { C: [() => gatedSay(controls, "first", "NEVER-SENT"), () => gatedSay(controls, "second", "SECOND-ANSWER")] },
+      })
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(["first", "second", "marked"], (id) => controls.release(id), { discard: true }),
+      )
+      const ack = yield* acknowledgements(w)
+      const first = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] task", background: true }, "one")
+      const owner = childOf(first)
+      yield* controls.reached("first")
+      // Hold the stop at its mark of the first run: the stop is registered and the first run still running.
+      const mark = w.rt.jobs.mark
+      const held = { value: true }
+      yield* replace(w.rt.jobs, "mark", (key, marks) => {
+        if (!held.value || marks.cause === undefined) return mark(key, marks)
+        held.value = false
+        return controls.signal("marked").pipe(Effect.andThen(controls.hold("marked")), Effect.andThen(mark(key, marks)))
+      })
+      const stopping = yield* w.rt.subagents.stop(owner).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* controls.reached("marked")
+      expect((yield* w.rt.jobs.get(owner))?.status).toBe("running")
+      const call = yield* w
+        .call({ agent: "reviewer", description: "C", prompt: "[[C]] again", background: true, sessionID: owner }, "two")
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Effect.sleep("100 millis")
+      // The follow-up waits for the stop rather than joining the run it is ending.
+      expect(call.pollUnsafe()).toBeUndefined()
+      yield* controls.release("marked")
+      yield* Fiber.join(stopping)
+      const second = yield* Fiber.join(call)
+      expect(second.metadata?.receipt).toBe("started")
+      yield* controls.reached("second")
+      yield* controls.release("second")
+      yield* ack(token(second))
+      const answers = (yield* rows(w, w.root.id)).filter((row) => String(row.id) === token(second))
+      expect(answers).toHaveLength(1)
+      expect(answers[0]?.text).toContain("SECOND-ANSWER")
+    }),
+  )
+
+  // ACF: review B1 (third review's repro). A cancel whose lookup found no running Job is a no-op, also when the
+  // helper starts again before it acts: the new run is neither cancelled nor stopped, and answers.
+  it.live("T-7o a Job cancel that found no running Job leaves a run started meanwhile alone", () =>
+    Effect.gen(function* () {
+      const controls = new Controls()
+      const w = yield* newWorld({
+        trace: makeTrace("cp083-cancel-absent"),
+        retry: [],
+        controls,
+        config: config(),
+        rootPrompt: "[[R]] caller",
+        steps: { C: [() => gatedSay(controls, "first", "FIRST-ANSWER"), () => gatedSay(controls, "second", "SECOND-ANSWER")] },
+      })
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(["first", "second", "lookup"], (id) => controls.release(id), { discard: true }),
+      )
+      const ack = yield* acknowledgements(w)
+      const one = yield* w.call({ agent: "reviewer", description: "C", prompt: "[[C]] first", background: true }, "one")
+      const owner = childOf(one)
+      yield* controls.reached("first")
+      yield* controls.release("first")
+      yield* ack(token(one))
+      yield* w.rt.execution.awaitIdle(owner)
+      const get = w.rt.jobs.get
+      const held = { value: true }
+      const looked: string[] = []
+      yield* replace(w.rt.jobs, "get", (id) =>
+        get(id).pipe(
+          Effect.tap((info) => {
+            if (!held.value || id !== owner) return Effect.void
+            held.value = false
+            looked.push(info?.status ?? "absent")
+            return controls.signal("lookup").pipe(Effect.andThen(controls.hold("lookup")))
+          }),
+        ),
+      )
+      const cancelled = yield* w.rt.subagents.cancel(owner).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* controls.reached("lookup")
+      expect(looked).toEqual(["absent"])
+      const two = yield* w.call(
+        { agent: "reviewer", description: "C", prompt: "[[C]] second", background: true, sessionID: owner },
+        "two",
+      )
+      expect(two.metadata?.receipt).toBe("started")
+      yield* controls.reached("second")
+      yield* controls.release("lookup")
+      yield* Fiber.join(cancelled)
+      expect((yield* get(owner))?.status).toBe("running")
+      expect(yield* w.rt.execution.isActive(owner)).toBe(true)
+      yield* controls.release("second")
+      yield* ack(token(two))
+      const answer = (yield* rows(w, w.root.id)).find((row) => String(row.id) === token(two))?.text
+      expect(answer).toContain("SECOND-ANSWER")
+      expect(answer).not.toContain('state="cancelled"')
+    }),
+  )
+})
+
+// ACF: CP-ocp-065 DD-2 B with upstream #63367 (review B4). A helper was cut by a crash after it answered (C-EARLY) and
+// before it read a follow-up already queued for it. The restart sweep recovers its run: the follow-up is read during
+// the sweep's recovery, so the earlier answer goes to the caller at once, as an earlier reply. The caller's restart
+// accounting comes first, for the earlier answer as for the final one (#63367): with an attempt left, the sweep counts
+// it and resumes the caller before the helper starts; with its budget spent, the sweep ends the caller's interrupted
+// turn instead, and the helper's answer, arriving after the sweep, starts a fresh turn there (as in B and upstream,
+// later completions wake parents normally), never a resumption of the cut one. Either way each answer arrives once, in
+// order, the earlier one while the helper is still working.
+describe("CP-065 restart: an earlier answer read during the sweep", () => {
+  for (const left of [true, false])
+    it.live(
+      `B4 reaches a caller ${left ? "with one restart attempt left" : "whose restart budget is spent"} once, without a premature wake`,
+      () =>
+        Effect.gen(function* () {
+          const controls = new Controls()
+          const w = yield* newWorld({
+            trace: makeTrace("cp065-b4"),
+            shell: true,
+            retry: [],
+            controls,
+            config: config(),
+            rootPrompt: "[[R]] caller",
+            steps: {
+              C: [() => say("C-EARLY"), () => gatedSay(controls, "c-second", "C-SECOND")],
+              R: [() => gatedSay(controls, "r-first", "R-RESUMED")],
+            },
+          })
+          const root = w.root.id
+          // Before the crash: the helper's run began at `since`, it answered, and a follow-up was queued but not read.
+          const c = yield* w.rt.sessions.create({ parentID: root, title: "C", agent: Agent.ID.make("reviewer") })
+          const since = yield* w.rt.store.lastSeq(c.id)
+          yield* w.rt.sessions.prompt({ sessionID: c.id, text: "[[C]] task", resume: false })
+          yield* w.rt.execution.wake(c.id)
+          yield* w.rt.execution.awaitIdle(c.id)
+          expect(w.rt.script.count("C")).toBe(1)
+          yield* seedJob(w.rt.database, {
+            id: c.id,
+            notificationID: SessionMessage.ID.create(),
+            status: "running",
+            recovery: { kind: "subagent", childSessionID: c.id, parentSessionID: root, agent: "reviewer", description: "C", since },
+          })
+          yield* w.rt.sessions.prompt({ sessionID: c.id, text: "follow-up for C", resume: false })
+          yield* w.rt.store.claim(c.id)
+          // The caller was running too: it is claimed, with one attempt left (9 of 10) or none (10 of 10).
+          yield* w.rt.store.claim(root)
+          for (let n = 0; n < (left ? 9 : 10); n++) yield* w.rt.store.countResume(root)
+
+          // The helper's recovered run starts only once its observer, and with it the earlier-answer watcher, exists, so
+          // the queued follow-up is read with the watcher in place (else the answer is bundled into the final instead).
+          // The sweep is then held open, its last step being that observer, until the test lets it finish: the earlier
+          // answer is admitted while the sweep still runs.
+          const watched = yield* Deferred.make<void>()
+          const finish = yield* Deferred.make<void>()
+          const observe = w.rt.subagents.observe
+          yield* replace(w.rt.subagents, "observe", (recovery, accepted, options) =>
+            recovery.childSessionID === c.id
+              ? observe(recovery, accepted, options).pipe(
+                  Effect.ensuring(Deferred.succeed(watched, undefined)),
+                  Effect.andThen(Deferred.await(finish)),
+                )
+              : observe(recovery, accepted, options),
+          )
+          const resume = w.rt.execution.resume
+          yield* replace(w.rt.execution, "resume", (id) =>
+            id === c.id ? Deferred.await(watched).pipe(Effect.andThen(resume(id))) : resume(id),
+          )
+          const answers = () =>
+            rows(w, root).pipe(Effect.map((list) => list.filter((row) => row.metadata?.["source"] === "subagent")))
+
+          const resumed = "The server restarted while you were working."
+          const firstRequest = () => w.rt.script.requests.find((request) => request.key === "R")?.rendered.join("\n") ?? ""
+
+          const sweep = yield* w.rt.restart.resumeSuspendedSessions.pipe(Effect.forkChild({ startImmediately: true }))
+          if (left) {
+            // The caller runs because the sweep resumed it, with its attempt already counted.
+            yield* controls.reached("r-first")
+            expect((yield* claims(w.rt))["R"]?.attempts).toBe(10)
+            expect(firstRequest()).toContain(resumed)
+          }
+          // The earlier answer arrives during the sweep, while the helper is still working on the follow-up.
+          yield* controls.reached("c-second")
+          const early = yield* until("earlier answer admitted", () =>
+            answers().pipe(Effect.map((list) => (list.length > 0 ? list : undefined))),
+          )
+          expect(early).toHaveLength(1)
+          expect(early[0]?.text).toContain(SubagentCompletion.EARLY_HEADING)
+          expect(early[0]?.text).toContain("C-EARLY")
+          expect(early[0]?.metadata?.["reply"]).toEqual(expect.any(String))
+          if (!left) {
+            // A spent budget: the sweep ended the caller's cut turn, and the earlier answer admitted during the sweep
+            // does not wake it.
+            yield* Effect.sleep("100 millis")
+            expect(w.rt.script.count("R")).toBe(0)
+            expect(yield* w.rt.execution.isActive(root)).toBe(false)
+          }
+          yield* Deferred.succeed(finish, undefined)
+          yield* Fiber.join(sweep)
+          if (left) yield* controls.release("r-first")
+          yield* controls.release("c-second")
+          const all = yield* until("final answer admitted", () =>
+            answers().pipe(Effect.map((list) => (list.some((row) => row.text.includes("C-SECOND")) ? list : undefined))),
+          )
+          if (!left) {
+            // After the sweep, the final answer wakes it normally (as in B and upstream): a fresh turn that sees both
+            // answers, never a resumption of the cut turn (its counter was reset with the release).
+            yield* controls.reached("r-first")
+            expect(firstRequest()).toContain("C-EARLY")
+            expect(firstRequest()).toContain("C-SECOND")
+            expect(firstRequest()).not.toContain(resumed)
+            expect((yield* claims(w.rt))["R"]?.attempts).toBe(0)
+            yield* controls.release("r-first")
+          }
+          yield* quiesce(w.rt)
+
+          expect(all).toHaveLength(2)
+          expect(all[0]?.text).toContain("C-EARLY")
+          expect(all[1]?.text).toContain("C-SECOND")
+          expect(all[1]?.text).not.toContain("C-EARLY")
+          expect(all[1]?.metadata?.["reply"]).toBeUndefined()
+          expect(yield* answers()).toHaveLength(2)
+          // A spent budget: no turn of the caller ever continued the cut one.
+          if (!left)
+            expect(w.rt.script.requests.some((request) => request.key === "R" && request.rendered.join("\n").includes(resumed))).toBe(false)
+          expect(yield* w.rt.jobs.pendingBackground).toEqual([])
+        }),
+    )
 })

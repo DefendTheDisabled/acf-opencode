@@ -34,6 +34,14 @@ const STOP: Record<PathFlavor, RegExp> = {
   win32: /[\u0000-\u001f<>"|?*`]/,
   posix: /[\u0000-\u001f<>"|`]/,
 }
+
+function stopsAt(text: string, offset: number, flavor: PathFlavor) {
+  // ACF V2-90: a literal backtick can start a Windows path segment. An opening quote still owns its closing tick.
+  return (
+    STOP[flavor].test(text[offset]!) &&
+    !(flavor === "win32" && text[offset] === "`" && (text[offset - 1] === "\\" || text[offset - 1] === "/"))
+  )
+}
 // A path starts at a word boundary: "s:/" in "https://" and "/or" in "and/or" are not starts.
 const WORDISH = /[A-Za-z0-9_\-.$%~@:/\\]/
 
@@ -79,8 +87,7 @@ function count(text: string, char: string) {
 /** The absolute path containing `offset`, if any. Pure; reads no more than `MAX` characters either side. */
 export function pathAt(text: string, offset: number, flavor: PathFlavor): PathHit | undefined {
   if (offset < 0 || offset >= text.length) return
-  const stop = STOP[flavor]
-  if (stop.test(text[offset]!)) return
+  if (stopsAt(text, offset, flavor)) return
   const floor = Math.max(0, offset - MAX)
   for (let start = offset; start >= floor; start--) {
     if (text[start] === "\n" || text[start] === "\r") return
@@ -88,7 +95,7 @@ export function pathAt(text: string, offset: number, flavor: PathFlavor): PathHi
     const closer = start > 0 ? CLOSER[text[start - 1]!] : undefined
     const ceiling = Math.min(text.length, start + MAX)
     let end = start
-    while (end < ceiling && text[end] !== closer && !stop.test(text[end]!)) end++
+    while (end < ceiling && text[end] !== closer && !stopsAt(text, end, flavor)) end++
     if (offset >= end) return
     const run = text.slice(start, end)
     const quoted = closer !== undefined && text[end] === closer

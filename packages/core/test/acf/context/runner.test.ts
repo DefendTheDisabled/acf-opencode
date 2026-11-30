@@ -51,7 +51,7 @@ import { TestClock } from "effect/testing"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import { handlerLayer } from "../../../../ai/test/lib/http"
 import { sseEvents } from "../../../../ai/test/lib/sse"
-import { frames, model, outputs } from "../../fixture/cache-hold"
+import { frames, info as catalogInfo, model, outputs } from "../../fixture/cache-hold"
 import { makePluginRunnerTestLayer } from "../../plugin/fixture"
 import { testEffect } from "../../lib/effect"
 import { eq, sql } from "drizzle-orm"
@@ -104,11 +104,17 @@ const layer = Layer.unwrap(
       ToolOutput.node.replace(outputs),
       McpTool.node.replace(
         Layer.mock(McpTool.Service, {
-          flush: (extendBootWait = false) => Effect.sync(() => void run.mcpBootWaits.push(extendBootWait)),
+          // Records which member ran: upstream split the flush into two members (with and without the boot grace).
+          flush: Effect.sync(() => void run.mcpBootWaits.push(false)),
+          flushWithBootGrace: Effect.sync(() => void run.mcpBootWaits.push(true)),
         }),
       ),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(run.model) }),
+        Layer.mock(SessionRunnerModel.Service, {
+          // ACF: upstream v2.4.3 context preparation also calls select for the tool policy's catalog model.
+          select: () => Effect.sync(() => ({ info: catalogInfo(run.model), variant: run.model.ref.variant })),
+          resolve: () => Effect.sync(() => run.model),
+        }),
       ),
       Model.node.replace(Layer.mock(Model.Service, { available: () => Effect.succeed([]) })),
     ]).pipe(Layer.provideMerge(Layer.succeed(Run, run)))
@@ -184,7 +190,7 @@ const setup = Effect.fn(function* (originalText = "long original content") {
   const prompt = () =>
     sessions
       .prompt({ sessionID: session.id, text: "continue", resume: false })
-      .pipe(Effect.andThen(runner.drain({ sessionID: session.id, force: false })))
+      .pipe(Effect.andThen(runner.drain({ sessionID: session.id })))
   return {
     run,
     sessions,
@@ -358,7 +364,7 @@ for (const decision of ["decline", "throw"] as const)
       const requests = f.run.requests.length
       f.run.mcpBootWaits.length = 0
       yield* f.sessions.compact({ sessionID: f.session.id })
-      yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+      yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id })
       // The serialized ownership check never extends MCP grace, even in a session with usage.
       expect(f.run.mcpBootWaits[0]).toBe(false)
       const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
@@ -560,7 +566,7 @@ for (const status of ["first-action", "active", "failing", "incompatible", "abse
           .pipe(Effect.exit)
       const requests = f.run.requests.length
       yield* f.sessions.compact({ sessionID: f.session.id })
-      yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+      yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id })
       expect(f.run.requests).toHaveLength(requests)
       expect(markers.every((running) => !running)).toBe(true)
       const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
@@ -607,7 +613,7 @@ for (const incompatible of ["unknown-kind", "malformed-body", "stored-api", "sto
       yield* Effect.gen(function* () {
         const requests = f.run.requests.length
         yield* f.sessions.compact({ sessionID: f.session.id })
-        yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+        yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id })
         expect(preview).not.toHaveBeenCalled()
         expect(f.run.requests).toHaveLength(requests)
         const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
@@ -652,7 +658,7 @@ it.effect("a never-enrolled current decline still runs native manual compaction"
       { type: "message_stop" },
     )
     yield* f.sessions.compact({ sessionID: f.session.id })
-    yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id, force: false })
+    yield* (yield* SessionRunner.Service).drain({ sessionID: f.session.id })
     expect(yield* f.store.session(f.session.id)).toBeUndefined()
     expect(f.run.requests).toHaveLength(requests + 1)
     const rows = yield* f.sessions.messages({ sessionID: f.session.id, order: "asc" })
@@ -704,7 +710,7 @@ for (const path of ["prompt", "compact"] as const)
             yield* f.bus.publish(SessionEvent.Synthetic, { sessionID: target.id, text: "long original content" })
           const send = f.sessions
             .prompt({ sessionID: target.id, text: "continue", resume: false })
-            .pipe(Effect.andThen(runner.drain({ sessionID: target.id, force: false })))
+            .pipe(Effect.andThen(runner.drain({ sessionID: target.id })))
           // The manual site must be the owner's first question: a prior prompt under the same registration would be
           // answered from the per-session cache and hide it. So that history is built before any owner registers.
           if (path === "compact") yield* send
@@ -719,7 +725,7 @@ for (const path of ["prompt", "compact"] as const)
           if (path === "compact") {
             f.run.reply = nativeSummary
             yield* f.sessions.compact({ sessionID: target.id })
-            yield* runner.drain({ sessionID: target.id, force: false })
+            yield* runner.drain({ sessionID: target.id })
           }
           // Facts first: a Core that passes none must fail here, not on a later behavior.
           expect(asked).toStrictEqual([
@@ -1498,10 +1504,10 @@ for (const override of [false, true])
         )
       yield* f.register()
       yield* f.prompt()
-      expect(f.projects[0]!.request.generation?.maxTokens).toBe(override ? 1777 : 1024)
-      expect(f.projects[1]!.request.generation?.maxTokens).toBe(override ? 1777 : 8000)
+      expect(f.projects[0]!.request.maxTokens).toBe(override ? 1777 : 1024)
+      expect(f.projects[1]!.request.maxTokens).toBe(override ? 1777 : 8000)
       // Q-AU then fits the owner's 20K projection to this fixture's 10K window, retaining the 1,024 minimum.
-      expect(f.prepared[0]!.request.generation?.maxTokens).toBe(1024)
+      expect(f.prepared[0]!.request.maxTokens).toBe(1024)
     }),
   )
 

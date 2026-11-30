@@ -53,7 +53,8 @@ const wire = (item: Case, messages: readonly SessionMessage.Info[]) => {
         id: "req_fixture",
         model,
         cache: "none",
-        generation: { maxTokens: 100 },
+        // Upstream v2.4 moved the sampling knobs from `generation` to the top level of the request.
+        maxTokens: 100,
         messages: toLLMMessagesWithSources(messages, reference(item), item.family).messages,
       }),
     ),
@@ -244,7 +245,8 @@ describe("CP106 v0.8 imported reasoning", () => {
         [previous, "before"],
         [result.decoded, "after"],
       ] as const) {
-        const content = toLLMMessagesWithSources(messages, ref, family).messages.flatMap((message) => message.content)
+        // Upstream v2.4 splits `Message` by role, so `content` is a union of arrays; spread it for one element type.
+        const content = toLLMMessagesWithSources(messages, ref, family).messages.flatMap((message) => [...message.content])
         for (const item of content)
           if (item.type === "reasoning") {
             if (prefix === "before") {

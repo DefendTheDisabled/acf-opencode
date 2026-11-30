@@ -67,7 +67,7 @@ const wait = <E, R>(check: Effect.Effect<boolean, E, R>) =>
   })
 
 const names = (a: Party) =>
-  a.registry.snapshot([]).pipe(Effect.map((value) => value.definitions.map((item) => item.name)))
+  a.registry.snapshot().pipe(Effect.map((value) => value.definitions.map((item) => item.name)))
 
 const revision = { value: 0 }
 const reload = (a: Party, directory: string, settings: ReturnType<typeof setting>, on: boolean) =>

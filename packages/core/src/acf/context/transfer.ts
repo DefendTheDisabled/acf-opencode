@@ -48,6 +48,8 @@ export const exportData = <E, R>(
               }
             : data
         }),
+        // A pure read: deferred keeps it on the committed snapshot while another connection writes (w1-db B1).
+        { behavior: "deferred" },
       )
       .pipe(Effect.catchTag("SqlError", Effect.die))
   })

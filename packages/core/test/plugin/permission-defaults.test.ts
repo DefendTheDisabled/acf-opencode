@@ -36,7 +36,7 @@ function setup(info: Info = Info.make({ permissions: global }), register = true)
     const scope = yield* Scope.Scope
     const reports: State.Failure[] = []
     yield* agents.transform((editor) => editor.update(build, () => {}))
-    const base = yield* PluginHost.make(plugins)
+    const base = yield* PluginHost.make(plugins, "test")
     const context = PluginHost.activation(base, { pluginID: "icm", kv, integration }, scope)
     if (register) yield* context.permission.defaults(allow)
     // As in production, the built-in's transform runs in a registration group: its failure disables the built-in.
@@ -395,7 +395,7 @@ it.effect("CP-074 S12 a call made after its activation closed is cleaned up at o
 // Parks a reload that has a queued gate, so an interrupt can land while a registration or disposal is half applied.
 function gated() {
   return Effect.gen(function* () {
-    const base = yield* PluginHost.make(yield* Plugin.Service)
+    const base = yield* PluginHost.make(yield* Plugin.Service, "test")
     const kv = yield* KV.Service
     const integration = yield* Integration.Service
     const scope = yield* Scope.Scope

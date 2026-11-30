@@ -4,6 +4,7 @@ import {
   currentContentDefaultOpen,
   currentToolError,
   currentToolFailed,
+  currentToolImages,
   currentToolInput,
   currentToolMetadata,
   currentToolOutput,
@@ -118,5 +119,69 @@ describe("current tool state", () => {
     expect(currentToolOutput(tool)).toBeUndefined()
     expect(currentToolFailed(tool)).toBe(true)
     expect(currentContentDefaultOpen(tool, true, true)).toBe(false)
+  })
+
+  test("lists the images a script's result carries, leaving out its text and other files", () => {
+    const screenshot = {
+      type: "file",
+      mime: "image/png",
+      uri: `media:${"a".repeat(64)}`,
+      name: "/tmp/shot.png",
+    } as const
+
+    const tool = {
+      type: "tool",
+      id: "tool_execute",
+      name: "execute",
+      state: {
+        status: "completed",
+        input: { code: "await tools.read({ path: '/tmp/shot.png' })" },
+        content: [
+          { type: "text", text: "done" },
+          screenshot,
+          { type: "file", mime: "application/pdf", uri: `media:${"b".repeat(64)}`, name: "/tmp/spec.pdf" },
+        ],
+      },
+      time,
+    } satisfies SessionMessageAssistantTool
+
+    // The position counts the text, so the host finds the file in the call's content as the server has it.
+    expect(currentToolImages(tool)).toEqual([{ ...screenshot, callID: "tool_execute", index: 1 }])
+    expect(currentToolOutput(tool)).toBe("done")
+  })
+
+  test("keeps the images a failed script read before it threw", () => {
+    const screenshot = { type: "file", mime: "image/jpeg", uri: "data:image/jpeg;base64,AA==" } as const
+
+    const tool = {
+      type: "tool",
+      id: "tool_execute_failed",
+      name: "execute",
+      state: {
+        status: "error",
+        input: { code: "throw new Error('late')" },
+        error: { type: "ToolExecutionError", message: "late" },
+        content: [screenshot],
+      },
+      time,
+    } satisfies SessionMessageAssistantTool
+
+    expect(currentToolImages(tool)).toEqual([{ ...screenshot, callID: "tool_execute_failed", index: 0 }])
+  })
+
+  test("leaves an image read to the read row's own preview", () => {
+    const tool = {
+      type: "tool",
+      id: "tool_read_image",
+      name: "read",
+      state: {
+        status: "completed",
+        input: { path: "/tmp/shot.png" },
+        content: [{ type: "file", mime: "image/png", uri: `media:${"a".repeat(64)}`, name: "/tmp/shot.png" }],
+      },
+      time,
+    } satisfies SessionMessageAssistantTool
+
+    expect(currentToolImages(tool)).toEqual([])
   })
 })

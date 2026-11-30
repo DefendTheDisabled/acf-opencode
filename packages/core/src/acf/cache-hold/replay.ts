@@ -1,6 +1,6 @@
 export * as CacheHoldReplay from "./replay.js"
 
-import { LLMRequest } from "@opencode/ai"
+import type { LLMRequest } from "@opencode/ai"
 import type { Usage } from "@opencode/ai/effect"
 import { Auth, RequestExecutor, type HttpMiddleware } from "@opencode/ai/route"
 import { Context, Effect, Layer, Option, Schema, Scope, Stream } from "effect"
@@ -167,7 +167,8 @@ export const send = (capture: Capture, context: Dependencies) => {
     const body = row && Option.isSome(parsed) ? row.ping(parsed.value, text) : undefined
     if (!row || !body) return declined("prepare")
     progress.phase = "prepare"
-    const request = new LLMRequest({ ...capture.settings, model, system: [], messages: [] })
+    // v2.4.3: a request is a plain object (upstream removed the class); it carries no `fetch` (see Settings).
+    const request: LLMRequest = { ...capture.settings, model, system: [], messages: [] }
     const destination = capture.post ?? capture.url
     // After the hooks: what they produced must still be the hold, going to the same place. The approved request is
     // sealed; the send itself is admitted, and marked dispatched, only by the hold's client below.
@@ -249,15 +250,24 @@ export const send = (capture: Capture, context: Dependencies) => {
       ),
     )
     const seen: { error: boolean; finish?: string; usage?: Usage } = { error: false }
-    // Drain to the protocol's end: Bedrock reports usage after its stop event.
+    // Drain to the protocol's end: Bedrock reports usage after its stop event. Since upstream's #60812 the
+    // provider's own error fails the stream with an AIError instead of arriving as a `provider-error` event; after
+    // dispatch it keeps that miss reason. A transport failure, or any failure before dispatch, takes the paths it
+    // took before (a "failure" miss, or the decline its check recorded).
     yield* route.streamPrepared(prepared.value, request, { http: executor }).pipe(
       Stream.runForEach((event) =>
         Effect.sync(() => {
-          if (event.type === "provider-error") seen.error = true
           if (event.type !== "step-finish" && event.type !== "finish") return
           seen.finish = event.reason.normalized
           if (event.usage !== undefined) seen.usage = event.usage
         }),
+      ),
+      Effect.catch((error) =>
+        progress.dispatched !== undefined && error.reason._tag !== "Transport"
+          ? Effect.sync(() => {
+              seen.error = true
+            })
+          : Effect.fail(error),
       ),
     )
     const dispatched = progress.dispatched

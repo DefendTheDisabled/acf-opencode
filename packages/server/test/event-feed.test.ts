@@ -54,8 +54,8 @@ describe("EventFeed", () => {
           return event.type
         },
       })
-      const first = yield* feed.subscribe()
-      const second = yield* feed.subscribe()
+      const first = (yield* feed.subscribe()).events
+      const second = (yield* feed.subscribe()).events
       const left = yield* first.pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
       const right = yield* second.pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
 
@@ -73,8 +73,8 @@ describe("EventFeed", () => {
     Effect.gen(function* () {
       const source = makeSource()
       const feed = yield* EventFeed.make(source.observe, { encode: (event) => event.type })
-      const filtered = yield* feed.subscribe([Credential.Event.Switched.type])
-      const all = yield* feed.subscribe()
+      const filtered = (yield* feed.subscribe([Credential.Event.Switched.type])).events
+      const all = (yield* feed.subscribe()).events
       const left = yield* filtered.pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
       const right = yield* all.pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
 
@@ -101,8 +101,8 @@ describe("EventFeed", () => {
         capacity: 1,
         encode: (event) => event.id,
       })
-      const slow = yield* feed.subscribe()
-      const fast = yield* feed.subscribe()
+      const slow = (yield* feed.subscribe()).events
+      const fast = (yield* feed.subscribe()).events
       const first = yield* Deferred.make<void>()
       const second = yield* Deferred.make<void>()
       const received = new Array<string>()
@@ -142,7 +142,7 @@ describe("EventFeed", () => {
     Effect.gen(function* () {
       const source = makeSource()
       const feed = yield* EventFeed.make(source.observe, { encode: (event) => event.type })
-      const stream = yield* feed.subscribe()
+      const stream = (yield* feed.subscribe()).events
       const received = yield* stream.pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
 
       yield* source.publish({
@@ -163,7 +163,7 @@ describe("EventFeed", () => {
     Effect.gen(function* () {
       const source = makeSource()
       const feed = yield* EventFeed.make(source.observe, { capacity: 1, encode: (event) => event.type })
-      const stream = yield* feed.subscribe()
+      const stream = (yield* feed.subscribe()).events
 
       yield* source.publish(internal("one"))
       yield* source.publish(internal("two"))
@@ -182,13 +182,13 @@ describe("EventFeed", () => {
           return event.id
         },
       })
-      const current = yield* feed.subscribe()
+      const current = (yield* feed.subscribe()).events
       const failed = yield* current.pipe(Stream.runCollect, Effect.exit, Effect.forkScoped)
 
       yield* source.publish(event("bad"))
       const exit = yield* Fiber.join(failed)
 
-      const next = yield* feed.subscribe()
+      const next = (yield* feed.subscribe()).events
       const received = yield* next.pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
       yield* source.publish(event("good"))
 
@@ -213,57 +213,57 @@ describe("EventFeed", () => {
       expect(yield* feed.live).toEqual([])
       const released = yield* Effect.scoped(
         Effect.gen(function* () {
-          const subscription = yield* feed.open()
-          expect(subscription.id).toMatch(/^evs_[0-9a-f]{32}$/)
-          expect(yield* feed.live).toEqual([subscription.id])
-          return subscription.id
+          const subscription = yield* feed.subscribe()
+          expect(subscription.subscription).toMatch(/^evs_[0-9a-f]{32}$/)
+          expect(yield* feed.live).toEqual([subscription.subscription])
+          return subscription.subscription
         }),
       )
       expect(yield* feed.live).toEqual([])
 
       // B's subscription lives in its own scope, as the event route's lives in its response stream's.
-      const typed = yield* feed.open([Credential.Event.Switched.type]) // A: typed, so agent events pass it by
+      const typed = yield* feed.subscribe([Credential.Event.Switched.type]) // A: typed, so agent events pass it by
       const scopeB = yield* Scope.make()
-      const overflowing = yield* feed.open().pipe(Scope.provide(scopeB)) // B: not read yet, so it overflows
-      expect(new Set([released, overflowing.id, typed.id]).size).toBe(3)
-      expect(yield* feed.live).toEqual([typed.id, overflowing.id])
+      const overflowing = yield* feed.subscribe().pipe(Scope.provide(scopeB)) // B: not read yet, so it overflows
+      expect(new Set([released, overflowing.subscription, typed.subscription]).size).toBe(3)
+      expect(yield* feed.live).toEqual([typed.subscription, overflowing.subscription])
       yield* source.publish(event("one"))
       yield* source.publish(event("two"))
       // B gets nothing more, but it still holds a buffered frame: it must stay counted, or A could look alone.
-      expect(yield* feed.live).toEqual([typed.id, overflowing.id])
-      const drained = yield* overflowing.stream.pipe(Stream.runCollect, Effect.exit)
+      expect(yield* feed.live).toEqual([typed.subscription, overflowing.subscription])
+      const drained = yield* overflowing.events.pipe(Stream.runCollect, Effect.exit)
       expect(Exit.isFailure(drained)).toBe(true)
-      expect(yield* feed.live).toEqual([typed.id, overflowing.id])
+      expect(yield* feed.live).toEqual([typed.subscription, overflowing.subscription])
       yield* Scope.close(scopeB, Exit.void)
-      expect(yield* feed.live).toEqual([typed.id])
+      expect(yield* feed.live).toEqual([typed.subscription])
 
       // An encoding failure ends delivery to every stream, and each stays listed until its own scope ends.
       const scopeC = yield* Scope.make()
-      const c = yield* feed.open().pipe(Scope.provide(scopeC))
+      const c = yield* feed.subscribe().pipe(Scope.provide(scopeC))
       yield* source.publish({
         id: Event.ID.make("evt_bad"),
         created: Date.now(),
         type: Credential.Event.Switched.type,
         data: { credentialID: Credential.ID.make("cred_test"), integrationID: IntegrationID.make("openai") },
       })
-      expect(yield* feed.live).toEqual([typed.id, c.id])
+      expect(yield* feed.live).toEqual([typed.subscription, c.subscription])
       yield* Scope.close(scopeC, Exit.void)
-      expect(yield* feed.live).toEqual([typed.id])
+      expect(yield* feed.live).toEqual([typed.subscription])
     }),
   )
 
   it.effect("the route's glue: a stream whose subscription opens inside it leaves the list once it has ended", () =>
     Effect.gen(function* () {
-      // ACF: CP-int-017. The event route builds its body as `Stream.unwrap(feed.open(...))`, so the subscription's scope
+      // ACF: CP-int-017. The event route builds its body as `Stream.unwrap(feed.subscribe(...))`, so the subscription's scope
       // closes when the body stream ends, after its buffered frames have gone out.
       const source = makeSource()
       const feed = yield* EventFeed.make(source.observe, { capacity: 1, encode: (event) => event.id })
       let id: string | undefined
       const body = Stream.unwrap(
-        feed.open().pipe(
+        feed.subscribe().pipe(
           Effect.map((subscription) => {
-            id = subscription.id
-            return subscription.stream
+            id = subscription.subscription
+            return subscription.events
           }),
         ),
       )
@@ -291,11 +291,47 @@ describe("EventFeed", () => {
     }),
   )
 
-  test("offers nothing that takes a subscription ID: subscribe and open take only event types", () => {
+  test("offers nothing that takes a subscription ID: subscribe takes only event types", () => {
     // ACF: CP-int-017. A source check of the feed's whole surface: a lookup, close or resume by ID would add a key here.
     const surface = Effect.runSync(
       Effect.scoped(EventFeed.make(makeSource().observe).pipe(Effect.map((feed) => Object.keys(feed).sort()))),
     )
-    expect(surface).toEqual(["live", "open", "subscribe"])
+    // v2.4.3: `open` folded into upstream's `subscribe`, which now returns the subscription ID too.
+    expect(surface).toEqual(["live", "subscribe"])
   })
 })
+
+it.live("each stream gets its own ID, and a failing extension never fails it", () =>
+  Effect.gen(function* () {
+    const source = makeSource()
+    const opened: Array<{ stream: string; send: Parameters<EventFeed.Extension["open"]>[1] }> = []
+    const feed = yield* EventFeed.make(source.observe, {
+      extensions: [
+        { open: () => Effect.die(new Error("broken")) },
+        { open: (stream, send) => Effect.sync(() => void opened.push({ stream, send })) },
+      ],
+    })
+    const first = yield* feed.subscribe()
+    const second = yield* feed.subscribe()
+    // ACF: CP-int-017. Extensions get the address (id); subscription is the listed subscription ID, a different value.
+    expect(opened.map((item) => item.stream)).toEqual([first.id, second.id])
+    expect(first.id).not.toBe(second.id)
+    expect(first.subscription).not.toBe(second.subscription)
+    expect(first.subscription).toMatch(/^evs_[0-9a-f]{32}$/)
+    expect(first.id).not.toBe(first.subscription)
+    // The address is accepted by experimental.space.subscribe, so it is never listed.
+    expect(yield* feed.live).toEqual([first.subscription, second.subscription])
+    // A cyclic payload cannot be encoded; it is dropped instead of failing the stream.
+    const cyclic: Record<string, unknown> = {}
+    cyclic.self = cyclic
+    const send = opened[0]?.send
+    if (send) yield* send({ ...event("bad"), data: cyclic })
+    yield* source.publish(event("ok"))
+    const [frame] = yield* first.events.pipe(
+      Stream.take(1),
+      Stream.runCollect,
+      Effect.map((frames) => Array.from(frames)),
+    )
+    expect(frame && JSON.parse(frame.slice("data: ".length)).id).toBe("evt_ok")
+  }),
+)

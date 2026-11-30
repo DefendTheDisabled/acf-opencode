@@ -87,6 +87,16 @@ export const settings: Setting[] = [
     keywords: ["scroll bar"],
   },
   {
+    title: "Scroll on send",
+    category: "Session",
+    path: ["session", "submit_scroll"],
+    description: "Whether sending a prompt jumps to the latest message",
+    default: "bottom",
+    values: ["bottom", "keep"],
+    labels: ["jump to latest", "keep position"],
+    keywords: ["submit", "scroll position", "jump to latest", "follow"],
+  },
+  {
     title: "Thinking",
     category: "Session",
     path: ["session", "thinking"],
@@ -118,7 +128,7 @@ export const settings: Setting[] = [
     category: "Session",
     path: ["session", "verbosity"],
     description: "How much tool activity is shown in the chat",
-    default: "medium",
+    default: "low",
     values: ["low", "medium", "high"],
     keywords: ["detail", "activity", "summary", "transcript"],
   },
@@ -404,7 +414,8 @@ export function DialogConfig(props: { current?: string }) {
       if (!result || typeof result !== "object") return undefined
       return (result as Record<string, unknown>)[key]
     }, config.data)
-    if (setting.path.join(".") === "theme.name") return current ?? themes.selected
+    // The theme context resolves aliases and missing themes, so it names what is actually shown.
+    if (setting.path.join(".") === "theme.name") return themes.selected
     return current ?? setting.default
   }
   const values = (setting: Setting) =>

@@ -140,12 +140,15 @@ it.live("discovered folder deletion is absence, but unreadable plugin folders ar
           const filesystem = yield* FSUtil.Service
           return FSUtil.Service.of({
             ...filesystem,
+            // ACF: v2.4.3 reads directories through the platform file system, whose failures are `PlatformError`s.
             readDirectoryEntries: (target) =>
               target === path.dirname(file)
                 ? Effect.fail(
-                    new FSUtil.FileSystemError({
+                    PlatformError.systemError({
+                      _tag: "PermissionDenied",
+                      module: "FileSystem",
                       method: "readDirectoryEntries",
-                      cause: Object.assign(new Error("denied"), { code: "EACCES" }),
+                      pathOrDescriptor: target,
                     }),
                   )
                 : filesystem.readDirectoryEntries(target),
@@ -251,7 +254,7 @@ it.live("a discovered symlink whose target cannot be read is not a deleted plugi
             ...filesystem,
             readDirectoryEntries: (file) =>
               file === path.dirname(target)
-                ? Effect.succeed([{ name: "owner", type: "symlink" as const }])
+                ? Effect.succeed([{ name: "owner", type: "SymbolicLink" as const }])
                 : filesystem.readDirectoryEntries(file),
             stat: (file) =>
               file === target

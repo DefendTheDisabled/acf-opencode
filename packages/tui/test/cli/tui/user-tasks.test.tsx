@@ -3,7 +3,7 @@
 // the composer, the list and its command, the home count and the sent row. CP-ocp-123 4.12a: go-to follows nothing.
 import type { SessionInfo, SessionMessageInfo } from "@opencode/client"
 import type { AcfUserTasks } from "@opencode/schema/acf-user-tasks"
-import { describe, expect, spyOn, test } from "bun:test"
+import { describe, expect, setSystemTime, spyOn, test } from "bun:test"
 import { mkdirSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import {
@@ -757,7 +757,9 @@ test("§14.11 M2: a sent User Task stays readable after Interlink is turned off 
   expect(frame).toContain("Interlink: User Task to the user")
 })
 
-test("§14.11 M2: a call that ended after its task was committed shows its explanation; a refused one does not", async () => {
+const groupingModes = ["medium", "low"] as const
+
+test.each(groupingModes)("§14.11 M2: the committed task shows its explanation, not the refused call (%s)", async (verbosity) => {
   const fake = server({
     tasks: [
       task("msg_view0007", "ses_view", id("view", 10), "Interrupted subject", {
@@ -780,25 +782,30 @@ test("§14.11 M2: a call that ended after its task was committed shows its expla
   await using app = await createAppFixture({
     width: 120,
     height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity } }),
     args: { sessionID: "ses_view" },
     fetch: fake.handler,
   })
   await app.ready
   const frame = await waitForHighlightedFrame(
     app,
-    (value) => value.includes("INTERRUPTED BODY TEXT") && rowsWith(value, "Interlink: User Task to").length === 2,
+    (value) =>
+      value.includes("INTERRUPTED BODY TEXT") &&
+      (verbosity === "medium"
+        ? rowsWith(value, "Interlink: User Task to").length === 2
+        : /^\s*\+ \d+ tools?\b/m.test(value)),
     { maxPasses: 300 },
   )
   expect(frame).not.toContain("REFUSED BODY TEXT")
   expect(frame).not.toContain("Refused subject")
-  // Both rows keep their failed status.
-  for (const row of rowsWith(frame, "Interlink: User Task to")) expect(row.startsWith("✗")).toBe(true)
+  const rows = rowsWith(frame, "Interlink: User Task to")
+  // Medium shows both failures individually; low groups the refused call but still shows the committed one's status.
+  expect(rows).toHaveLength(verbosity === "medium" ? 2 : 1)
+  for (const row of rows) expect(row.startsWith("✗")).toBe(true)
 })
 
-// §14.11 (review M4): a peer cancel stays in its collapsed group whatever harmless keys its call carried, and a running
-// one reads as a cancel.
-test("§14.11 M4: a peer cancel stays in its group with or without the keys Core ignores; a running one is a cancel", async () => {
+// §14.11 (review M4): a peer cancel stays in its collapsed group whatever harmless keys its call carried.
+test("§14.11 M4: a peer cancel stays in its group with or without the keys Core ignores", async () => {
   const peer = { kind: "cancel", recipient: "ses_far", acf_interlink: { sessions: ["ses_far"] } }
   const fake = server({
     view: [
@@ -824,7 +831,9 @@ test("§14.11 M4: a peer cancel stays in its group with or without the keys Core
     { maxPasses: 300 },
   )
   expect(frame).not.toContain("Interlink: cancel")
+})
 
+test.each(groupingModes)("§14.11 M4: a running peer cancel never reads as a User Task (%s)", async (verbosity) => {
   const running = server({
     view: [
       user("view", "Start", 5),
@@ -837,44 +846,88 @@ test("§14.11 M4: a peer cancel stays in its group with or without the keys Core
   await using second = await createAppFixture({
     width: 120,
     height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity } }),
     args: { sessionID: "ses_view" },
     fetch: running.handler,
   })
   await second.ready
-  const pending = await second.waitForFrame((value) => value.includes("Interlink: cancel to"), { maxPasses: 300 })
+  const pending = await second.waitForFrame(
+    (value) => value.includes(verbosity === "medium" ? "Interlink: cancel to" : "Running interlink…"),
+    { maxPasses: 300 },
+  )
   expect(pending).not.toContain("User Task")
+  if (verbosity === "low") expect(pending).not.toContain("Interlink: cancel to")
 })
 
-test("22: with paging held, a reply typed at once answers the task at once", async () => {
-  const page = Promise.withResolvers<void>()
-  const paged = server({
-    older: page.promise,
-    tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
-  })
-  await using second = await createAppFixture({
-    width: 100,
-    height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
-    args: { sessionID: "ses_view" },
-    fetch: paged.handler,
-  })
-  await second.ready
-  await second.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
-  await openList(second)
-  second.mockInput.pressEnter()
-  await second.waitFor(() => index(paged.state.requests, olderPage) !== -1, { maxPasses: 300 })
-  await second.waitForFrame(() => second.renderer.currentFocusedRenderable instanceof TextareaRenderable, {
-    maxPasses: 200,
-  })
-  await second.mockInput.typeText("Answer while it loads")
-  second.mockInput.pressEnter()
-  // CP-ocp-123 4.12b: reply mode begins as the view lands, before the older page arrives.
-  await second.waitFor(() => paged.state.answers.length === 1, { maxPasses: 300 })
-  expect(paged.state.answers[0]).toMatchObject({ taskID: "msg_utask0001", body: { text: "Answer while it loads" } })
-  expect(paged.state.prompts).toEqual([])
-  page.resolve()
-})
+// ACF CP-ocp-123 4.12b: a leading group can hold initial transcript sync, not the composer reply. Medium is the
+// old default, low is the new default, and high is the opposed ungrouped route to that same held page.
+for (const [verbosity, action] of [
+  [undefined, "answer"],
+  ["medium", "answer"],
+  ["high", "answer"],
+  ["low", "escape"],
+] as const) {
+  const result = action === "answer" ? "Enter answers the exact task" : "Esc leaves reply mode without a late rearm"
+  test(`22: with paging held at ${verbosity ?? "default (low)"} verbosity, ${result}`, async () => {
+    const page = Promise.withResolvers<void>()
+    const paged = server({
+      older: page.promise,
+      tasks: [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })],
+    })
+    await using app = await createAppFixture({
+      width: 100,
+      height: 30,
+      config: keyed({ tabs: { mode: "off" }, ...(verbosity === undefined ? {} : { session: { verbosity } }) }),
+      args: { sessionID: "ses_view" },
+      fetch: paged.handler,
+    })
+    try {
+      await app.ready
+      // Drive the normal task-list event through the fixture; this test is about an already listed task, not which
+      // startup refresh happens to populate the list first.
+      app.events.emit({
+        id: "evt_held_task_changed",
+        created: 1,
+        type: "interlink.user_tasks.changed",
+        location: { directory },
+        data: { sessionID: "ses_far" },
+      } as never)
+      await app.waitForFrame((frame) => frame.includes("Pick a filing deadline"), { maxPasses: 200 })
+      await openList(app)
+      app.mockInput.pressEnter()
+      await app.waitFor(() => index(paged.state.requests, olderPage) !== -1, { maxPasses: 150 })
+      const frame = await app.waitForFrame(
+        (value) => value.includes("Filler answer") && app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+        { maxPasses: 150 },
+      )
+      if (action === "escape") {
+        expect(frame).toContain(REPLY)
+        app.mockInput.pressEscape()
+        await app.waitForFrame((value) => !value.includes(REPLY))
+        page.resolve()
+        const landed = await waitForHighlightedFrame(app, (value) => value.includes("EXPLANATION START"), {
+          maxPasses: 150,
+        })
+        expect(landed).not.toContain(REPLY)
+        expect(paged.state.answers).toEqual([])
+        expect(paged.state.prompts).toEqual([])
+        return
+      }
+      // Don't wait on the reply banner: a regression presents a usable ordinary composer in this exact window.
+      await app.mockInput.typeText("Answer while it loads")
+      app.mockInput.pressEnter()
+      await app.waitFor(() => paged.state.answers.length + paged.state.prompts.length > 0, { maxPasses: 150 })
+      expect(paged.state.prompts).toEqual([])
+      expect(paged.state.answers).toEqual([
+        { taskID: "msg_utask0001", body: expect.objectContaining({ text: "Answer while it loads" }) },
+      ])
+      expect(frame).toContain(REPLY)
+      await app.waitForFrame((value) => !value.includes(REPLY))
+    } finally {
+      page.resolve()
+    }
+  }, 12_000)
+}
 
 // CP-ocp-123 4.12b (T33-T37): reply mode.
 const REPLY = "Replying to User Task: Pick a filing deadline"
@@ -1784,7 +1837,7 @@ test("C22: a click on a path in the body shows it in the file manager; elsewhere
   expect(app.captureCharFrame()).toContain("Please review")
 })
 
-test("C22: a refused or failed User Task call keeps the generic row, with no subject line and no body", async () => {
+test.each(groupingModes)("C22: a refused or failed User Task keeps no subject line or body (%s)", async (verbosity) => {
   const fake = server({
     view: [
       user("view", "Start", 5),
@@ -1798,26 +1851,29 @@ test("C22: a refused or failed User Task call keeps the generic row, with no sub
   await using app = await createAppFixture({
     width: 120,
     height: 30,
-    config: keyed({ tabs: { mode: "off" } }),
+    config: keyed({ tabs: { mode: "off" }, session: { verbosity } }),
     args: { sessionID: "ses_view" },
     fetch: fake.handler,
   })
   await app.ready
-  // Until the project's configuration arrives every interlink call draws as a generic row whose summary lists its
-  // input; wait for both rows to be drawn as User Task rows.
+  // The accepted call is readable in both. Medium shows the refused call as its generic row; low folds it.
   const frame = await waitForHighlightedFrame(
     app,
-    (value) => rowsWith(value, "Interlink: User Task to").length === 2 && value.includes("ACCEPTED BODY TEXT"),
+    (value) =>
+      value.includes("ACCEPTED BODY TEXT") &&
+      (verbosity === "medium"
+        ? rowsWith(value, "Interlink: User Task to").length === 2
+        : /^\s*\+ \d+ tools?\b/m.test(value)),
     { maxPasses: 300 },
   )
   expect(frame).not.toContain("REFUSED BODY TEXT")
   expect(frame).not.toContain("Refused subject")
-  expect(rowsWith(frame, "Interlink: User Task to")).toHaveLength(2)
+  expect(rowsWith(frame, "Interlink: User Task to")).toHaveLength(verbosity === "medium" ? 2 : 1)
 })
 
 test("27: the command is reachable from home and session, unbound by default, and absent while not offered", async () => {
   const tasks = [task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })]
-  // Default key "none": ctrl+x j types into the composer.
+  // ACF: the default key is still "none". Upstream #66841 consumes a leader miss without typing its suffix.
   {
     const fake = server({ tasks })
     await using app = await createAppFixture({
@@ -1834,9 +1890,13 @@ test("27: the command is reachable from home and session, unbound by default, an
       { maxPasses: 200 },
     )
     const prompt = app.renderer.currentFocusedRenderable as TextareaRenderable
+    const draft = prompt.plainText
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("j")
-    await app.waitForFrame(() => prompt.plainText.endsWith("j"), { maxPasses: 100 })
+    await app.renderOnce()
+    expect(prompt.plainText).toBe(draft)
+    expect(app.renderer.currentFocusedRenderable).toBe(prompt)
+    expect(listShown(app.captureCharFrame())).toBe(false)
   }
   // ACF's cli.json line binds <leader>j: from home it opens the list.
   {
@@ -1879,7 +1939,7 @@ test("27: the command is reachable from home and session, unbound by default, an
     // The search input shows the typed text; the command, when offered, is a second row.
     expect(frame.split("\n").filter((row) => row.includes("User Tasks")).length).toBe(enabled ? 2 : 1)
   }
-})
+}, 20_000)
 
 test("28: a window on an Interlink-off project offers another project's task; a service offering none shows nothing", async () => {
   for (const enabled of [true, false]) {
@@ -1916,35 +1976,37 @@ const ended = (
   taskID: string,
   subject: string,
   outcome: Omit<AcfUserTasks.Ended, "task">,
-  input: { sessionID?: string; messageID?: string; title?: string; minutes?: number } = {},
+  input: { sessionID?: string; messageID?: string; title?: string; minutes?: number; now?: number } = {},
 ): AcfUserTasks.Ended => ({
   task: task(taskID, input.sessionID ?? "ses_far", input.messageID ?? TARGET, subject, {
     title: input.title ?? "Far work",
   }),
   ...outcome,
-  ...(outcome.ended === "gone" ? {} : { at: Date.now() - (input.minutes ?? 5) * 60_000 }),
+  ...(outcome.ended === "gone" ? {} : { at: (input.now ?? Date.now()) - (input.minutes ?? 5) * 60_000 }),
 })
-const DONE = [
-  ended("msg_done0001", "Answered by message", { ended: "answered", by: "message" }),
-  ended("msg_done0002", "Answer still queued", { ended: "answered", by: "message", queued: true }),
-  ended("msg_done0003", "Answered on its form", { ended: "answered", by: "form" }),
-  ended("msg_done0004", "Cancelled by the agent", { ended: "cancelled" }),
-  ended("msg_done0005", "Its call was undone", { ended: "gone" }),
+const done = (now: number) => [
+  ended("msg_done0001", "Answered by message", { ended: "answered", by: "message" }, { now }),
+  ended("msg_done0002", "Answer still queued", { ended: "answered", by: "message", queued: true }, { now }),
+  ended("msg_done0003", "Answered on its form", { ended: "answered", by: "form" }, { now }),
+  ended("msg_done0004", "Cancelled by the agent", { ended: "cancelled" }, { now }),
+  ended("msg_done0005", "Its call was undone", { ended: "gone" }, { now }),
 ]
+const DONE = done(Date.now())
 
 describe("CP-ocp-125 T2: the history helpers", () => {
   test("a completed row's time says how it ended, when and how long ago; one cancelled by undo has no time", () => {
-    const now = Date.now()
+    const now = new Date(2026, 10, 29, 14, 30).getTime()
+    const recent = done(now)
     const at = (item: AcfUserTasks.Ended) => userTaskClock(item.at!, now)
-    expect(DONE.map((item) => userTaskCompletedLine(item, now))).toEqual([
-      `answered ${at(DONE[0]!)} · 5m ago`,
-      `answer queued ${at(DONE[1]!)} · 5m ago`,
-      `answered on the form ${at(DONE[2]!)} · 5m ago`,
-      `cancelled by the agent ${at(DONE[3]!)} · 5m ago`,
+    expect(recent.map((item) => userTaskCompletedLine(item, now))).toEqual([
+      `answered ${at(recent[0]!)} · 5m ago`,
+      `answer queued ${at(recent[1]!)} · 5m ago`,
+      `answered on the form ${at(recent[2]!)} · 5m ago`,
+      `cancelled by the agent ${at(recent[3]!)} · 5m ago`,
       "cancelled by undo",
     ])
     // A recorded end with no time keeps how it ended.
-    expect(userTaskCompletedLine({ ...DONE[0]!, at: undefined }, now)).toBe("answered")
+    expect(userTaskCompletedLine({ ...recent[0]!, at: undefined }, now)).toBe("answered")
   })
 
   // Sean, Nov 29: "don't make people do math". The clock is the transcript footer's own: its time today; its date and
@@ -2018,27 +2080,35 @@ async function historyApp(options: Options, config: Record<string, unknown> = {}
 }
 
 test("T2: Pending, then Completed; each row its mark and subject, then its time and its session", async () => {
-  const open = task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })
-  const setup = await historyApp({ tasks: [open], recent: DONE })
-  await using app = setup.app
-  await app.waitForFrame((value) => value.includes("Pick a filing deadline"), { maxPasses: 200 })
-  await openList(app)
-  const frame = await app.waitForFrame((value) => value.includes("◇ Its call was undone"), { maxPasses: 300 })
-  const now = Date.now()
-  const rows = frame.split("\n")
-  const at = (text: string) => rows.findIndex((row) => row.includes(text))
-  const pending = rows.findIndex((row) => row.trim() === "Pending")
-  const completed = rows.findIndex((row) => row.trim() === "Completed")
-  expect(pending).toBeGreaterThan(-1)
-  expect(at("◇ Pick a filing deadline")).toBe(pending + 1)
-  expect(rows[pending + 2]!.trim()).toBe(`${userTaskSentLine(open, now)} · Far work`)
-  expect(completed).toBeGreaterThan(pending + 2)
-  for (const item of DONE) {
-    const row = at(`◇ ${item.task.subject}`)
-    expect(row).toBeGreaterThan(completed)
-    expect(rows[row + 1]!.trim()).toBe(`${userTaskCompletedLine(item, now)} · Far work`)
+  const clock = new Date(2026, 10, 29, 14, 30)
+  const now = clock.getTime()
+  setSystemTime(clock)
+  try {
+    const open = task("msg_utask0001", "ses_far", TARGET, "Pick a filing deadline", { title: "Far work" })
+    const recent = done(now)
+    const setup = await historyApp({ tasks: [open], recent })
+    await using app = setup.app
+    await app.waitForFrame((value) => value.includes("Pick a filing deadline"), { maxPasses: 200 })
+    await openList(app)
+    const frame = await app.waitForFrame((value) => value.includes("◇ Its call was undone"), { maxPasses: 300 })
+    const rows = frame.split("\n")
+    const at = (text: string) => rows.findIndex((row) => row.includes(text))
+    const pending = rows.findIndex((row) => row.trim() === "Pending")
+    const completed = rows.findIndex((row) => row.trim() === "Completed")
+    expect(pending).toBeGreaterThan(-1)
+    expect(at("◇ Pick a filing deadline")).toBe(pending + 1)
+    expect(rows[pending + 2]!.trim()).toBe(`${userTaskSentLine(open, now)} · Far work`)
+    expect(completed).toBeGreaterThan(pending + 2)
+    for (const item of recent) {
+      const row = at(`◇ ${item.task.subject}`)
+      expect(row).toBeGreaterThan(completed)
+      expect(rows[row + 1]!.trim()).toBe(`${userTaskCompletedLine(item, now)} · Far work`)
+    }
+    expect(rows[at("◇ Answered by message") + 1]!.trim()).toContain("5m ago")
+    expect(rows[at("◇ Its call was undone") + 1]!.trim()).toBe("cancelled by undo · Far work")
+  } finally {
+    setSystemTime()
   }
-  expect(rows[at("◇ Its call was undone") + 1]!.trim()).toBe("cancelled by undo · Far work")
 })
 
 test("T2: choosing a completed row opens its call with no reply mode; one cancelled by undo says why and opens nothing", async () => {

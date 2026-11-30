@@ -2,6 +2,7 @@ import { beforeEach, expect } from "bun:test"
 import {
   ai,
   AIError,
+  InvalidRequestError,
   LLMClient,
   LLMEvent,
   LanguageModel,
@@ -10,7 +11,7 @@ import {
   TransportError,
   type LLMRequest,
 } from "@opencode/ai/effect"
-import { AnthropicMessages, OpenAIChat } from "@opencode/ai/protocols"
+import { AnthropicMessages, OpenAIChat, OpenAIResponses } from "@opencode/ai/protocols"
 import { Auth } from "@opencode/ai/route"
 import { compileRequest } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -37,7 +38,7 @@ import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Money } from "@opencode/schema/money"
-import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import { testEffect } from "./lib/effect"
 
 let requests: LLMRequest[] = []
@@ -64,6 +65,9 @@ const cost = [
     },
   },
 ]
+const providerRejected = (input: { readonly message: string }) =>
+  new AIError({ reason: new InvalidRequestError(input) })
+
 const successfulTitle = () =>
   Stream.make(
     LLMEvent.textDelta({ id: "title", text: "Generated Title\n" }),
@@ -83,11 +87,11 @@ const successfulTitle = () =>
       reason: { normalized: "stop" },
     }),
   )
-let titleStream: () => Stream.Stream<LLMEvent, AIError> = successfulTitle
+let titleStream: (request: LLMRequest) => Stream.Stream<LLMEvent, AIError> = successfulTitle
 const client = Layer.mock(LLMClient.Service)({
   stream: (request: LLMRequest) => {
     requests.push(request)
-    return titleStream()
+    return titleStream(request)
   },
   generate: () => Effect.die("unused"),
 })
@@ -216,7 +220,7 @@ it.effect("generates a title from the sole user message and renames the session"
     yield* title.generate(sessionID)
 
     expect(requests).toHaveLength(1)
-    expect(requests[0]?.http?.headers).toEqual({
+    expect(requests[0]?.headers).toEqual({
       "x-opencode-session-id": sessionID,
       "x-session-affinity": sessionID,
       "X-Session-Id": sessionID,
@@ -229,6 +233,7 @@ it.effect("generates a title from the sole user message and renames the session"
     expect(requests[0]?.tools).toEqual([])
     expect(requests[0]?.system.map((part) => part.text)).toEqual(["You are a title generator."])
     expect(JSON.stringify(requests[0]?.messages)).toContain("Help me debug the failing build")
+    expect(JSON.stringify(requests[0]?.messages)).not.toContain("Current title:")
     const renamed = yield* store.get(sessionID)
     expect(renamed?.title).toBe("Generated Title")
     expect(renamed?.tokens).toEqual({ input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 2 } })
@@ -236,7 +241,7 @@ it.effect("generates a title from the sole user message and renames the session"
   }),
 )
 
-// The first message of the 2026-10-22 v2 real-provider check, whose Claude title was the model's refusal to use a tool
+// ACF: the first message of the 2026-10-22 v2 real-provider check, whose Claude title was the model's refusal to use a tool
 // ("I can't use tools in this context, and my only job here is to output a thread title..."): the title request sent
 // it unframed, as the request's only user text.
 const INSTRUCTION_FIRST =
@@ -290,12 +295,57 @@ it.effect("frames a regeneration's original request as a conversation to name", 
       [
         {
           type: "text",
+          // ACF: omit #67135's current-title context; a stored title may come from a refused generation.
           text: `Here is the conversation so far:\n\n<conversation>\nOriginal request:\n${INSTRUCTION_FIRST}\n</conversation>\n\nReply with only the title.`,
         },
       ],
     ])
   }),
 )
+
+for (const timing of ["start", "end"] as const)
+  it.effect(`excludes commentary from titles when the response phase arrives at ${timing}`, () =>
+    Effect.gen(function* () {
+      yield* enableTitleAgent
+      const sessionID = Session.ID.make(`ses_title_phase_${timing}`)
+      yield* insertSession(sessionID)
+      yield* prompt(sessionID, "Investigate performance across four hosts without making changes")
+      // Sanitized shape of a live Luna response: both messages are output_text, not reasoning.
+      titleStream = (request) =>
+        Stream.fromIterable([
+          {
+            type: "response.output_item.added",
+            item: { type: "message", id: "commentary", ...(timing === "start" ? { phase: "commentary" } : {}) },
+          },
+          {
+            type: "response.output_text.delta",
+            item_id: "commentary",
+            delta: "We need title only. Need capture investigation four machines performance read-only. Title concise.",
+          },
+          {
+            type: "response.output_item.done",
+            item: { type: "message", id: "commentary", phase: "commentary" },
+          },
+          { type: "response.output_item.added", item: { type: "message", id: "final", phase: "final_answer" } },
+          { type: "response.output_text.delta", item_id: "final", delta: "Read-only performance investigation" },
+          { type: "response.output_item.done", item: { type: "message", id: "final", phase: "final_answer" } },
+          { type: "response.completed", response: { id: "response_title" } },
+        ]).pipe(
+          Stream.map((event) => Schema.decodeUnknownSync(OpenAIResponses.protocol.stream.event)(JSON.stringify(event))),
+          Stream.mapAccumEffect(
+            () => OpenAIResponses.protocol.stream.initial(request),
+            OpenAIResponses.protocol.stream.step,
+          ),
+        )
+
+      const title = yield* SessionTitle.Service
+      yield* title.generate(sessionID)
+
+      const store = yield* SessionStore.Service
+      expect(requests).toHaveLength(1)
+      expect((yield* store.get(sessionID))?.title).toBe("Read-only performance investigation")
+    }),
+  )
 
 it.effect("runs title hooks instead of context hooks", () =>
   Effect.gen(function* () {
@@ -325,7 +375,7 @@ it.effect("runs title hooks instead of context hooks", () =>
     expect(requests).toHaveLength(1)
     expect(requests[0]?.system.map((part) => part.text)).toEqual(["You are a title generator.", "Prefer short titles."])
     expect(JSON.stringify(requests[0]?.messages)).not.toContain("Redact this message")
-    expect(requests[0]?.generation).toEqual(expect.objectContaining({ maxTokens: 32 }))
+    expect(requests[0]?.maxTokens).toBe(32)
     expect(requests[0]?.providerOptions).toEqual({ reasoningEffort: "low" })
   }),
 )
@@ -374,9 +424,7 @@ it.effect("uses a small model from the primary provider", () =>
 it.effect("falls back to the primary model when the small model fails", () =>
   Effect.gen(function* () {
     titleStream = () =>
-      requests.length === 1
-        ? Stream.make(LLMEvent.providerError({ message: "Small model unavailable" }))
-        : successfulTitle()
+      requests.length === 1 ? Stream.fail(providerRejected({ message: "Small model unavailable" })) : successfulTitle()
     selectedSmall = lowSmall
     yield* enableTitleAgent
     const sessionID = Session.ID.make("ses_title_small_fallback")
@@ -416,12 +464,11 @@ const primaryRef = (variant?: string) =>
     id: Model.ID.make("title-model"),
     ...(variant ? { variant: Model.VariantID.make(variant) } : {}),
   })
+// ACF: title fallback re-binds the prompt to the retry model, not the original one.
 it.effect("tagged title text is resolved afresh for the small attempt and primary retry", () =>
   Effect.gen(function* () {
     titleStream = () =>
-      requests.length === 1
-        ? Stream.make(LLMEvent.providerError({ message: "Small model unavailable" }))
-        : successfulTitle()
+      requests.length === 1 ? Stream.fail(providerRejected({ message: "Small model unavailable" })) : successfulTitle()
     selectedSmall = lowSmall
     yield* enableTitleAgent
     const raw = [
@@ -497,7 +544,7 @@ it.effect("uses the primary model at its lowest variant without a small model", 
 it.effect("falls back to the selected primary variant when the lowest variant fails", () =>
   Effect.gen(function* () {
     titleStream = () =>
-      requests.length === 1 ? Stream.make(LLMEvent.providerError({ message: "Variant rejected" })) : successfulTitle()
+      requests.length === 1 ? Stream.fail(providerRejected({ message: "Variant rejected" })) : successfulTitle()
     selectedPrimary = primaryInfo(["low", "high"])
     const result = yield* titleAttempts(
       Session.ID.make("ses_title_primary_fallback"),
@@ -666,6 +713,9 @@ it.effect("regenerates an existing title using the title agent", () =>
     expect(JSON.stringify(requests[0]?.messages)).toContain("Investigate the login failure")
     expect(JSON.stringify(requests[0]?.messages)).toContain("The actual issue is expired OAuth credentials.")
     expect(JSON.stringify(requests[0]?.messages)).toContain("Switch to fixing OAuth token refresh")
+    // ACF: do not replay the stored title as context from #67135.
+    expect(JSON.stringify(requests[0]?.messages)).not.toContain("Original title")
+    expect(JSON.stringify(requests[0]?.messages)).toContain("Reply with only the title.")
     expect(JSON.stringify(requests[0]?.messages)).not.toContain("Private reasoning that should not appear")
     expect((yield* store.get(sessionID))?.title).toBe("Generated Title")
   }),
@@ -693,13 +743,58 @@ it.effect("bounds regeneration context while preserving the original request and
   }),
 )
 
+it.effect("keeps the clipped regeneration context well formed", () =>
+  Effect.gen(function* () {
+    yield* enableTitleAgent
+    const sessionID = Session.ID.make("ses_title_regenerate_emoji")
+    yield* insertSession(sessionID, "Original title")
+    // The leading x puts both cuts, the original request's head and the recent conversation's tail, inside an emoji.
+    yield* prompt(sessionID, `x${"😀".repeat(1_500)}`)
+    yield* prompt(sessionID, `x${"😀".repeat(5_000)}`)
+
+    const title = yield* SessionTitle.Service
+    yield* title.generate(sessionID)
+
+    const content = requests[0]?.messages[0]?.content[0]
+    expect(content?.type).toBe("text")
+    if (content?.type !== "text") return
+    expect(content.text.length).toBeLessThanOrEqual(8_000)
+    expect(content.text.length).toBeGreaterThan(7_900)
+    expect(content.text.isWellFormed()).toBe(true)
+  }),
+)
+
+for (const [prefix, stored] of [
+  [95, `${"a".repeat(95)}😀...`],
+  [96, `${"a".repeat(96)}...`],
+] as const)
+  it.effect(`clips a long generated title without splitting an emoji after ${prefix} letters`, () =>
+    Effect.gen(function* () {
+      yield* enableTitleAgent
+      titleStream = () =>
+        Stream.make(
+          LLMEvent.textDelta({ id: "title", text: `${"a".repeat(prefix)}😀${"b".repeat(20)}` }),
+          LLMEvent.finish({ reason: { normalized: "stop" } }),
+        )
+      const sessionID = Session.ID.make(`ses_title_emoji_${prefix}`)
+      yield* insertSession(sessionID)
+      yield* prompt(sessionID, "Name this session")
+
+      const title = yield* SessionTitle.Service
+      yield* title.generate(sessionID)
+
+      const store = yield* SessionStore.Service
+      expect((yield* store.get(sessionID))?.title).toBe(stored)
+    }),
+  )
+
 it.effect("preserves the existing title when regeneration fails", () =>
   Effect.gen(function* () {
     yield* enableTitleAgent
     const sessionID = Session.ID.make("ses_title_regenerate_failure")
     yield* insertSession(sessionID, "Original title")
     yield* prompt(sessionID, "Fail to regenerate this title")
-    titleStream = () => Stream.make(LLMEvent.providerError({ message: "Provider unavailable" }))
+    titleStream = () => Stream.fail(providerRejected({ message: "Provider unavailable" }))
 
     const title = yield* SessionTitle.Service
     yield* title.generate(sessionID)
@@ -717,7 +812,7 @@ it.effect("retries after a failed title request", () =>
     yield* insertSession(sessionID)
     yield* prompt(sessionID, "Retry this title")
     const title = yield* SessionTitle.Service
-    titleStream = () => Stream.make(LLMEvent.providerError({ message: "Provider unavailable" }))
+    titleStream = () => Stream.fail(providerRejected({ message: "Provider unavailable" }))
 
     yield* title.generate(sessionID)
     titleStream = successfulTitle

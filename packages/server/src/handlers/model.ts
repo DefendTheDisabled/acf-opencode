@@ -10,6 +10,7 @@ export const ModelHandler = HttpApiBuilder.group(Api, "server.model", (handlers)
       .handle(
         "model.list",
         Effect.fn(function* (ctx) {
+          // ACF: models are plugin-registered; wait for the Location's plugins (location.ts awaitPlugins).
           yield* awaitPlugins
           const models = yield* Model.Service
           return yield* response(models.available(ctx.query.types))
@@ -18,6 +19,7 @@ export const ModelHandler = HttpApiBuilder.group(Api, "server.model", (handlers)
       .handle(
         "model.default",
         Effect.fn(function* () {
+          // ACF: as model.list.
           yield* awaitPlugins
           const models = yield* Model.Service
           return yield* response(models.default())

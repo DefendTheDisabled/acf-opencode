@@ -1,10 +1,9 @@
 /**
- * The cell of a Markdown table under a point, for path clicks. Written against OpenTUI 0.8.0, which draws a table as
+ * ACF V2-90: the cell of a Markdown table under a point, for path clicks. OpenTUI 0.9.9 draws a table as
  * one TextTableRenderable whose cells are separate text buffers and offers no public way to find the cell under a
  * point. This reads three members that are private there: `getCellAtLocalPosition`, `_cells` and `_layout`. A cell's
- * text is drawn at `columnOffsets[col] + 1 + cellPaddingX`, `rowOffsets[row] + 1 + cellPaddingY`
- * (TextTableRenderable.drawCellRange). If a later OpenTUI changes these members, the click does nothing: this returns
- * nothing or a position no text is at, and neither this nor clickedText's mapping of its result throws.
+ * view starts at `columnOffsets[col] + 1 + cellPaddingX`, `rowOffsets[row] + 1 + cellPaddingY` (drawCells).
+ * The view then aligns each visual line within that column. Fail closed on an unrecognized layout or view.
  * test/ui/table-cell.test.tsx fails when they change.
  */
 import { TextTableRenderable, type LineInfo } from "@opentui/core"
@@ -12,7 +11,7 @@ import { TextTableRenderable, type LineInfo } from "@opentui/core"
 interface Internals {
   getCellAtLocalPosition: (x: number, y: number) => { rowIdx: number; colIdx: number } | null
   _cells: ({ textBuffer: { getTabWidth(): number }; textBufferView: { lineInfo: LineInfo; getPlainText(): string } } | undefined)[][]
-  _layout: { columnOffsets: number[]; rowOffsets: number[] }
+  _layout: { columnOffsets: number[]; rowOffsets: number[]; columnWidths: number[] }
 }
 
 export interface CellText {
@@ -36,19 +35,35 @@ export function tableCellAt(target: unknown, x: number, y: number): CellText | u
     const view = cell.textBufferView
     const buffer = cell.textBuffer
     const info = view.lineInfo
-    const result = {
+    const rowStart = table._layout.rowOffsets[hit.rowIdx]
+    const colStart = table._layout.columnOffsets[hit.colIdx]
+    const width = table._layout.columnWidths[hit.colIdx]
+    if (rowStart === undefined || colStart === undefined || width === undefined) return
+    if (![rowStart, colStart, width].every(Number.isInteger)) return
+    const row = y - target.y - (rowStart + 1 + target.cellPaddingY)
+    const col = x - target.x - (colStart + 1 + target.cellPaddingX)
+    if (!Number.isInteger(row) || !Number.isInteger(col) || row < 0 || col < 0) return
+    if (
+      ![info.lineStartCols, info.lineWidthCols, info.lineWraps].every(
+        (list) => Array.isArray(list) && list.every(Number.isInteger),
+      )
+    ) return
+    const lineWidth = info.lineWidthCols[row]
+    if (lineWidth === undefined) return
+    const contentWidth = Math.max(1, width - 2 * target.cellPaddingX)
+    if (col >= contentWidth) return
+    const alignment = target.columnAlignments[hit.colIdx] ?? "left"
+    if (alignment !== "left" && alignment !== "center" && alignment !== "right") return
+    // OpenTUI 0.9.9's native alignmentPadCols uses the viewport width minus this visual line's own width.
+    const spare = Math.max(0, contentWidth - lineWidth)
+    const pad = alignment === "right" ? spare : alignment === "center" ? Math.floor(spare / 2) : 0
+    return {
       info,
       text: () => view.getPlainText(),
       tab: () => buffer.getTabWidth(),
-      row: y - target.y - (table._layout.rowOffsets[hit.rowIdx]! + 1 + target.cellPaddingY),
-      col: x - target.x - (table._layout.columnOffsets[hit.colIdx]! + 1 + target.cellPaddingX),
+      row,
+      col: col - pad,
     }
-    // Numbers of another type would not throw, but could point the click at other text.
-    const valid =
-      Number.isInteger(result.row) &&
-      Number.isInteger(result.col) &&
-      [info.lineStartCols, info.lineWidthCols, info.lineWraps].every((list) => Array.isArray(list) && list.every(Number.isInteger))
-    return valid ? result : undefined
   } catch {
     return
   }

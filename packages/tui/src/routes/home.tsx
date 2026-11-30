@@ -20,7 +20,6 @@ import { pendingAsks, useOpenPendingForm, usePendingForms } from "./session/pend
 import { useConfig } from "../config"
 import { AcfOrigin } from "@opencode/schema/acf-origin"
 
-let once = false
 const placeholder = {
   normal: ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"],
   shell: ["ls -la", "git status", "pwd"],
@@ -69,13 +68,11 @@ export function Home() {
 
   // Track only the route location and (when absent) the default location; location.set
   // reads other signals internally and tracking them would re-assert the route location
-  // after the user overrides it with /cd.
+  // after the user overrides it with /cd. Copy the fields: navigating Home to Home reconciles
+  // the route's location object in place, so tracking the object alone misses the change.
   createEffect(() => {
-    const target = currentLocation()
-    // ACF: read the fields, as a copy: the route store updates a location in place (one /cd after another), which
-    // reading the object alone would miss.
-    const fields = { directory: target.directory, workspaceID: target.workspaceID }
-    untrack(() => location.set(fields))
+    const target = { ...currentLocation() }
+    untrack(() => location.set(target))
   })
 
   onMount(() => {
@@ -85,9 +82,10 @@ export function Home() {
   const bind = (r: PromptRef | undefined) => {
     setRef(r)
     promptRef.set(r)
-    if (once || !r || route.prompt || !args.prompt || !args.launchHome()) return
-    r.set({ text: args.prompt, files: [], agents: [], pasted: [] })
-    once = true
+    if (!r || route.prompt) return
+    const text = args.takeHomeLaunchPrompt()
+    if (!text) return
+    r.set({ text, files: [], agents: [], pasted: [] })
     setGiven(true)
   }
 

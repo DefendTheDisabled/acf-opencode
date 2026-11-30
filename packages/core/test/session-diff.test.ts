@@ -2,7 +2,7 @@ import { $ } from "bun"
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Effect, Layer, LayerMap, Schema } from "effect"
+import { Effect, Layer, Schema } from "effect"
 import { eq, sql } from "drizzle-orm"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
@@ -33,7 +33,7 @@ import { testEffect } from "./lib/effect"
 
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionProjector.node, Session.node, LocationServiceMap.node]),
+    LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, Session.node, LocationServiceMap.node]),
     [Global.node.replace(tempGlobalLayer), SessionExecution.node.replace(SessionExecution.noopLayer), offlineModels],
   ),
 )
@@ -243,7 +243,7 @@ describe("Session.diff", () => {
           yield* Effect.gen(function* () {
             const snapshot = yield* Snapshot.Service
             const calls: string[] = []
-            const scoped = yield* LayerMap.make((ref: typeof session.location) =>
+            const scoped = yield* LocationServiceMap.make((ref: typeof session.location) =>
               Layer.mergeAll(
                 locations.get(ref),
                 Layer.succeed(Snapshot.Service, {
@@ -469,7 +469,7 @@ describe("Session.diff", () => {
           const failure = new Snapshot.Error({ operation: "capture", code: "prepare", message: "Live capture failed" })
           const calls: string[] = []
           // Keep the actual Location services; replace only Snapshot's two observed operations.
-          const failing = yield* LayerMap.make((ref: typeof session.location) =>
+          const failing = yield* LocationServiceMap.make((ref: typeof session.location) =>
             Layer.mergeAll(
               locations.get(ref),
               Layer.succeed(Snapshot.Service, {
@@ -483,7 +483,7 @@ describe("Session.diff", () => {
             failure,
           )
           expect(calls).toEqual(["capture"])
-          const unavailable = yield* LayerMap.make((ref: typeof session.location) =>
+          const unavailable = yield* LocationServiceMap.make((ref: typeof session.location) =>
             Layer.mergeAll(
               locations.get(ref),
               Layer.succeed(Snapshot.Service, {

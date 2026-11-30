@@ -3,6 +3,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { Effect, Exit, Scope } from "effect"
 import { Agent } from "@opencode/core/agent"
+import { Automation } from "@opencode/core/automation"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -38,6 +39,7 @@ const it = testEffect(
     // PluginHost.make needs the host's GLOBAL services as well as the target Location's exported graph.
     LayerNode.group([
       Database.node,
+      Automation.node,
       Bus.node,
       KV.node,
       InstructionEntry.node,
@@ -141,7 +143,7 @@ for (const example of examples)
         yield* plugins.awaitActivation
         const agents = yield* Agent.Service
         const host = PluginHost.activation(
-          yield* PluginHost.make(plugins),
+          yield* PluginHost.make(plugins, "test"),
           {
             pluginID: "icm-profile-proof",
             kv: yield* KV.Service,
@@ -225,7 +227,7 @@ for (const example of examples)
           })
           // Bypass the request's discovery result with an intentionally permissive snapshot. The executor must still
           // check the ISSUING model, not the session's later selection, before its first effect.
-          const forced = yield* tools.snapshot([allow])
+          const forced = yield* tools.snapshot(Permission.Policy.fromRules([allow]))
           const before = effects.count
           const result = yield* forced
             .execute({

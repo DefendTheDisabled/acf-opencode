@@ -2,7 +2,7 @@ import { InterlinkWindow } from "@opencode/core/acf/interlink/window"
 import { AcfInterlink } from "@opencode/core/acf/interlink/service"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
-import { ConflictError, InvalidRequestError } from "@opencode/protocol/errors"
+import { ConflictError, InvalidRequestError, UnknownError } from "@opencode/protocol/errors"
 import { HttpApiBuilder } from "effect/http-api"
 import { Effect } from "effect"
 import { Api } from "../api"
@@ -77,6 +77,11 @@ export const InterlinkHandler = HttpApiBuilder.group(Api, "server.interlink", (h
                 ),
                 Effect.catchTag("Session.SkillNotFoundError", (error) =>
                   Effect.fail(new InvalidRequestError({ message: `Skill not found: ${error.skill}`, field: "skills" })),
+                ),
+                // Upstream's Skill.LoadError (a named skill that cannot be read) is session.prompt's 502, which this
+                // route does not declare; it answers the 500 an unmapped failure got, with the reason.
+                Effect.catchTag("Skill.LoadError", (error) =>
+                  Effect.fail(new UnknownError({ message: `Skill ${error.skill} could not be loaded: ${error.message}` })),
                 ),
                 locationErrors,
               )

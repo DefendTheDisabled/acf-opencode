@@ -42,7 +42,13 @@ const model = SessionRunnerModel.resolved(
 )
 const layer = makePluginRunnerTestLayer([
   SessionRunnerModel.node.replace(
-    Layer.succeed(SessionRunnerModel.Service, SessionRunnerModel.Service.of({ resolve: () => Effect.succeed(model) })),
+    Layer.succeed(
+      SessionRunnerModel.Service,
+      SessionRunnerModel.Service.of({
+        select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+        resolve: () => Effect.succeed(model),
+      }),
+    ),
   ),
 ])
 const it = testEffect(layer)
@@ -268,7 +274,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const f = yield* setup()
-      expect("context" in (yield* PluginHost.make(f.plugins))).toBe(false)
+      expect("context" in (yield* PluginHost.make(f.plugins, "test"))).toBe(false)
       const domains: ContextDomain[] = []
       yield* f.plugins.activate([
         {

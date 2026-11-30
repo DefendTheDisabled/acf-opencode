@@ -1,15 +1,17 @@
 export * as Permission from "./permission.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Cause, Clock, Context, Deferred, Effect, Layer, Schema } from "effect"
+import { isRecord } from "@opencode/util/record"
+import { Cause, Clock, Context, Deferred, Effect, Layer, Schema, Scope } from "effect"
 import { Permission } from "@opencode/schema/permission"
+import type { Tool } from "@opencode/schema/tool"
 import { Bus } from "./bus.js"
 import { Location } from "./location.js"
 import { Agent } from "./agent.js"
 import { SessionErrors } from "./session/error.js"
 import { SessionSchema } from "./session/schema.js"
 import { SessionStore } from "./session/store.js"
-import { Wildcard } from "./util/wildcard.js"
+import { PermissionPolicy } from "./permission/policy.js"
 import { PermissionSaved } from "./permission/saved.js"
 import { PermissionTemporary } from "./permission/temporary.js"
 import { PluginHooks } from "./plugin/hooks.js"
@@ -19,6 +21,7 @@ import { ProfileAgent } from "./acf/profiles/agent.js"
 import { ProfileIdentity } from "./acf/profiles/identity.js"
 import { SessionMessage } from "@opencode/schema/session-message"
 
+export * as Policy from "./permission/policy.js"
 const PermissionEffect = Permission.Effect
 export { PermissionEffect as Effect }
 export { Rule, Ruleset } from "@opencode/schema/permission"
@@ -41,8 +44,16 @@ export interface AssertInput extends Omit<Request, "id" | "message"> {
   readonly agent?: Agent.ID
 }
 
+/** The requester fields of a permission request made by a tool call. */
+export const invocation = (context: Pick<Tool.Context, "sessionID" | "agent" | "messageID" | "id">) => ({
+  sessionID: context.sessionID,
+  agent: context.agent,
+  source: { type: "tool" as const, messageID: context.messageID, id: context.id },
+})
+
 export interface ReplyInput {
   readonly requestID: ID
+  // ACF: CP-ocp-107 (V2-65). A reply can also be "session": allow until the server restarts, for the conversation.
   readonly reply: Permission.Decision
   readonly message?: string
 }
@@ -72,10 +83,12 @@ export class CorrectedError extends Schema.TaggedError<CorrectedError>()("Permis
   }
 }
 
+// ACF: CP-ocp-061 (V2-16). An unanswered request that expired, for the agent to petition with request_access.
 export class NoReplyError extends Schema.TaggedError<NoReplyError>()("Permission.NoReplyError", {
   message: Schema.String,
 }) {}
 
+// ACF: CP-ocp-102. A reply whose publication or save failed; the operation is retried and checked again.
 export class ResponseError extends Schema.TaggedError<ResponseError>()("Permission.ResponseError", {}) {
   override get message() {
     return "The permission response could not be completed. Retry the original operation; permissions will be checked again."
@@ -97,6 +110,7 @@ export class NotFoundError extends Schema.TaggedError<NotFoundError>()("Permissi
   requestID: ID,
 }) {}
 
+// ACF: CP-ocp-107. A "session" reply needs a reusable scope and a conversation to hold it.
 export class InvalidDecisionError extends Schema.TaggedError<InvalidDecisionError>()(
   "Permission.InvalidDecisionError",
   {
@@ -107,7 +121,10 @@ export class InvalidDecisionError extends Schema.TaggedError<InvalidDecisionErro
 
 export type Error = BlockedError | CorrectedError
 
-/** Core-generated shell pattern provenance; request/save strings remain the full unmodified expression. */
+export { ignoresCase, pathActions } from "./permission/policy.js"
+
+// ACF: CP-ocp-062 DD-1. Core-generated shell pattern provenance; request/save strings remain the full unmodified
+// expression.
 export const PATTERNS = "opencode.pathPatterns"
 export const PREFIXES = "opencode.pathPrefixes"
 const patternResources = Schema.Array(Schema.String)
@@ -131,19 +148,27 @@ export function pattern(metadata: Request["metadata"], resource: string) {
   return patterns(metadata).includes(resource) ? offset(resource, prefixes(metadata)[resource]) : undefined
 }
 
-export function scoped(input: Pick<AssertInput, "action" | "metadata">) {
+// ACF: CP-ocp-062 DD-1 / ISC 5344. Each resource's declared-pattern prefix, which Allow rules match through
+// Wildcard.match's conservative projection (PermissionPolicy.evaluate's `query`).
+function query(input: Pick<AssertInput, "action" | "metadata">) {
   const external = input.action === "external_directory"
   const selected = external ? patterns(input.metadata) : []
   const literal = prefixes(input.metadata)
   // An ordinary read, edit, cwd or literal shell approval carries no hint and asks for its folder as `dir/*`.
   // That final star is the folder, not one filename character: a narrow `?` Allow must not approve it.
-  const query = (resource: string) =>
+  return (resource: string) =>
     selected.includes(resource)
       ? offset(resource, literal[resource])
       : external && /[\\/]\*$/.test(resource)
         ? resource.length - 1
         : undefined
-  return (resource: string, rules: Permission.Ruleset) => evaluateRule(input.action, resource, rules, query(resource))
+}
+
+/** ACF: evaluates a request's resources against flat rules the way the permission service does. */
+export function scoped(input: Pick<AssertInput, "action" | "metadata">) {
+  const prefix = query(input)
+  return (resource: string, rules: Permission.Ruleset) =>
+    PermissionPolicy.evaluate(PermissionPolicy.fromRules(rules), input.action, resource, prefix(resource))
 }
 
 /**
@@ -163,21 +188,12 @@ export function site(url: string) {
 }
 
 export function evaluate(action: string, resource: string, ...rulesets: Permission.Ruleset[]): Permission.Rule {
-  return evaluateRule(action, resource, rulesets.flat())
+  return PermissionPolicy.evaluate(PermissionPolicy.fromRules(...rulesets), action, resource)
 }
 
-function evaluateRule(action: string, resource: string, rules: Permission.Ruleset, query?: number): Permission.Rule {
-  return (
-    rules.findLast(
-      (rule) =>
-        Wildcard.match(action, rule.action) &&
-        Wildcard.match(resource, rule.resource, query !== undefined && rule.effect === "allow", query),
-    ) ?? {
-      action,
-      resource: "*",
-      effect: "ask",
-    }
-  )
+/** True when every resource for `action` is denied; trailing narrow denies preserve a blanket deny while any `allow` or `ask` keeps the action reachable. */
+export function isActionDenied(action: string, ...rulesets: Permission.Ruleset[]): boolean {
+  return PermissionPolicy.isActionDenied(PermissionPolicy.fromRules(...rulesets), action)
 }
 
 export function merge(...rulesets: Permission.Ruleset[]): Permission.Ruleset {
@@ -193,6 +209,7 @@ export interface Interface {
   /** True only when the rules already allow the request; never asks the user. */
   readonly allows: (input: AssertInput) => Effect.Effect<boolean, SessionErrors.NotFoundError>
   readonly reply: (input: ReplyInput) => Effect.Effect<void, NotFoundError | InvalidDecisionError>
+  // ACF: CP-ocp-107. Approvals held until the server restarts, for a root conversation and its subagents.
   readonly temporary: {
     readonly list: (
       sessionID: SessionSchema.ID,
@@ -205,6 +222,11 @@ export interface Interface {
   readonly get: (id: ID) => Effect.Effect<Request | undefined>
   readonly forSession: (sessionID: SessionSchema.ID) => Effect.Effect<ReadonlyArray<Request>>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
+  /**
+   * Marks `call` as made by `parent`, such as a call inside a Code Mode program. It has an ID of its own but no row,
+   * so until the scope closes, requests naming it as their source show on `parent`'s row.
+   */
+  readonly nested: (call: Tool.CallID, parent: Tool.CallID) => Effect.Effect<void, never, Scope.Scope>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Permission") {}
@@ -266,6 +288,7 @@ const layer = Layer.effect(
     const approvals = yield* PermissionTemporary.Service
     const hooks = yield* PluginHooks.Service
     const pending = new Map<ID, Pending>()
+    const parents = new Map<string, Tool.CallID>()
     const grants = approvals.at(location)
     let closed = false
 
@@ -323,8 +346,22 @@ const layer = Layer.effect(
     }).pipe(Effect.uninterruptible)
     yield* Effect.addFinalizer(() => close)
 
-    const wait = (item: Pending, rules: Permission.Ruleset): Wait => ({
-      request: item.request,
+    const nested: Interface["nested"] = (call, parent) =>
+      Effect.acquireRelease(
+        // A call nested in a nested call shows on the row the outer one shows on.
+        Effect.sync(() => void parents.set(call, parents.get(parent) ?? parent)),
+        () => Effect.sync(() => void parents.delete(call)),
+      )
+
+    function row(source: AssertInput["source"]) {
+      const parent = source && parents.get(source.id)
+      return parent ? { ...source, id: parent } : source
+    }
+
+    // ACF: CP-ocp-061 with upstream #66919. The wait hook binds a petition to the call that asserted, so it gets that
+    // call's own source; a nested call's public row (request()) shows the outer call instead.
+    const wait = (item: Pending, rules: Permission.Ruleset, source: AssertInput["source"]): Wait => ({
+      request: source === item.request.source ? item.request : { ...item.request, source },
       rules,
       wait: Deferred.await(item.deferred),
       interrupt: Effect.void,
@@ -400,6 +437,8 @@ const layer = Layer.effect(
           Effect.onError(() => finish(item, { type: "failed" }, new ResponseError())),
         )
 
+    // Saved ("Always") and, in ACF, restart-scoped approvals: allow rules that settle what would otherwise ask
+    // (PermissionPolicy.fallback); they never undo a configured deny or allow.
     const savedRules = Effect.fnUntraced(function* () {
       return (yield* saved.list({ projectID: location.project.id })).map(
         (item): Permission.Rule => ({
@@ -410,6 +449,8 @@ const layer = Layer.effect(
       )
     })
 
+    // ACF: CP-ocp-102. A role-profile agent's rules for actions that depend on the model are those of the model that
+    // issued the call, from validated evidence; without it the request is denied with the reason.
     const configured = Effect.fnUntraced(function* (
       input: AssertInput,
       prior?: { readonly issuing?: Pending["issuing"] },
@@ -450,33 +491,12 @@ const layer = Layer.effect(
       return { rules: ProfileAgent.permissions(agent, evidence.model, session.permissions), issuing: evidence }
     })
 
-    function relevant(input: AssertInput, rules: Permission.Ruleset) {
-      return rules.filter((rule) => Wildcard.match(input.action, rule.action))
-    }
-
-    const evaluateInput = Effect.fnUntraced(function* (
-      input: AssertInput,
-      prior?: { readonly issuing?: Pending["issuing"] },
-    ) {
-      const selected = yield* configured(input, prior)
-      const rules = selected.rules
-      if ("message" in selected && selected.message)
-        return { effect: "deny" as const, message: selected.message, rules }
-      const rule = scoped(input)
-      if (input.resources.some((resource) => rule(resource, rules).effect === "deny"))
-        return {
-          effect: "deny" as const,
-          rules,
-          ...("issuing" in selected && selected.issuing ? { issuing: selected.issuing } : {}),
-        }
-      const issuing = "issuing" in selected && selected.issuing ? { issuing: selected.issuing } : {}
+    // Saved approvals, then the session's restart-scoped ones (CP-ocp-107); allow rules that settle asks.
+    const settling = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
       const transient = grants.has()
-        ? yield* temporary
-            .list(input.sessionID)
-            .pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed([])))
+        ? yield* temporary.list(sessionID).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed([])))
         : []
-      const all = [
-        ...rules,
+      return [
         ...(yield* savedRules()),
         ...transient.map(
           (grant): Permission.Rule => ({
@@ -486,26 +506,53 @@ const layer = Layer.effect(
           }),
         ),
       ]
-      const effects = input.resources.map((resource) => rule(resource, all).effect)
-      const effect: Permission.Effect = effects.includes("ask") ? "ask" : "allow"
+    })
+
+    // `policy` decides; `rules` is the same decision's flat ruleset (configured, then saved, then restart-scoped), which
+    // ACF's grant and wait hooks read (CP-ocp-061, CP-ocp-107).
+    const evaluateInput = Effect.fnUntraced(function* (
+      input: AssertInput,
+      prior?: { readonly issuing?: Pending["issuing"] },
+    ) {
+      const selected = yield* configured(input, prior)
+      const rules = selected.rules
+      const base = PermissionPolicy.fromRules(rules)
+      if ("message" in selected && selected.message)
+        return { effect: "deny" as const, message: selected.message, policy: base, rules }
+      const issuing = "issuing" in selected && selected.issuing ? { issuing: selected.issuing } : {}
+      // ACF: CP-ocp-062 DD-1 / ISC 5344 declared-pattern matching applies to every evaluation of this request.
+      const prefix = query(input)
+      if (PermissionPolicy.evaluateAll(base, input.action, input.resources, prefix) === "deny")
+        return { effect: "deny" as const, policy: base, rules, ...issuing }
+      const approved = yield* settling(input.sessionID)
+      const all = [...rules, ...approved]
+      const effective = PermissionPolicy.fallback(base, PermissionPolicy.fromRules(approved))
+      const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources, prefix)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
         agent: input.agent,
         action: input.action,
         resources: input.resources,
         metadata: input.metadata,
-        source: input.source,
+        source: row(input.source),
         effect,
       })
       const unattended = yield* Unattended
       if (event.effect !== "ask" || unattended === undefined)
-        return { effect: event.effect, message: event.message, rules: all, ...issuing }
-      const settled = [...all, ...unattended]
-      const allowed = input.resources.every((resource) => rule(resource, settled).effect === "allow")
-      if (allowed) return { effect: "allow" as const, rules: all, ...issuing }
+        return { effect: event.effect, message: event.message, policy: effective, rules: all, ...issuing }
+      // When an evaluate hook downgraded `allow` to `ask`, unattended rules must explicitly allow the request
+      // rather than inheriting the pre-hook `allow` from `effective`.
+      const settled =
+        effect === "ask" ? PermissionPolicy.override(effective, unattended) : PermissionPolicy.fromRules(unattended)
+      if (
+        (effect === "ask" || input.resources.length > 0) &&
+        PermissionPolicy.evaluateAll(settled, input.action, input.resources, prefix) === "allow"
+      )
+        return { effect: "allow" as const, policy: effective, rules: all, ...issuing }
       return {
         effect: "deny" as const,
         message: `Permission ${input.action} needs approval, and nobody is present to give it`,
+        policy: effective,
         rules: all,
         ...issuing,
       }
@@ -518,12 +565,8 @@ const layer = Layer.effect(
         action: input.action,
         resources: input.resources,
         save: input.save,
-        // Tools copy optional inputs straight into metadata; undefined values are not JSON and would
-        // fail the HttpApi response encoder when clients list pending requests.
-        metadata:
-          input.metadata &&
-          Object.fromEntries(Object.entries(input.metadata).filter(([, value]) => value !== undefined)),
-        source: input.source,
+        metadata: input.metadata && withoutUndefined(input.metadata),
+        source: row(input.source),
         message,
       }
     }
@@ -564,6 +607,7 @@ const layer = Layer.effect(
       Effect.gen(function* () {
         if (closed) return yield* Effect.die(new DeclinedError())
         const result = yield* evaluateInput(input)
+        // ACF: CP-ocp-061. A one-use petition grant can settle the ask (acf/permission/plugin.ts).
         const grant =
           result.effect === "ask"
             ? yield* hooks.trigger("permission", "grant", { input, rules: result.rules, effect: "ask" })
@@ -573,7 +617,7 @@ const layer = Layer.effect(
           Effect.gen(function* () {
             if (effect === "deny") {
               return yield* new BlockedError({
-                rules: relevant(input, result.rules),
+                rules: PermissionPolicy.relevant(result.policy, input.action),
                 permission: input.action,
                 resources: input.resources,
                 reason: result.message,
@@ -585,7 +629,7 @@ const layer = Layer.effect(
               input.agent,
               "issuing" in result ? result.issuing : undefined,
             )
-            const event = wait(item, result.rules)
+            const event = wait(item, result.rules, input.source)
             return yield* Effect.gen(function* () {
               // Install settlement observation even if cancellation arrived while Asked was being published.
               yield* hooks.trigger("permission", "wait", event)
@@ -618,7 +662,7 @@ const layer = Layer.effect(
       const result = yield* evaluateInput(input)
       if (result.effect !== "deny") return
       return yield* new BlockedError({
-        rules: relevant(input, result.rules),
+        rules: PermissionPolicy.relevant(result.policy, input.action),
         permission: input.action,
         resources: input.resources,
         reason: result.message,
@@ -629,6 +673,7 @@ const layer = Layer.effect(
       if (closed) return false
       return (yield* evaluateInput(input)).effect === "allow"
     })
+
 
     const reply = Effect.fn("Permission.reply")((input: ReplyInput) =>
       Effect.uninterruptible(
@@ -661,6 +706,8 @@ const layer = Layer.effect(
 
           if (input.reply === "reject") {
             for (const item of pending.values()) {
+              // ACF: CP-ocp-061 (V2-16). A human Reject declines the session's whole waiting batch, every step's;
+              // upstream v2.4.3 (#64343) limits it to one step. Expiry settles only its own entry (wait.expire).
               if (item.request.sessionID !== existing.request.sessionID) continue
               if (!claim(item)) continue
               // Feedback applies to the whole batch, so parallel asks don't end the step.
@@ -702,9 +749,31 @@ const layer = Layer.effect(
       return Array.from(pending.values(), (item) => item.request).filter((request) => request.sessionID === sessionID)
     })
 
-    return Service.of({ ask, assert, assertNotDenied, allows, reply, get, forSession, list, close, temporary })
+    return Service.of({
+      ask,
+      assert,
+      assertNotDenied,
+      allows,
+      reply,
+      get,
+      forSession,
+      list,
+      nested,
+      close,
+      temporary,
+    })
   }),
 )
+
+// Tools copy optional inputs straight into metadata, nested objects included; undefined values are not JSON
+// and would fail the HttpApi response encoder when clients list pending requests.
+function withoutUndefined(record: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(record)
+      .filter(([, value]) => value !== undefined)
+      .map(([key, value]) => [key, isRecord(value) ? withoutUndefined(value) : value]),
+  )
+}
 
 export const node = makeLocationNode({
   service: Service,

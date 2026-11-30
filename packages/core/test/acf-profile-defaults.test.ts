@@ -95,13 +95,15 @@ for (const enabled of [false, true])
               Model.Info.default(Provider.ID.make("anthropic"), Model.ID.make("m")),
               Model.Info.default(Provider.ID.make("anthropic"), Model.ID.make("n")),
             ])
-          expect((yield* runner.resolve(session, available)).ref).toEqual(Model.Ref.parse("anthropic/m#high"))
+          expect((yield* runner.resolve(session, available, { kind: "primary", agent: actor })).ref).toEqual(
+            Model.Ref.parse("anthropic/m#high"),
+          )
           for (const ref of [
             Model.Ref.parse("anthropic/m#low"),
             Model.Ref.parse("anthropic/m"),
             Model.Ref.parse("anthropic/n"),
           ]) {
-            const resolved = yield* runner.resolve({ ...session, model: ref }, available)
+            const resolved = yield* runner.resolve({ ...session, model: ref }, available, { kind: "primary", agent: actor })
             expect(resolved.ref).toEqual(ref)
           }
           // This tests Core's native default/reference forwarding, not provider SDK or effort availability.

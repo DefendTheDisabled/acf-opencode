@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test"
-import type { SessionInfo, SessionMessageAssistantTool, ShellInfo } from "@opencode/client/promise"
-import { createRoot } from "solid-js"
+import type { JobInfo, SessionInfo, SessionMessageAssistantTool, ShellInfo } from "@opencode/client/promise"
+import { createRoot, createSignal } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createSessionBackground } from "@/session/requests/background"
+import { createSteerBackground } from "@/session/requests/steer-background"
 
 const tool = (
   id: string,
   name: string,
-  metadata: Record<string, string>,
+  metadata: Record<string, string | boolean>,
   input: Record<string, string> = {},
   status: "completed" | "running" = "completed",
   time: SessionMessageAssistantTool["time"] = { created: 0 },
@@ -62,6 +63,44 @@ const notification = (id: string, metadata: Record<string, string>) => ({
 })
 
 describe("createSessionBackground", () => {
+  // A history page shifts every message's index; the messages already loaded did not change.
+  test("reads only the messages of a history page that lands", () => {
+    createRoot((dispose) => {
+      const reads: Record<string, number> = {}
+
+      const message = (id: string) => {
+        const content = [tool(`${id}-part`, "subagent", { sessionID: id }, { description: `${id} call` })]
+
+        return {
+          ...assistant(id, content, 1),
+          get content() {
+            reads[id] = (reads[id] ?? 0) + 1
+
+            return content
+          },
+        }
+      }
+
+      const [messages, setMessages] = createSignal([message("later"), message("latest")])
+
+      const background = createSessionBackground({
+        sessionID: () => "root",
+        messages,
+        sessions: () => [session("older", "root", 1), session("later", "root", 2), session("latest", "root", 3)],
+        status: () => "running",
+        shells: () => [],
+      })
+
+      expect(background.tasks().map((task) => task.label)).toEqual(["older", "later call", "latest call"])
+      const before = { ...reads }
+      setMessages((loaded) => [message("older"), ...loaded])
+      expect(background.tasks().map((task) => task.label)).toEqual(["older call", "later call", "latest call"])
+      expect(reads).toEqual({ ...before, older: reads.older })
+      expect(reads.older).toBeGreaterThan(0)
+      dispose()
+    })
+  })
+
   test("counts a subagent from its session status, whatever its call or completion notices say", () => {
     createRoot((dispose) => {
       const [store, setStore] = createStore<{ status: Record<string, "idle" | "running"> }>({
@@ -83,7 +122,7 @@ describe("createSessionBackground", () => {
           // History alone no longer counts a shell either.
           assistant("shell-launch", [tool("shell-part", "shell", { status: "running", shellID: "gone" })]),
         ],
-        sessions: () => [session("stuck"), session("noticed")],
+        sessions: () => [session("stuck", "root", 1), session("noticed", "root", 2)],
         status: (id) => store.status[id] ?? "idle",
         shells: () => [],
       })
@@ -93,7 +132,6 @@ describe("createSessionBackground", () => {
       expect(background.tasks().map((task) => task.id)).toEqual(["stuck", "noticed"])
       setStore("status", { stuck: "idle", noticed: "idle" })
       expect(background.tasks()).toEqual([])
-      expect(background.subagents()).toEqual([])
       dispose()
     })
   })
@@ -103,21 +141,63 @@ describe("createSessionBackground", () => {
       const background = createSessionBackground({
         sessionID: () => "root",
         messages: () => [],
-        sessions: () => [
-          session("child"),
-          session("grandchild", "child"),
-          session("other-child", "other"),
-        ],
+        sessions: () => [session("child"), session("grandchild", "child"), session("other-child", "other")],
         status: () => "running",
         shells: () => [],
       })
 
-      expect(background.subagents().map((task) => task.id)).toEqual(["child", "grandchild"])
+      expect(background.tasks().map((task) => task.id)).toEqual(["child", "grandchild"])
       dispose()
     })
   })
 
-  test("shows a blocking call until its child session is known, then follows the child's status", () => {
+  test("keeps work in the order it was created, however the lists it reads are ordered", () => {
+    createRoot((dispose) => {
+      const [store, setStore] = createStore<{ sessions: SessionInfo[]; shells: ShellInfo[]; jobs: JobInfo[] }>({
+        sessions: [session("first", "root", 10), session("second", "root", 20), session("third", "second", 30)],
+        shells: [
+          { ...shell("serve", "serve"), time: { started: 40 } },
+          { ...shell("watch", "watch"), time: { started: 50 } },
+        ],
+        jobs: [
+          { kind: "codemode", id: "cm_build", sessionID: "root", status: "running", time: { started: 60 } },
+          { kind: "codemode", id: "cm_deploy", sessionID: "root", status: "running", time: { started: 70 } },
+        ],
+      })
+
+      const background = createSessionBackground({
+        sessionID: () => "root",
+        messages: () => [
+          assistant(
+            "launch",
+            [
+              tool("build-part", "execute", { jobID: "cm_build" }, { code: "await build()" }),
+              tool("deploy-part", "execute", { jobID: "cm_deploy" }, { code: "await deploy()" }),
+            ],
+            1,
+          ),
+        ],
+        sessions: () => store.sessions,
+        status: () => "running",
+        shells: () => store.shells,
+        jobs: () => store.jobs,
+      })
+
+      const order = () => [...background.tasks(), ...background.scripts()].map((item) => item.id)
+      const created = ["first", "second", "third", "serve", "watch", "cm_build", "cm_deploy"]
+      expect(order()).toEqual(created)
+
+      // The session list is most recently updated first, so a child moves to its front each time its info is read
+      // again. Shells and jobs come back in the server's order after a reconnect.
+      setStore("sessions", (list) => [list[2], list[0], list[1]])
+      setStore("shells", (list) => list.toReversed())
+      setStore("jobs", (list) => list.toReversed())
+      expect(order()).toEqual(created)
+      dispose()
+    })
+  })
+
+  test("shows a pending child before discovery, then moves the same live child to background on its receipt", () => {
     createRoot((dispose) => {
       const [store, setStore] = createStore<{
         messages: ReturnType<typeof assistant>[]
@@ -126,7 +206,7 @@ describe("createSessionBackground", () => {
       }>({
         messages: [
           assistant("current", [
-            tool("call", "subagent", {}, { description: "Inspect", agent: "explore" }, "running", {
+            tool("call", "subagent", { status: "running" }, { description: "Inspect", agent: "explore" }, "running", {
               created: 5,
               ran: 6,
             }),
@@ -144,27 +224,251 @@ describe("createSessionBackground", () => {
         shells: () => [],
       })
 
+      // ACF: progress is a live call, not a returned running receipt.
       const pending = {
         id: "call",
-        type: "subagent",
+        type: "subagent" as const,
         sessionID: undefined,
         partID: "call",
         label: "Inspect",
         agent: "explore",
         started: 6,
       }
+      expect(background.blocking()).toEqual([
+        { type: "subagent", partID: "call", id: undefined, label: "Inspect", agent: "explore", started: 6 },
+      ])
       expect(background.subagents()).toEqual([pending])
-      setStore("messages", 0, "content", 0, "state", "metadata", { sessionID: "child" })
-      expect(background.subagents()).toEqual([{ ...pending, id: "child", sessionID: "child" }])
-      setStore("sessions", [session("child")])
-      expect(background.subagents()).toEqual([])
-      setStore("status", "child", "running")
-      expect(background.subagents()).toEqual([{ ...pending, id: "child", sessionID: "child" }])
-      // Blocking work is not background work.
       expect(background.tasks()).toEqual([])
-      setStore("messages", 0, "time", "completed", 7)
+
+      setStore("sessions", [
+        {
+          ...session("child"),
+          title: "Renamed child",
+          metadata: { subagent_call: { messageID: "current", callID: "call" } },
+        },
+      ])
+      setStore("status", "child", "running")
+
+      // ACF: the creating call marker suppresses a duplicate without giving the pending row an Open/Stop target.
+      expect(background.subagents()).toEqual([pending])
+      expect(background.tasks()).toEqual([])
+      setStore("messages", 0, "content", 0, (part) =>
+        part.state.status === "running"
+          ? { ...part, state: { ...part.state, metadata: { status: "running", sessionID: "child" } } }
+          : part,
+      )
+      expect(background.subagents()).toEqual([{ ...pending, id: "child", sessionID: "child" }])
+      expect(background.blocking().map((item) => [item.partID, item.id])).toEqual([["call", "child"]])
+      expect(background.tasks()).toEqual([])
+
+      setStore("messages", [
+        assistant("current", [
+          tool(
+            "call",
+            "subagent",
+            { sessionID: "child", status: "running", receipt: "released" },
+            { description: "Inspect", agent: "explore" },
+            "completed",
+            { created: 5, ran: 6, completed: 7 },
+          ),
+        ]),
+      ])
       expect(background.blocking()).toEqual([])
-      expect(background.tasks()).toEqual([{ ...pending, id: "child", sessionID: "child", partID: undefined }])
+      expect(background.tasks()).toEqual([
+        { type: "subagent", id: "child", sessionID: "child", label: "Inspect", agent: "explore", started: 6 },
+      ])
+      setStore("status", "child", "idle")
+      expect(background.tasks()).toEqual([])
+      dispose()
+    })
+  })
+
+  test("keeps a released same-title child separate before and after the new child is discovered", () => {
+    createRoot((dispose) => {
+      const marker = { subagent_call: { messageID: "current", callID: "call_new" } }
+      const old = {
+        ...session("old", "root", 2),
+        title: "Inspect",
+        metadata: { subagent_call: { messageID: "earlier", callID: "call_old" } },
+      }
+      const child = { ...session("new", "root", 20), title: "Inspect", metadata: marker }
+      const grandchild = { ...session("grandchild", "new", 21), metadata: marker }
+      const earlier = assistant(
+        "earlier",
+        [
+          tool(
+            "call_old",
+            "subagent",
+            { sessionID: "old", status: "running", receipt: "released" },
+            { description: "Inspect" },
+          ),
+        ],
+        5,
+      )
+      const current = (metadata: Record<string, string | boolean> = {}) =>
+        assistant("current", [
+          tool("call_new", "subagent", metadata, { description: "Inspect" }, "running", { created: 10, ran: 11 }),
+        ])
+      const [sessions, setSessions] = createSignal<SessionInfo[]>([old])
+      const [messages, setMessages] = createSignal([earlier, current()])
+      const background = createSessionBackground({
+        sessionID: () => "root",
+        sessions,
+        messages,
+        status: () => "running",
+        shells: () => [],
+      })
+      const rows = () => background.subagents().map((item) => [item.id, item.sessionID, item.partID])
+      const tasks = () => background.tasks().map((item) => item.id)
+      const pending = ["call_new", undefined, "call_new"]
+      const released = ["old", "old", undefined]
+      const nested = ["grandchild", "grandchild", undefined]
+
+      expect(rows()).toEqual([pending, released])
+      expect(tasks()).toEqual(["old"])
+
+      setSessions([old, child, grandchild])
+      expect(rows()).toEqual([pending, released, nested])
+      // ACF: only the root's own blocking call is excluded; a running descendant's work can still be listed.
+      expect(tasks()).toEqual(["old", "grandchild"])
+
+      setMessages([earlier, current({ sessionID: "new" })])
+      expect(rows()).toEqual([["new", "new", "call_new"], released, nested])
+      expect(tasks()).toEqual(["old", "grandchild"])
+      dispose()
+    })
+  })
+
+  test("requires both marker IDs and a direct child; published IDs take precedence", () => {
+    createRoot((dispose) => {
+      const [messages, setMessages] = createSignal([
+        assistant("current", [tool("call", "subagent", {}, { description: "Inspect" }, "running")]),
+      ])
+      const [sessions, setSessions] = createSignal<SessionInfo[]>([
+        {
+          ...session("a", "root", 1),
+          title: "Inspect",
+          metadata: { subagent_call: { messageID: "earlier", callID: "call" } },
+        },
+        {
+          ...session("b", "root", 2),
+          title: "Inspect",
+          metadata: { subagent_call: { messageID: "current", callID: "other" } },
+        },
+        {
+          ...session("unrelated", "other", 3),
+          title: "Inspect",
+          metadata: { subagent_call: { messageID: "current", callID: "call" } },
+        },
+      ])
+      const background = createSessionBackground({
+        sessionID: () => "root",
+        messages,
+        sessions,
+        status: () => "running",
+        shells: () => [],
+      })
+
+      const rows = () => background.subagents().map((item) => [item.id, item.sessionID, item.partID])
+      const separate = [
+        ["call", undefined, "call"],
+        ["a", "a", undefined],
+        ["b", "b", undefined],
+      ]
+      expect(rows()).toEqual(separate)
+      // A copied marker must not collapse two direct children into one pending row.
+      setSessions((list) =>
+        list.map((info) => ({ ...info, metadata: { subagent_call: { messageID: "current", callID: "call" } } })),
+      )
+      expect(rows()).toEqual(separate)
+      setMessages([
+        assistant("current", [tool("call", "subagent", { sessionID: "b" }, { description: "Inspect" }, "running")]),
+      ])
+      expect(rows()).toEqual([
+        ["b", "b", "call"],
+        ["a", "a", undefined],
+      ])
+      expect(background.tasks().map((item) => item.id)).toEqual(["a"])
+      dispose()
+    })
+  })
+
+  test("a steer releases a blocking subagent that appears during admission, not a returned running receipt", async () => {
+    await createRoot(async (dispose) => {
+      try {
+        const [messages, setMessages] = createSignal<ReturnType<typeof assistant>[]>([])
+        const moved: string[] = []
+        const background = createSessionBackground({
+          sessionID: () => "root",
+          messages,
+          sessions: () => [session("child")],
+          status: () => "running",
+          shells: () => [],
+        })
+        const steer = createSteerBackground({
+          sessionID: () => "root",
+          blocking: background.blocking,
+          move: (id) => {
+            moved.push(id)
+            return Promise.resolve()
+          },
+        })
+
+        const duringAdmission = steer("root")
+        setMessages([assistant("current", [tool("call", "subagent", { sessionID: "child" }, {}, "running")])])
+        await duringAdmission?.move()
+        expect(moved).toEqual(["root"])
+
+        setMessages([
+          assistant("current", [
+            tool("call", "subagent", { sessionID: "child", status: "running", receipt: "released" }),
+          ]),
+        ])
+        await steer("root")?.move()
+        expect(moved).toEqual(["root"])
+      } finally {
+        dispose()
+      }
+    })
+  })
+
+  test("keeps job-backed idle children visible without treating jobs as blocking calls", () => {
+    createRoot((dispose) => {
+      const time = { started: 1 }
+      const background = createSessionBackground({
+        sessionID: () => "root",
+        messages: () => [],
+        sessions: () => [session("child"), session("grandchild", "child"), session("other", "another-root")],
+        status: () => "idle",
+        shells: () => [],
+        jobs: () => [
+          {
+            kind: "subagent",
+            id: "run",
+            sessionID: "root",
+            childSessionID: "child",
+            agent: "explore",
+            description: "Wait for child",
+            status: "running",
+            time,
+          },
+          {
+            kind: "shell",
+            id: "shell-job",
+            sessionID: "grandchild",
+            shellID: "shell",
+            command: "test",
+            status: "running",
+            time,
+          },
+          { kind: "codemode", id: "independent", sessionID: "child", status: "running", time },
+          { kind: "codemode", id: "other-owner", sessionID: "other", status: "running", time },
+          { kind: "codemode", id: "already-ended", sessionID: "child", status: "completed", time },
+        ],
+      })
+
+      expect(background.subagents().map((item) => item.sessionID)).toEqual(["child", "grandchild"])
+      expect(background.blocking()).toEqual([])
       dispose()
     })
   })
@@ -208,15 +512,14 @@ describe("createSessionBackground", () => {
       setStore("shells", 0, "command", "updated command")
       const live = background.tasks()
       expect(live).toEqual([
+        { id: "child", type: "subagent", sessionID: "child", label: "renamed", started: 0 },
         {
           id: "live-child",
           type: "subagent",
           sessionID: "live-child",
-          partID: undefined,
           label: "live-child",
           started: 40,
         },
-        { id: "child", type: "subagent", sessionID: "child", partID: undefined, label: "renamed", started: 0 },
         { id: "shell", type: "shell", label: "updated command", started: 0 },
       ])
       expect(background.blocking()).toBe(blocking)
@@ -254,6 +557,56 @@ describe("createSessionBackground", () => {
         { type: "shell", partID: "shell-part", id: undefined, label: "build", agent: undefined, started: 31 },
       ])
       expect(background.tasks()).toEqual([{ id: "serve", type: "shell", label: "serve", started: 50 }])
+      dispose()
+    })
+  })
+
+  test("counts a script only once its execute call has moved it to the background", () => {
+    createRoot((dispose) => {
+      const [store, setStore] = createStore<{ messages: ReturnType<typeof assistant>[] }>({
+        // Every script runs as a job, so a foreground script has a running job while its call blocks the turn.
+        messages: [
+          assistant("current", [
+            tool("script-part", "execute", { background: true }, { code: "await build()" }, "running", {
+              created: 10,
+              ran: 11,
+            }),
+          ]),
+        ],
+      })
+
+      const owned = (id: string) => ({ ...shell(id, id), metadata: { sessionID: "root", callID: "script-part" } })
+
+      const background = createSessionBackground({
+        sessionID: () => "root",
+        messages: () => store.messages,
+        sessions: () => [],
+        status: () => "idle",
+        // The script's shells name its call. A shell that names none is the user's own.
+        shells: () => [owned("test"), owned("left"), { ...shell("serve", "serve"), time: { started: 1 } }],
+        jobs: () => [
+          { kind: "codemode", id: "cm_script", sessionID: "root", status: "running", time: { started: 11 } },
+          { kind: "codemode", id: "cm_other", sessionID: "other", status: "running", time: { started: 11 } },
+          // A shell call that timed out left its command running, which gives the shell a job.
+          {
+            kind: "shell",
+            id: "left",
+            sessionID: "root",
+            status: "running",
+            time: { started: 0 },
+            shellID: "left",
+            command: "left",
+          },
+        ],
+      })
+
+      expect(background.scripts()).toEqual([])
+      expect(background.tasks().map((task) => task.id)).toEqual(["left", "serve"])
+
+      setStore("messages", [
+        assistant("current", [tool("script-part", "execute", { jobID: "cm_script" }, { code: "await build()" })]),
+      ])
+      expect(background.scripts()).toEqual([{ id: "cm_script", type: "script", label: "await build()", started: 11 }])
       dispose()
     })
   })

@@ -116,13 +116,20 @@ const layer = Layer.unwrap(
         }),
       ),
       SessionRunnerModel.node.replace(
-        Layer.succeed(SessionRunnerModel.Service, {
-          resolve: (session) =>
-            Effect.succeed({
-              ...(session.model?.id === b.ref.id ? b : a),
-              notices: { default: run.refusing ? "refuse" : "allow" },
-            }),
-        }),
+        SessionRunnerModel.node.mapLayer((base) =>
+          Layer.effect(
+            SessionRunnerModel.Service,
+            Effect.map(SessionRunnerModel.Service, (models) => ({
+              // Upstream's tool policy reads the real selection; only the provider transport is faked.
+              ...models,
+              resolve: (session) =>
+                Effect.succeed({
+                  ...(session.model?.id === b.ref.id ? b : a),
+                  notices: { default: run.refusing ? "refuse" : "allow" },
+                }),
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
       ),
       Tool.node.replace(
         Tool.node.mapLayer((base) =>
@@ -216,7 +223,7 @@ it.live("fallback away from a restricted selected model restores the actual serv
       }),
     )
     yield* sessions.prompt({ sessionID: current.root.id, text: "Use the accepted fallback.", resume: false })
-    yield* (yield* SessionRunner.Service).drain({ sessionID: current.root.id, force: false })
+    yield* (yield* SessionRunner.Service).drain({ sessionID: current.root.id })
     expect(run.wire.map((body) => body.model)).toEqual([a.ref.id, b.ref.id])
     expect(run.wire.map((body) => body.tools?.some((item) => item.name === tool) ?? false)).toEqual([false, true])
     for (const body of run.wire) {
@@ -244,7 +251,7 @@ it.live(
       for (const [index, ref] of [a.ref, b.ref, a.ref].entries()) {
         yield* sessions.switchModel({ sessionID: current.root.id, model: ref })
         yield* sessions.prompt({ sessionID: current.root.id, text: `Selection ${index}.`, resume: false })
-        yield* runner.drain({ sessionID: current.root.id, force: false })
+        yield* runner.drain({ sessionID: current.root.id })
         counts.push(yield* noticeRows(current.root.id))
       }
       expect(run.wire.map((body) => body.model)).toEqual([a.ref.id, b.ref.id, a.ref.id])
@@ -346,7 +353,7 @@ for (const refusing of [false, true])
         const prompt = (text: string) =>
           sessions
             .prompt({ sessionID: current.root.id, text, resume: false })
-            .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id, force: false })))
+            .pipe(Effect.andThen(runner.drain({ sessionID: current.root.id })))
         yield* prompt("First real runner prompt.")
         const notices = yield* noticeRows(current.root.id)
         if (mode !== "floor") yield* prompt("Next real runner prompt.")

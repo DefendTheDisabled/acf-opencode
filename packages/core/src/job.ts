@@ -1,48 +1,45 @@
 export * as Job from "./job.js"
 
 import { asc, eq, or, sql } from "drizzle-orm"
-import { Array, Cause, Clock, Context, Deferred, Effect, Exit, Layer, Result, Schema, Scope, SynchronizedRef } from "effect"
+import {
+  Array,
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Effect,
+  Exit,
+  Layer,
+  Option,
+  Result,
+  Schema,
+  Scope,
+  SynchronizedRef,
+} from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { Event } from "@opencode/schema/job"
+import type { Info as JobInfo } from "@opencode/schema/job"
+import { Bus } from "./bus.js"
 import { Database } from "./database/database.js"
+import { JobList } from "./job/list.js"
+import { type Recovery, RecoverySchema } from "./job/recovery.js"
 import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
 import { SessionSchema } from "./session/schema.js"
 
+export type { Recovery }
+
+/** A session-wide background request releases the outer blocker; its nested waits keep their own deadlines. */
+export const BlockingParent = Context.Reference<string | undefined>("@opencode/Job/BlockingParent", {
+  defaultValue: () => undefined,
+})
+
 const Background = Schema.Struct({
   id: Schema.String,
   notificationID: SessionMessage.ID,
-  recovery: Schema.Union([
-    Schema.Struct({
-      kind: Schema.Literal("shell"),
-      sessionID: SessionSchema.ID,
-      shellID: Schema.String,
-      command: Schema.String,
-      /** CP-ocp-083: only explicitly attached commands are owed to their session. */
-      attach: Schema.optionalKey(Schema.Literal(true)),
-    }),
-    Schema.Struct({
-      kind: Schema.Literal("subagent"),
-      parentSessionID: SessionSchema.ID,
-      childSessionID: SessionSchema.ID,
-      agent: Schema.String,
-      description: Schema.String,
-      /** Child's last stored message position when this run began (CP-ocp-065 C-2); absent on older records. */
-      since: Schema.optionalKey(Schema.Number),
-      /** Notice ids of the async launches the child still owed when this run began (CP-ocp-065 C-2). */
-      debt: Schema.optionalKey(Schema.Array(Schema.String)),
-      /**
-       * Notice ids of launches a recovery of this run found owed with no receipt (a crash lost it), kept so a later
-       * recovery still knows them after their results arrive (CP-ocp-065 C-2, third confirmation).
-       */
-      recovered: Schema.optionalKey(Schema.Array(Schema.String)),
-    }),
-    Schema.Struct({
-      kind: Schema.Literal("image"),
-      sessionID: SessionSchema.ID,
-      path: Schema.String,
-      model: Schema.String,
-    }),
-  ]),
+  // ACF: CP-ocp-065/083. ACF's recovery fields (shell `attach`; subagent `since`, `debt`, `recovered`) are part of
+  // RecoverySchema in `job/recovery.ts`, which the job list decodes too.
+  recovery: RecoverySchema,
   status: Schema.Literals(["running", "completed", "error", "cancelled"]),
   output: Schema.optionalKey(Schema.String),
   error: Schema.optionalKey(Schema.String),
@@ -57,7 +54,6 @@ const Background = Schema.Struct({
 })
 
 export type Background = typeof Background.Type
-export type Recovery = Background["recovery"]
 export type Status = Background["status"]
 /** Delivery dispositions carried by an entry and its durable record; every record writer preserves them. */
 export type Marks = Pick<Background, "evidence" | "exhausted" | "abandoned" | "cause">
@@ -69,6 +65,24 @@ export const recordMarks = (record: Background): Marks => ({
   abandoned: record.abandoned,
   cause: record.cause,
 })
+
+export type SubagentReportState =
+  | {
+      readonly mode: "background"
+      readonly notificationID: SessionMessage.ID
+      readonly recovery: Extract<Recovery, { kind: "subagent" }>
+      readonly startedAt: number
+    }
+  | { readonly mode: "none" }
+
+export type SubagentOutboxReport = {
+  readonly notificationID: SessionMessage.ID
+  readonly recovery: Extract<Recovery, { kind: "subagent" }>
+  readonly status: Exclude<Status, "running">
+  readonly output?: string
+  readonly error?: string
+  readonly startedAt?: number
+}
 
 const decodeBackground = Schema.decodeUnknownResult(Background)
 const COMPLETED_LIMIT = 25
@@ -108,11 +122,16 @@ type Active = {
   done: Deferred.Deferred<Info>
   backgrounded: Deferred.Deferred<Info>
   scope: Scope.Closeable
+  generation: number
   blockingSessions: Map<SessionSchema.ID, number>
   isBackgrounded: boolean
+  settling: boolean
   consumed: boolean
+  reported: boolean
+  cancelledByCaller: boolean
   recovery?: Recovery
-  generation: number
+  cancel?: Effect.Effect<void>
+  // ACF: CP-ocp-065 C-2/C-4. `generation` above is numbered by the registry's synchronous counter.
   gate: Gate
   marks: Marks
 }
@@ -125,9 +144,14 @@ type State = {
 type FinishResult = {
   info?: Info
   done?: Deferred.Deferred<Info>
+  cancel?: Effect.Effect<void>
   scope?: Scope.Closeable
   generation?: Scope.Closeable
+  listed?: JobInfo
+  /** ACF: CP-ocp-082. A recoverable registration reached a terminal state. */
   live?: boolean
+  /** ACF: CP-ocp-065 C-2. The settled generation had been admitted (its gate was open), so it may be listed. */
+  admitted?: boolean
 }
 
 type BackgroundResult = {
@@ -135,7 +159,8 @@ type BackgroundResult = {
   backgrounded?: Deferred.Deferred<Info>
 }
 
-type StartResult = { info: Info } | { info: Info; scope: Scope.Closeable }
+// ACF: CP-ocp-065 C-2. A running generation is joined (`begin`'s `joined`), never returned as a plain info.
+type StartResult = { info: Info; job: Active; generation: number }
 
 type BlockWait = {
   done: Deferred.Deferred<Info>
@@ -156,11 +181,14 @@ export type StartInput = {
   metadata?: Record<string, unknown>
   recovery?: Recovery
   notificationID?: SessionMessage.ID
-  /** Registers a recoverable new generation as background from the outset, with its notice record (CP-ocp-065). */
+  /** Registers a new generation as background from the outset, with its notice record when recoverable. */
   background?: boolean
-  /** Marks a recovered generation carries over from its record. */
+  /** ACF: CP-ocp-065. Marks a recovered generation carries over from its record. */
   marks?: Marks
   run: Effect.Effect<string, unknown>
+  // Runs when the job is cancelled (`cancel`, `cancelSession`), before its work is interrupted. Teardown, such as
+  // a server shutdown, interrupts the work without it.
+  cancel?: Effect.Effect<void>
 }
 
 export type WaitInput = {
@@ -228,6 +256,7 @@ export interface Interface {
   readonly cancelSession: (sessionID: SessionSchema.ID) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
+  readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
   readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
   /** Starts a gated generation, joins a ready one with a reservation, or asks the caller to wait (CP-ocp-065 C-2). */
   readonly attach: (input: StartInput) => Effect.Effect<Attach>
@@ -249,6 +278,11 @@ export interface Interface {
   readonly mark: (key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID }, marks: Marks) => Effect.Effect<void>
   /** Marks of a generation's entry, by job id or notificationID. */
   readonly marks: (key: { readonly id: string; readonly generation?: number } | { readonly notificationID: SessionMessage.ID }) => Effect.Effect<Marks | undefined>
+  /**
+   * Whether `id` runs an admitted generation: running, not settling, and open (`ready`), not a slot only reserved for
+   * a launch still awaiting its admission, which may yet fail (review B5).
+   */
+  readonly admitted: (id: string) => Effect.Effect<boolean>
   /** Every recoverable generation that is running or awaits notice acknowledgement. */
   readonly live: Effect.Effect<readonly Live[]>
   /** `live` read synchronously from the committed state, for a decision that must not act on an earlier read (CP-ocp-116). */
@@ -264,6 +298,17 @@ export interface Interface {
   readonly bump: Effect.Effect<void>
   /** Generation number most recently assigned; a Stop's epoch. */
   readonly generations: Effect.Effect<number>
+  /** Whether an explicit caller cancellation stopped this job (not shutdown teardown). */
+  readonly isCancelled: (id: string) => Effect.Effect<boolean>
+  readonly currentGeneration: (
+    id: string,
+  ) => Effect.Effect<{ readonly generation: number; readonly running: boolean } | undefined>
+  // ACF: CP-ocp-065. The three subagent-report operations below serve upstream's per-idle report path
+  // (`session/execution/subagent-report.ts`, #63209), which ACF's subagent protocol does not wire; nothing in
+  // ACF's delegation calls them, so `settling` and `reported` stay false.
+  readonly prepareSubagentReport: (id: string, boundGeneration?: number) => Effect.Effect<SubagentReportState>
+  readonly recordSubagentReport: (report: SubagentOutboxReport) => Effect.Effect<void>
+  readonly deleteBackgroundRow: (notificationID: SessionMessage.ID) => Effect.Effect<void>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Job") {}
@@ -283,6 +328,7 @@ function recoveryTitle(job: Active, recovery: Recovery): string | null {
   if (job.info.title !== undefined) return job.info.title
   if (recovery.kind === "shell") return recovery.command
   if (recovery.kind === "subagent") return recovery.description
+  if (recovery.kind === "codemode") return "Code Mode script"
   return recovery.path
 }
 
@@ -355,7 +401,7 @@ export const make = Effect.gen(function* () {
     jobs: yield* SynchronizedRef.make(new Map()),
     scope: yield* Scope.Scope,
   }
-  // CP-ocp-065: a change counter with a one-shot signal per value, and generation numbering.
+  // ACF: CP-ocp-065: a change counter with a one-shot signal per value, and generation numbering.
   const counter = { version: 0, signal: Deferred.makeUnsafe<void>(), generations: 0 }
   const bumpUnsafe = () => {
     counter.version++
@@ -385,6 +431,18 @@ export const make = Effect.gen(function* () {
     gate.ready = true
     Deferred.doneUnsafe(gate.readied, Exit.void)
   }
+  // ACF: CP-ocp-065 C-2 and audit F11. A generation that ends before its initial admission wakes the callers waiting
+  // on its gate, which retry against the settled slot, but its gate stays unready: it was never admitted work, so it
+  // writes no record, is never listed and publishes no update (review S3).
+  const wakeGate = (gate: Gate) => {
+    Deferred.doneUnsafe(gate.readied, Exit.void)
+  }
+  const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
+
+  // Clients follow listed jobs through this instead of polling the list.
+  const updated = (listed: JobInfo | undefined) =>
+    bus && listed ? bus.publish(Event.Updated, { info: listed }).pipe(Effect.asVoid) : Effect.void
+  const listed = (info: Info, recovery: Recovery | undefined) => (recovery ? JobList.item(info, recovery) : undefined)
 
   const consume = (id: string, generation: Scope.Closeable) =>
     SynchronizedRef.update(state.jobs, (jobs) => {
@@ -436,36 +494,66 @@ export const make = Effect.gen(function* () {
     bumpUnsafe()
   })
 
-  const settle = Effect.fnUntraced(function* (id: string, scope: Scope.Closeable, exit: Exit.Exit<string, unknown>) {
+  const settle = Effect.fnUntraced(function* (id: string, active: Active, exit: Exit.Exit<string, unknown>) {
     const completed_at = yield* Clock.currentTimeMillis
+    const status: Exclude<Status, "running"> = Exit.isSuccess(exit)
+      ? "completed"
+      : Cause.hasInterruptsOnly(exit.cause)
+        ? "cancelled"
+        : "error"
+    const output = Exit.isSuccess(exit) ? exit.value : undefined
+    const error = Exit.isFailure(exit) ? errorText(exit.cause) : undefined
+    const terminal = (job: Active): Active => ({
+      ...job,
+      blockingSessions: new Map<SessionSchema.ID, number>(),
+      info: {
+        ...job.info,
+        status,
+        completed_at,
+        ...(output !== undefined ? { output } : {}),
+        ...(error !== undefined ? { error } : {}),
+      },
+    })
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [FinishResult, Map<string, Active>]> {
         const job = jobs.get(id)
-        if (!job) return [{}, jobs]
-        if (job.scope !== scope) return [{}, jobs]
-        if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
-        const status: Exclude<Status, "running"> = Exit.isSuccess(exit)
-          ? "completed"
-          : Cause.hasInterruptsOnly(exit.cause)
-            ? "cancelled"
-            : "error"
-        const next = {
-          ...job,
-          blockingSessions: new Map<SessionSchema.ID, number>(),
-          info: {
-            ...job.info,
-            status,
-            completed_at,
-            ...(Exit.isSuccess(exit) ? { output: exit.value } : {}),
-            ...(Exit.isFailure(exit) ? { error: errorText(exit.cause) } : {}),
-          },
+        // Teardown (this registry closing) is not a terminal outcome: leave the job and its durable row running for
+        // the next server. The scope's own finalizer interrupts its observers. A cancel has already settled the job
+        // as cancelled before interrupting its work.
+        if (status === "cancelled" && active.scope.state._tag === "Closed") return [{}, jobs]
+        // A newer generation may already have replaced this one in the registry. Its waiters still
+        // need their deferred resolved and its scope closed, so never drop the settlement on the floor.
+        if (!job || job.scope !== active.scope) {
+          return [
+            {
+              info: snapshot(terminal(active)),
+              done: active.done,
+              scope: active.scope,
+              admitted: active.gate.ready,
+            },
+            jobs,
+          ]
         }
-        if (status !== "cancelled") yield* persistBackground(next)
-        // Waiters on an unready gate retry against the settled slot (CP-ocp-065 C-2).
-        openGate(job.gate)
+        if (job.info.status !== "running") return [{ info: snapshot(job) }, jobs]
+        const next = terminal(job)
+        // ACF: CP-ocp-065 C-2. Waiters on an unready gate retry against the settled slot; an unadmitted generation
+        // stays unready, so it is neither recorded nor listed (review S3).
+        wakeGate(job.gate)
+        const admitted = job.gate.ready
+        // ACF: CP-ocp-082. A recoverable registration's terminal transition.
+        const live = job.recovery !== undefined
+        if (job.consumed) {
+          const remaining = new Map(jobs)
+          remaining.delete(id)
+          return [{ info: snapshot(next), done: job.done, scope: job.scope, live, admitted }, remaining]
+        }
+        // A consumed job's notification row is gone; persisting here would resurrect it.
+        // A settling generation's row belongs to the settlement commit; leaving it alone keeps
+        // conflict-retained markers and late settlements consistent.
+        if (status !== "cancelled" && !job.settling && !job.consumed) yield* persistBackground(next)
         return [
-          { info: snapshot(next), done: job.done, scope: job.scope, live: job.recovery !== undefined },
+          { info: snapshot(next), done: job.done, scope: job.scope, live, admitted },
           new Map(jobs).set(id, next),
         ]
       }),
@@ -474,6 +562,8 @@ export const make = Effect.gen(function* () {
       Effect.uninterruptible,
     )
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
+    // ACF: a generation that was never admitted publishes nothing (review S3).
+    if (result.done && result.info && result.admitted) yield* updated(listed(result.info, active.recovery))
     if (result.scope) {
       yield* Scope.close(result.scope, Exit.void).pipe(Effect.forkIn(state.scope, { startImmediately: true }))
     }
@@ -501,13 +591,21 @@ export const make = Effect.gen(function* () {
         const result = yield* SynchronizedRef.modifyEffect(
           state.jobs,
           Effect.fnUntraced(function* (jobs): Effect.fn.Return<
-            readonly [{ joined: J } | (StartResult & { generation: number }), Map<string, Active>]
+            readonly [{ joined: J } | StartResult, Map<string, Active>]
           > {
             const existing = jobs.get(input.id)
-            if (existing?.info.status === "running") return [{ joined: options.join(existing) }, jobs]
+            // A settling generation is already reporting; new work starts a fresh generation.
+            // ACF: CP-ocp-065 C-2. `join` decides how a caller joins the running generation.
+            if (existing?.info.status === "running" && !existing.settling) {
+              return [{ joined: options.join(existing) }, jobs]
+            }
             const scope = yield* Scope.fork(state.scope, "parallel")
+            // Closing the registry interrupts the work without settling it; interrupt its observers too.
+            yield* Scope.addFinalizer(scope, Deferred.interrupt(done))
+            const notificationID =
+              input.notificationID ?? (input.background && input.recovery ? SessionMessage.ID.create() : undefined)
+            // ACF: CP-ocp-065. Numbered synchronously, so `generations` and `liveNow` read it without yielding.
             const generation = ++counter.generations
-            const background = input.background === true && input.recovery !== undefined
             const job: Active = {
               info: {
                 id: input.id,
@@ -516,37 +614,45 @@ export const make = Effect.gen(function* () {
                 status: "running" as const,
                 started_at,
                 metadata: input.metadata,
-                ...(input.notificationID || background
-                  ? { notificationID: input.notificationID ?? SessionMessage.ID.create() }
-                  : {}),
+                ...(notificationID ? { notificationID } : {}),
+                // ACF: CP-ocp-065 C-3.
                 ...(input.marks?.cause !== undefined ? { cause: input.marks.cause } : {}),
                 generation,
               },
               done,
               backgrounded,
               scope,
-              blockingSessions: new Map<SessionSchema.ID, number>(),
-              isBackgrounded: background,
-              consumed: false,
-              recovery: input.recovery,
               generation,
+              blockingSessions: new Map<SessionSchema.ID, number>(),
+              isBackgrounded: input.background === true,
+              settling: false,
+              consumed: false,
+              reported: false,
+              cancelledByCaller: false,
+              recovery: input.recovery,
+              cancel: input.cancel,
+              // ACF: CP-ocp-065 C-2/C-4.
               gate: gate(options.ready),
               marks: input.marks ?? {},
             }
-            if (background) yield* persistBackground(job)
-            return [{ info: snapshot(job), scope, generation }, new Map(jobs).set(input.id, job)]
+            // Background work becomes durable before its run is forked, so no drain can observe
+            // an unmarked period. ACF: an unready gate defers the record to `ready` (audit F11).
+            if (job.isBackgrounded) yield* persistBackground(job)
+            return [{ info: snapshot(job), job, generation }, new Map(jobs).set(input.id, job)]
           }),
         )
         if ("joined" in result) return result
-        // Publish only after the registry mutation, and before the new generation can execute.
+        // ACF: CP-ocp-082. Publish only after the registry mutation, and before the new generation can execute.
         if (input.recovery) changedLive()
-        if ("scope" in result)
-          yield* restore(input.run).pipe(
-            Effect.exit,
-            Effect.flatMap((exit) => settle(input.id, result.scope, exit)),
-            Effect.asVoid,
-            Effect.forkIn(result.scope, { startImmediately: true }),
-          )
+        // ACF: CP-ocp-065 C-2. A gated generation is listed from `ready`, once its initial admission wrote its record:
+        // before that it is not yet startable work a client could act on (a failed admission never appears).
+        if (result.job.isBackgrounded && result.job.gate.ready) yield* updated(listed(result.info, result.job.recovery))
+        yield* restore(input.run).pipe(
+          Effect.exit,
+          Effect.flatMap((exit) => settle(input.id, result.job, exit)),
+          Effect.asVoid,
+          Effect.forkIn(result.job.scope, { startImmediately: true }),
+        )
         return { info: result.info, generation: result.generation, outcome: Deferred.await(done) }
       }),
     )
@@ -583,11 +689,17 @@ export const make = Effect.gen(function* () {
   }
 
   const ready: Interface["ready"] = Effect.fn("Job.ready")(function* (id, generation, since, debt) {
-    yield* SynchronizedRef.updateEffect(
+    const opened = yield* SynchronizedRef.modifyEffect(
       state.jobs,
-      Effect.fnUntraced(function* (jobs) {
+      Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [JobInfo | undefined, Map<string, Active>]> {
         const job = find(jobs, id, generation)
-        if (!job) return jobs
+        if (!job) return [undefined, jobs]
+        // ACF: a generation that already ended before its admission was confirmed stays unadmitted: its issuing call
+        // reports the outcome, and restart must find no record of it (review S3).
+        if (!job.gate.ready && job.info.status !== "running") {
+          wakeGate(job.gate)
+          return [undefined, jobs]
+        }
         const opening = !job.gate.ready
         const next =
           job.recovery?.kind !== "subagent" || (since === undefined && debt === undefined)
@@ -604,9 +716,12 @@ export const make = Effect.gen(function* () {
         // once it is written (confirmation N1).
         if (opening || next !== job) yield* persistBackground(next, opening)
         openGate(job.gate)
-        return next === job ? jobs : new Map(jobs).set(id, next)
+        const item = opening && next.isBackgrounded ? listed(snapshot(next), next.recovery) : undefined
+        return [item, next === job ? jobs : new Map(jobs).set(id, next)]
       }),
     )
+    // The listing `begin` held back for this gated generation.
+    yield* updated(opened)
   })
 
   const release: Interface["release"] = Effect.fn("Job.release")(function* (id, generation) {
@@ -707,6 +822,14 @@ export const make = Effect.gen(function* () {
     )
   const live: Interface["live"] = Effect.sync(liveNow).pipe(Effect.withSpan("Job.live"))
 
+  const admitted: Interface["admitted"] = (id) =>
+    SynchronizedRef.get(state.jobs).pipe(
+      Effect.map((jobs) => {
+        const job = jobs.get(id)
+        return job !== undefined && job.info.status === "running" && !job.settling && job.gate.ready
+      }),
+    )
+
   const wait: Interface["wait"] = Effect.fn("Job.wait")(function* (input) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(input.id)
     if (!job) return { timedOut: false }
@@ -738,6 +861,8 @@ export const make = Effect.gen(function* () {
   })
 
   const block: Interface["block"] = Effect.fnUntraced(function* (input) {
+    const parent = yield* BlockingParent
+    const tracksSession = parent === undefined || parent === input.id
     const result = yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [BlockStart, Map<string, Active>] => {
       const job = jobs.get(input.id)
       if (!job || (input.generation !== undefined && job.generation !== input.generation)) return [{ type: "missing" }, jobs]
@@ -745,10 +870,12 @@ export const make = Effect.gen(function* () {
       if (job.isBackgrounded) return [{ type: "backgrounded", info: snapshot(job) }, jobs]
       return [
         { type: "wait", wait: { done: job.done, backgrounded: job.backgrounded, generation: job.scope } },
-        new Map(jobs).set(input.id, {
-          ...job,
-          blockingSessions: incrementSession(job.blockingSessions, input.sessionID),
-        }),
+        tracksSession
+          ? new Map(jobs).set(input.id, {
+              ...job,
+              blockingSessions: incrementSession(job.blockingSessions, input.sessionID),
+            })
+          : jobs,
       ]
     })
     if (result.type === "missing") return undefined
@@ -762,7 +889,7 @@ export const make = Effect.gen(function* () {
       Deferred.await(result.wait.backgrounded).pipe(Effect.map((info) => ({ type: "backgrounded" as const, info }))),
     ).pipe(
       Effect.tap((outcome) => (outcome.type === "finished" ? consume(input.id, result.wait.generation) : Effect.void)),
-      Effect.ensuring(removeBlock(input, result.wait.generation)),
+      Effect.ensuring(tracksSession ? removeBlock(input, result.wait.generation) : Effect.void),
     )
   })
 
@@ -781,6 +908,7 @@ export const make = Effect.gen(function* () {
   })
 
   const background: Interface["background"] = Effect.fn("Job.background")(function* (id, options) {
+    let moved: JobInfo | undefined
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<readonly [BackgroundResult, Map<string, Active>]> {
@@ -790,14 +918,17 @@ export const make = Effect.gen(function* () {
         if (!job || (job.info.status !== "running" && !job.recovery)) return [{}, jobs]
         if (job.isBackgrounded) return [{ info: snapshot(job) }, jobs]
         const next = yield* markBackground(job)
+        moved = listed(next.info, next.recovery)
         return [{ info: snapshot(next), backgrounded: job.backgrounded }, new Map(jobs).set(id, next)]
       }),
     )
     if (result.info && result.backgrounded) yield* Deferred.succeed(result.backgrounded, result.info)
+    yield* updated(moved)
     return result.info
   })
 
   const backgroundAll: Interface["backgroundAll"] = Effect.fn("Job.backgroundAll")(function* (input) {
+    const moved: (JobInfo | undefined)[] = []
     const result = yield* SynchronizedRef.modifyEffect(
       state.jobs,
       Effect.fnUntraced(function* (jobs): Effect.fn.Return<
@@ -812,12 +943,14 @@ export const make = Effect.gen(function* () {
           if (!job.blockingSessions.has(input.sessionID)) continue
           const updated = yield* markBackground(job)
           results.push({ info: snapshot(updated), backgrounded: job.backgrounded })
+          moved.push(listed(updated.info, updated.recovery))
           next.set(id, updated)
         }
         return [results, next]
       }),
     )
     yield* Effect.forEach(result, (item) => Deferred.succeed(item.backgrounded, item.info), { discard: true })
+    yield* Effect.forEach(moved, updated, { discard: true })
     return result.map((item) => item.info)
   })
 
@@ -838,16 +971,28 @@ export const make = Effect.gen(function* () {
         const next = {
           ...job,
           blockingSessions: new Map<SessionSchema.ID, number>(),
+          cancelledByCaller: persist,
           info: {
             ...job.info,
             status: "cancelled" as const,
             completed_at,
           },
         }
-        if (persist) yield* persistBackground(next)
-        openGate(job.gate)
+        // Settling work owns its outbox row: the settlement commit writes or deletes it.
+        if (persist && !job.settling) yield* persistBackground(next)
+        // ACF: CP-ocp-065 C-2. Waiters retry; an unadmitted generation stays unready and unlisted (review S3).
+        wakeGate(job.gate)
         return [
-          { info: snapshot(next), done: job.done, scope: job.scope, generation: job.scope, live: job.recovery !== undefined },
+          {
+            info: snapshot(next),
+            done: job.done,
+            scope: job.scope,
+            generation: job.scope,
+            cancel: job.cancel,
+            listed: job.gate.ready ? listed(next.info, job.recovery) : undefined,
+            // ACF: CP-ocp-082.
+            live: job.recovery !== undefined,
+          },
           new Map(jobs).set(id, next),
         ]
       }),
@@ -855,7 +1000,9 @@ export const make = Effect.gen(function* () {
       Effect.tap((result) => result.live ? Effect.sync(changedLive) : Effect.void),
       Effect.uninterruptible,
     )
+    if (result.cancel) yield* result.cancel
     if (result.info && result.done) yield* Deferred.succeed(result.done, result.info)
+    if (result.done) yield* updated(result.listed)
     if (result.scope) yield* Scope.close(result.scope, Exit.void)
     if (result.generation) yield* consume(id, result.generation)
     return result.info
@@ -899,7 +1046,9 @@ export const make = Effect.gen(function* () {
   const runningBackground: Interface["runningBackground"] = SynchronizedRef.get(state.jobs).pipe(
     Effect.map((jobs) =>
       [...jobs.values()].flatMap((job) =>
-        job.isBackgrounded && job.info.status === "running" && job.recovery ? [job.recovery] : [],
+        job.isBackgrounded && job.info.status === "running" && !job.settling && !job.consumed && job.recovery
+          ? [job.recovery]
+          : [],
       ),
     ),
     Effect.withSpan("Job.runningBackground"),
@@ -911,12 +1060,96 @@ export const make = Effect.gen(function* () {
         yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie)
         bumpUnsafe()
         const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
-        if (!entry || entry[1].info.status === "running") return jobs
+        if (!entry) return jobs
+        // Still-running work keeps its entry, but must not persist its row again when it settles.
+        if (entry[1].info.status === "running") return new Map(jobs).set(entry[0], { ...entry[1], consumed: true })
         const next = new Map(jobs)
         next.delete(entry[0])
         return next
       }),
     ),
+  )
+
+  const currentGeneration: Interface["currentGeneration"] = Effect.fn("Job.currentGeneration")(function* (id) {
+    const job = (yield* SynchronizedRef.get(state.jobs)).get(id)
+    if (!job) return undefined
+    return { generation: job.generation, running: job.info.status === "running" && !job.settling }
+  })
+
+  const isCancelled: Interface["isCancelled"] = Effect.fn("Job.isCancelled")(function* (id) {
+    return (yield* SynchronizedRef.get(state.jobs)).get(id)?.cancelledByCaller === true
+  })
+
+  const prepareSubagentReport: Interface["prepareSubagentReport"] = Effect.fn("Job.prepareSubagentReport")(
+    function* (id, boundGeneration) {
+      return yield* SynchronizedRef.modify(state.jobs, (jobs): readonly [SubagentReportState, Map<string, Active>] => {
+        const job = jobs.get(id)
+        // A generation reports at most once, even when an earlier attempt only observed a cancel.
+        if (!job?.isBackgrounded || job.reported || !job.info.notificationID || job.recovery?.kind !== "subagent") {
+          return [{ mode: "none" }, jobs]
+        }
+        const live = job.info.status === "running" && !job.settling
+        // A cancel within this busy period already consumed the live entry, but it still belongs
+        // here. A creation-tick interruption never bound a generation, so any cancel matches.
+        const cancelled =
+          job.info.status === "cancelled" && (boundGeneration === undefined || job.generation === boundGeneration)
+        if (!live && !cancelled) return [{ mode: "none" }, jobs]
+        const updated: Active = {
+          ...job,
+          reported: true,
+          ...(job.info.status === "running" ? { settling: true } : {}),
+        }
+        const next = new Map(jobs).set(id, updated)
+        return [
+          {
+            mode: "background",
+            notificationID: job.info.notificationID,
+            recovery: job.recovery,
+            startedAt: job.info.started_at,
+          },
+          next,
+        ]
+      })
+    },
+  )
+
+  // Called from inside Bus.publish's BEGIN IMMEDIATE commit callback: pure SQL only, never state.jobs.
+  const recordSubagentReport: Interface["recordSubagentReport"] = Effect.fn("Job.recordSubagentReport")(
+    function* (report) {
+      const now = yield* Clock.currentTimeMillis
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: report.notificationID,
+          id: report.recovery.childSessionID,
+          session_id: report.recovery.parentSessionID,
+          child_session_id: report.recovery.childSessionID,
+          kind: "subagent",
+          title: report.recovery.description,
+          status: report.status,
+          output: report.output ?? null,
+          error: report.error ?? null,
+          recovery: report.recovery,
+          time_created: report.startedAt ?? now,
+          time_updated: now,
+        })
+        .onConflictDoUpdate({
+          target: JobTable.notification_id,
+          set: {
+            status: report.status,
+            output: report.output ?? null,
+            error: report.error ?? null,
+            recovery: report.recovery,
+            time_updated: now,
+          },
+        })
+        .run()
+        .pipe(Effect.orDie)
+    },
+  )
+
+  const deleteBackgroundRow: Interface["deleteBackgroundRow"] = Effect.fn("Job.deleteBackgroundRow")((notificationID) =>
+    db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie, Effect.asVoid),
   )
 
   return Service.of({
@@ -930,13 +1163,20 @@ export const make = Effect.gen(function* () {
     cancelSession,
     pendingBackground,
     runningBackground,
+    // ACF: CP-ocp-065 C-2. Lists only generations whose gate is open: a gated one has no record until `ready`.
+    backgroundJobs: SynchronizedRef.get(state.jobs).pipe(
+      Effect.flatMap((jobs) => SynchronizedRef.make(new Map([...jobs].filter(([, job]) => job.gate.ready)))),
+      Effect.flatMap((jobs) => JobList.read(db, jobs)),
+    ),
     completeBackground,
+    // ACF: CP-ocp-065/082/116.
     attach,
     ready,
     release,
     seal,
     mark,
     marks: marksOf,
+    admitted,
     live,
     liveNow,
     liveVersion: () => liveness.version,
@@ -945,9 +1185,14 @@ export const make = Effect.gen(function* () {
     changed,
     bump,
     generations: Effect.sync(() => counter.generations),
+    isCancelled,
+    currentGeneration,
+    prepareSubagentReport,
+    recordSubagentReport,
+    deleteBackgroundRow,
   })
 })
 
 const layer = Layer.effect(Service, make)
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node] })
+export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, Bus.node] })

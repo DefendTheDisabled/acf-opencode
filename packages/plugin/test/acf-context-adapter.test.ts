@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { Clock, Effect, Exit, Option, Scope } from "effect"
-import { LLMRequest } from "@opencode/ai/effect"
+import type { LLMRequest } from "@opencode/ai/effect"
 import { AnthropicMessages } from "@opencode/ai/protocols"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
@@ -14,12 +14,12 @@ import { contextFromEffect } from "../src/promise/acf-context-adapter"
 const sessionID = Session.ID.make("ses_sync_adapter")
 const agent = Agent.ID.make("build")
 const model = { id: Model.ID.make("model"), providerID: Provider.ID.make("provider") }
-const request = new LLMRequest({
+const request: LLMRequest = {
   model: AnthropicMessages.route.model({ provider: "provider", id: "model" }),
   system: [],
   messages: [],
   tools: [],
-})
+}
 const facts: PreRenderFacts = {
   sessionID,
   agent,

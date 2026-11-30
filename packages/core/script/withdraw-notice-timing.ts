@@ -369,9 +369,12 @@ const layerFor = (file: string, provider: ProviderState) =>
     ),
     Snapshot.node.replace(Snapshot.noopLayer),
     ToolOutput.node.replace(outputs),
-    McpTool.node.replace(Layer.mock(McpTool.Service, { flush: () => Effect.void })),
+    McpTool.node.replace(Layer.mock(McpTool.Service, { flush: Effect.void, flushWithBootGrace: Effect.void })),
     SessionRunnerModel.node.replace(
-      Layer.succeed(SessionRunnerModel.Service, { resolve: () => Effect.succeed(resolved(provider.variant)) }),
+      Layer.succeed(SessionRunnerModel.Service, {
+        select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+        resolve: () => Effect.succeed(resolved(provider.variant)),
+      }),
     ),
     ModelService.node.replace(
       Layer.mock(ModelService.Service, { available: () => Effect.succeed([]), get: () => Effect.succeed(undefined) }),
@@ -579,7 +582,7 @@ const notice = (sessionID: Session.ID, key: string) => ({
 const enroll = (h: Harness, sessionID: Session.ID, attempt = 0): Effect.Effect<void> =>
   Effect.gen(function* () {
     yield* h.sessions.prompt({ sessionID, text: "enroll", resume: false }).pipe(Effect.orDie)
-    yield* h.runner.drain({ sessionID, force: false }).pipe(Effect.orDie)
+    yield* h.runner.drain({ sessionID }).pipe(Effect.orDie)
     const state = yield* h.store.session(sessionID)
     if (state?.owner === "icm" && h.holds.epoch(sessionID) !== undefined) return
     if (attempt >= 2)
@@ -675,7 +678,7 @@ const startHold = Effect.fnUntraced(function* (h: Harness, sessionID: Session.ID
   const control = yield* h.admission
     .admitCompaction({ sessionID, id: SessionMessage.ID.create(), delivery: "queue" })
     .pipe(Effect.orDie)
-  const run = yield* h.runner.drain({ sessionID, force: false }).pipe(Effect.orDie, Effect.forkScoped)
+  const run = yield* h.runner.drain({ sessionID }).pipe(Effect.orDie, Effect.forkScoped)
   const started = yield* Deferred.await(plan.started).pipe(Effect.timeoutOption(Duration.seconds(5)))
   return {
     tag,

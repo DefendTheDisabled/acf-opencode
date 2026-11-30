@@ -10,17 +10,20 @@ export const EventHandler = HttpApiBuilder.group(Api, "server.event", (handlers)
     const feed = yield* EventFeed.Service
     return handlers.handleRaw("event.subscribe", (ctx) =>
       Effect.gen(function* () {
-        // ACF: CP-int-017. The first frame names this stream's own subscription, which server info lists while it is open.
+        // The first frame names this stream twice: `stream`, upstream's address (#63998, the subscription's `id`), which
+        // experimental.space.subscribe accepts; and ACF: CP-int-017's experimental.subscription, the stream's own
+        // subscription ID, which server info lists while it is open. The subscription's scope is the body stream's, so
+        // the ID leaves the list once the stream has ended. test/event-stream-ids.test.ts pins these wire names.
         const output = Stream.unwrap(
-          feed.open(ctx.query.types).pipe(
+          feed.subscribe(ctx.query.types).pipe(
             Effect.map((subscription) =>
               Stream.make(
                 EventFeed.frame({
                   id: Event.ID.create(),
                   type: "server.connected",
-                  data: { experimental: { subscription: subscription.id } },
+                  data: { stream: subscription.id, experimental: { subscription: subscription.subscription } },
                 } as const),
-              ).pipe(Stream.concat(subscription.stream)),
+              ).pipe(Stream.concat(subscription.events)),
             ),
           ),
         )

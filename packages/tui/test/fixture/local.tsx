@@ -1,7 +1,7 @@
 import { testRender } from "@opentui/solid"
 import type { AgentInfo, ModelInfo, SessionInfo } from "@opencode/client"
 import path from "node:path"
-import { ConfigProvider, type Info } from "../../src/config"
+import { ConfigProvider } from "../../src/config"
 import { ArgsProvider, type Args } from "../../src/context/args"
 import { ClientProvider } from "../../src/context/client"
 import { DataProvider, useData } from "../../src/context/data"
@@ -26,9 +26,9 @@ export async function renderLocal(
     sessions?: SessionInfo[]
     preferences?: Partial<ModelPreference>
     args?: Args
+    // Keep native fixture options and the ACF CP-int-014b experiment state for the real colour resolver.
+    config?: Parameters<typeof createTuiResolvedConfig>[0]
     fetch?: FetchHandler
-    // ACF: CP-int-014b — drive the real native colour resolver under either experiment state.
-    config?: Info
   } = {},
 ) {
   const temporary = await tmpdir()

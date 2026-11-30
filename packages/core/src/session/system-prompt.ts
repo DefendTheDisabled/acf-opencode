@@ -1,5 +1,6 @@
 export * as SessionSystemPrompt from "./system-prompt.js"
 
+// ACF: Current and legacy harness tags and background notices; pinned in test/acf-harness-input-line.test.ts.
 import PROMPT from "./runner/prompt/system.txt"
 
 export function make(tools: string[]) {

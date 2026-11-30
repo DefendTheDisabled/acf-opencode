@@ -19,7 +19,8 @@ const cacheRequest = ai.request({
   model,
   system: LARGE_CACHEABLE_SYSTEM,
   prompt: "Say hi.",
-  generation: { maxTokens: 16, temperature: 0 },
+  maxTokens: 16,
+  temperature: 0,
   promptCacheKey: "recorded-cache-test",
 })
 
@@ -29,7 +30,7 @@ const frontierRequest = ai.request({
   model: OpenAI.configure({ apiKey: process.env.OPENAI_API_KEY ?? "fixture" }).responses("gpt-6.2-sol"),
   system: LARGE_CACHEABLE_SYSTEM,
   prompt: "Say hi.",
-  generation: { maxTokens: 64 },
+  maxTokens: 64,
   promptCacheKey: "recorded-cache-test-gpt-6-2",
   providerOptions: { reasoningEffort: "low" },
 })
