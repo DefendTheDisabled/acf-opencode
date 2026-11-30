@@ -1,10 +1,12 @@
 // ACF: CP-ocp-113 K-T-C13 and K-T-C14, the statement trace (a named gate before CP-ocp-115 9.1; C13, C14, C22).
 // Native's close routes run from native's parts, on a home where K is below `stored` and on one where K is `stored`.
-// Every statement Core's own client sends to bun:sqlite passes `Database.prototype.query`
-// (`database/sqlite.bun.ts`); the trace keeps those naming Interlink's tables and the transaction statements. Below
-// `stored` each route's trace is byte-equal to the one this file captured at the base, acf-main-v2 7881876820
-// (before K), committed beside it as `close-statements.base.json`; at `stored` it is equal but for K's one marker
-// term. This file runs unchanged at the base: it touches K only on the `stored` side, through a dynamic import.
+// Every statement Core's own client sends to bun:sqlite passes `Database.prototype.query` (@effect/sql-sqlite-bun,
+// configured in `database/sqlite.bun.ts`); the trace keeps those naming Interlink's tables and the transaction
+// statements. Below `stored` each route's trace is byte-equal to the one this file captured at the base, the line K
+// merges into without K (first acf-main-v2 7881876820; re-captured at the v2.4.3 merge line b418ce8acc, whose SQLite
+// client writes its transaction statements in capitals), committed beside it as `close-statements.base.json`; at
+// `stored` it is equal but for K's one marker term. This file runs unchanged at the base: it touches K only on the
+// `stored` side, through a dynamic import.
 // Capture (at the base only): ACF_CAPTURE_CLOSE_STATEMENTS=<absolute file> writes the fixture instead of comparing.
 import { afterAll, expect } from "bun:test"
 import Sqlite from "bun:sqlite"
@@ -109,7 +111,7 @@ const base = (): Record<string, string[]> =>
 afterAll(() => {
   proto.query = original
   if (capture !== undefined)
-    writeFileSync(capture, JSON.stringify({ base: "7881876820", routes: captured }, null, 2) + "\n", "utf8")
+    writeFileSync(capture, JSON.stringify({ base: "b418ce8acc", routes: captured }, null, 2) + "\n", "utf8")
 })
 
 const id = (value: string) => value as SessionMessage.ID

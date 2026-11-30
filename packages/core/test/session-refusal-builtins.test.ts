@@ -1200,8 +1200,9 @@ describe("CP-ocp-103 T-17: a Location with Interlink off sends the request a bui
 })
 
 // ACF: CP-ocp-113 K-T-T17 (a), (b): a never-joined Location (Interlink on, no enrolment fact) and an off one send the
-// request bytes this file captured at the base, acf-main-v2 without K (first 7881876820; re-captured at 498f09363a,
-// whose CP-ocp-123 changed the interlink tool's description), committed beside it as
+// request bytes this file captured at the base, the line K merges into without K (first acf-main-v2 7881876820;
+// re-captured at 498f09363a, whose CP-ocp-123 changed the interlink tool's description, and at the v2.4.3 merge line
+// b418ce8acc), committed beside it as
 // `session-refusal-builtins.t17-base.json`. The capture ran this file there with only this block selected
 // (`-t "K-T-T17"`) and ACF_CAPTURE_T17_REQUESTS=<absolute file>. The machine's temporary root is masked (it names
 // the user's folder and differs between machines); the bytes are the capturing platform's (a tool's description
@@ -1242,7 +1243,7 @@ describe.skipIf(t17Capture === undefined && t17Base === undefined)(
         const on = (yield* recordRequests("on")).map(t17Mask)
         const off = (yield* recordRequests("off")).map(t17Mask)
         if (t17Capture !== undefined) {
-          const captured = { base: "498f09363a", platform: process.platform, on, off }
+          const captured = { base: "b418ce8acc", platform: process.platform, on, off }
           writeFileSync(t17Capture, JSON.stringify(captured, null, 2) + "\n", "utf8")
           return
         }
