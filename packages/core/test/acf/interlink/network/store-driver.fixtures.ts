@@ -3,16 +3,23 @@ import { Database } from "bun:sqlite"
 import { Effect, Scope } from "effect"
 import { SqlClient } from "effect/sql"
 import { EffectDrizzleSqlite } from "../../../../src/database/drizzle/index.js"
-import { Sqlite } from "../../../../src/database/sqlite.js"
 import { sqliteLayer } from "../../../../src/database/sqlite.bun.js"
 import type { Busy, ValidatedSnapshot } from "../../../../src/acf/interlink/network/contract.js"
 
 export type Driver = {
-  native: Database
+  /**
+   * Core's one SQLite connection: `inTransaction` is its handle's own flag. The client keeps the handle private, so the
+   * flag is read through the connection its `reserve` yields, whose `isTransaction` returns the handle's `inTransaction`.
+   */
+  native: { readonly inTransaction: boolean }
   observer: Database
   client: SqlClient.SqlClient
   db: Effect.Success<ReturnType<typeof EffectDrizzleSqlite.makeWithDefaults>>
 }
+
+/** The client's connection object: @effect/sql-sqlite-bun's carries `isTransaction`, its handle's `inTransaction`. */
+const flagged = (value: unknown): value is { isTransaction: () => unknown } =>
+  typeof value === "object" && value !== null && "isTransaction" in value && typeof value.isTransaction === "function"
 
 export function withDriver<A, E>(
   filename: string,
@@ -20,10 +27,17 @@ export function withDriver<A, E>(
 ): Promise<A> {
   return Effect.runPromise(
     Effect.gen(function* () {
-      const native = yield* Sqlite.Native
-      if (!(native instanceof Database))
-        return yield* Effect.die(new Error("The fixture did not receive Core's Bun SQLite handle"))
       const client = yield* SqlClient.SqlClient
+      // The client has one connection (its permit guards it), so the connection `reserve` yields is the one every
+      // statement and transaction runs on; reading the flag takes no permit.
+      const connection: unknown = yield* Effect.scoped(client.reserve).pipe(Effect.orDie)
+      if (!flagged(connection))
+        return yield* Effect.die(new Error("The fixture did not receive Core's SQLite connection"))
+      const native = {
+        get inTransaction(): boolean {
+          return connection.isTransaction() === true
+        },
+      }
       const db = yield* EffectDrizzleSqlite.makeWithDefaults()
       for (const pragma of [
         "journal_mode = WAL",
