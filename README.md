@@ -222,8 +222,9 @@ all sessions, newest first. [User Tasks in detail](docs/acf/interlink.md#user-ta
 _Interlink networking, phase 1a: off until a home is enrolled._ Interlink can link separate OpenCode homes on one
 computer, over loopback with mutual TLS. A home is a set of configuration, data and state folders with its own service
 and database. A home takes part only after it is enrolled, with the home stopped; until then it starts as before.
-[ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) describes it (*Interlink between homes on one computer*); its design and
-tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115. Later phases, linking a user's homes on their other machines and then
+[Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how to enroll two homes and
+what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink between homes on one
+computer*), and its design and tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115. Later phases, linking a user's homes on their other machines and then
 team networks, are direction only.
 
 #### Sessions window
