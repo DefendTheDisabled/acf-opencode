@@ -344,7 +344,21 @@ async function functionalRows(kit: NthKit, a: Home, samples: TimingSample[], sam
  * One C20 start, recorded as it goes: attempted when pushed, its fenced stream and sample once started, completed only
  * once active, linked and gracefully stopped. A failure is kept on the entry and rethrown.
  */
-async function timedStart(kit: NthKit, a: Home, starts: TimingStart[]) {
+/**
+ * One start's cut stream read again once its links line reads on, for boot publication (reported only). `complete`
+ * means the stream from sequence 1 to a second clock beacon is contiguous; a broken one is kept as not complete and
+ * never changes C20's outcome.
+ */
+type Publication = {
+  readonly start: number
+  readonly pid?: number
+  readonly birth: unknown
+  readonly complete: boolean
+  readonly fence: unknown
+  readonly cuts: readonly Cut[] | null
+}
+
+async function timedStart(kit: NthKit, a: Home, starts: TimingStart[], publications: Publication[]) {
   const entry: TimingStart = { start: starts.length + 1, completed: false }
   starts.push(entry)
   try {
@@ -355,6 +369,11 @@ async function timedStart(kit: NthKit, a: Home, starts: TimingStart[]) {
       problemsFact(activeProblems(started.trace, process.platform), "The start was not an active, leased start")
       const own = await ownLinks(a, "a", kit.model, `FixtureNTHTiming${entry.start}`)
       requireFact(own.links.type === "on", `The active start's links line read ${JSON.stringify(own.links)}, not on`)
+      // Publication follows ready on Linux, so the C20 fence can end before it: read the stream again now links are on.
+      const linked = await started.carrier.clockBeacon().catch(() => undefined)
+      const through = linked ? fencedCuts(started.carrier.events, linked) : undefined
+      publications.push({ start: entry.start, pid: started.child.process.pid, birth: started.child.birth ?? null,
+        complete: through !== undefined, fence: linked ?? null, cuts: through ?? null })
     })
     entry.completed = true
   } catch (error) {
@@ -375,13 +394,14 @@ async function noTestHomeTiming(kit: NthKit) {
   const { a } = await provision(kit, false)
   await enrolled(kit, a)
   const starts: TimingStart[] = []
+  const publications: Publication[] = []
   const file = path.join(homes.run.privateDir, `${C20_RECORD}.json`)
   await attempt(rows.timing, async () => {
     let failure: string | undefined
     let judged: ReturnType<typeof c20Record> | undefined
     let malformed: string[] = []
     try {
-      for (let index = 0; index < TIMING_STARTS; index++) await timedStart(kit, a, starts)
+      for (let index = 0; index < TIMING_STARTS; index++) await timedStart(kit, a, starts, publications)
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error)
       throw error
@@ -400,6 +420,12 @@ async function noTestHomeTiming(kit: NthKit) {
         : record(homes, C20_RECORD, content)
       // The record of a failed schedule, or a refused one, is best effort; the case's own failure is what stands.
       await (failure === undefined && !malformed.length ? written : written.catch(() => undefined))
+      // Boot publication is reported, not scored here; its record never changes C20's outcome.
+      await record(homes, "nth-c20-publication", {
+        suite: "h-no-test-home-timing", run: homes.run.id,
+        reportedOnly: "Boot publication per start: each completed start's cut stream read again once its links line read on",
+        clock: "child monotonic, integer ms", starts: publications,
+      }).catch(() => undefined)
     }
     if (malformed.length)
       throw new CaseInconclusive(`C20: the timing record is malformed and was not written as ${C20_RECORD}.json: ${malformed.join("; ")}`)
