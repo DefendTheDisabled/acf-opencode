@@ -40,7 +40,9 @@ export type FirstTaskPromptEvent = NonNullable<ReturnType<typeof firstTaskPrompt
 
 /** Actual delay in Core's ordinary project prompt hook. Never changes the event's prompt or origin. */
 export function installS74Prompt(ms: number, send: (event: FirstTaskPromptEvent) => void) {
+  // oxlint-disable-next-line no-restricted-globals -- The fixture hook is a Symbol.for-keyed property of globalThis, which has no typed slot.
   if (ms !== s74PromptDelay || Reflect.has(globalThis, bridge)) throw new Error("Unexpected S74 prompt delay")
+  // oxlint-disable-next-line no-restricted-globals -- Installs the same Symbol.for-keyed fixture hook on globalThis.
   Reflect.set(globalThis, bridge, async (event: unknown) => {
     const first = firstTaskPrompt(event)
     if (!first) return
@@ -52,5 +54,6 @@ export function installS74Prompt(ms: number, send: (event: FirstTaskPromptEvent)
     if (remaining > 0) await sleep(remaining, undefined, { ref: false })
     send({ type: "s74-first-prompt", phase: "elapsed", ...first, ...fixtureClock() })
   })
+  // oxlint-disable-next-line no-restricted-globals -- Removes the same Symbol.for-keyed fixture hook from globalThis.
   return () => Reflect.deleteProperty(globalThis, bridge)
 }
