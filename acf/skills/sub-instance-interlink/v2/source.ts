@@ -80,8 +80,11 @@ export function noteMissingRipgrep(launch: LaunchDescription): void {
 // Bun 1.4.4 direct invocation requires --config=<file>; the separated spelling can exit 0 without running the entry.
 const configArg = (driver: string) => `--config=${join(dirname(driver), "bunfig.toml")}`
 export const bunArgv = (launch: LaunchDescription): string[] => [launch.bun, configArg(launch.driver), "--no-env-file", "--no-install"]
+// No `--conditions=browser` (here, which viewers and owned `serve --service` children use, or in linuxAttachRecipe): it
+// resolves solid-js and solid-js/web to their browser builds, and on OpenTUI 0.9 a Windows viewer started that way died at
+// start with "document is not defined". acf's own launcher runs the TUI and the service without it.
 export const nativeArgv = (build: Build, launch: LaunchDescription): string[] =>
-  [...bunArgv(launch), "--conditions=browser", "--preload", build.preload, build.entry]
+  [...bunArgv(launch), "--preload", build.preload, build.entry]
 const posixQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`
 export const shellQuote = (value: string) => process.platform === "win32" ? `'${value.replaceAll("'", "''")}'` : posixQuote(value)
 export function driverRecipe(launch?: LaunchDescription): string {
@@ -93,7 +96,7 @@ export function linuxAttachRecipe(directory: string, url: string, sessionID: str
   // Unset ambient hints even for an external attach launched from another owned viewer's terminal.
   const variables = VIEWER_ROOT_ENVS.flatMap((key) => hints[key] === undefined ? [] : [`${key}=${hints[key]}`])
   return ["/usr/bin/env", ...VIEWER_ROOT_ENVS.flatMap((key) => ["-u", key]), ...variables,
-    process.execPath, configArg(DRIVER), "--no-env-file", "--no-install", "--conditions=browser",
+    process.execPath, configArg(DRIVER), "--no-env-file", "--no-install",
     "--preload", join(root, "packages", "tui", "node_modules", "@opentui", "solid", "scripts", "preload.js"),
     join(root, "packages", "cli", "src", "index.ts"), directory, "--server", url, "--session", sessionID].map(posixQuote).join(" ")
 }

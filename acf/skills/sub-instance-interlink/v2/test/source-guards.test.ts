@@ -1,11 +1,11 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test"
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { delimiter, dirname, join } from "node:path"
+import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { captureLaunch, checkCandidates, checkNativeBun, cleanCommit, gitDiagnostic, gitRead, linuxAttachRecipe, optionalPowerShellDirectory, samePendingBuild, workingSource } from "../source.ts"
 import { assertFreshHome, assertOwnedLocation, assertTestPaths, acquireLock, atomicJson, authorityPath, ensureStateRoot, noRedirect, pathWithin, releaseLock, requireStateRoot, sameNativePath, samePath,
-  SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, scratchHome, validateLaunch, viewerRootHints } from "../state.ts"
+  DRIVER, SCRATCH_ROOT_ENV, STATE_ROOT_ENV, TEST_MODE_ENV, TEST_ROOT_ENV, VIEWER_ROOT_ENVS, scratchHome, validateLaunch, viewerRootHints } from "../state.ts"
 import { TEST_ROOT, fixtureLaunch, fixtureScope } from "./fixtures.ts"
 
 const scope = fixtureScope("source")
@@ -297,7 +297,7 @@ test("Q2a literal Bun config runs entry AND preload and ignores caller-local Bun
   }
   expect(run(["--no-env-file", "--no-install", entry])[0]).toBe("unwanted caller preload")
   const args = ["space value", "trailing path\\", "apostrophe's value", "semi;colon"]
-  expect(run([`--config=${config}`, "--no-env-file", "--no-install", "--conditions=browser", "--preload", preload, entry, ...args]))
+  expect(run([`--config=${config}`, "--no-env-file", "--no-install", "--preload", preload, entry, ...args]))
     .toEqual(["explicit preload ran", JSON.stringify({ entry: Bun.version, argv: args })])
 })
 test.skipIf(process.platform !== "linux")("the Linux attach recipe passes exact quoted paths to env, not shell fragments", () => {
@@ -310,6 +310,15 @@ test.skipIf(process.platform !== "linux")("the Linux attach recipe passes exact 
   expect(argv.slice(0, 10)).toEqual(["/usr/bin/env", ...VIEWER_ROOT_ENVS.flatMap((key) => ["-u", key]),
     ...VIEWER_ROOT_ENVS.map((key, index) => `${key}=${[control, scratch, base][index]}`)])
   expect(argv.slice(-5)).toEqual([root, "--server", "http://127.0.0.1:28920", "--session", "ses_root"])
+  // The producer's own Bun, config, flags, preload and entry, exactly: an extra flag between the checked ends, such as
+  // --conditions=browser (whose browser builds OpenTUI 0.9's TUI cannot run), must fail here rather than pass unseen.
+  const checkout = resolve(dirname(DRIVER), "..", "..", "..")
+  const launch = [process.execPath, `--config=${join(dirname(DRIVER), "bunfig.toml")}`, "--no-env-file", "--no-install", "--preload",
+    join(checkout, "packages", "tui", "node_modules", "@opentui", "solid", "scripts", "preload.js"), join(checkout, "packages", "cli", "src", "index.ts")]
+  expect(argv.slice(10, -5)).toEqual(launch)
+  expect(argv).toHaveLength(10 + launch.length + 5)
+  const old = [...argv.slice(0, 14), "--conditions=browser", ...argv.slice(14)] // the pre-fix recipe's shape
+  expect(old.slice(10, -5)).not.toEqual(launch)
 })
 
 test("the process fixture confines roots even with forged env; a different in-scope namespace still has no provisioning rights", async () => {

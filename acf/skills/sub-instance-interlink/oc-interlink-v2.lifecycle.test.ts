@@ -761,7 +761,7 @@ describe("C3 confinement, source command grammar and secret boundary", () => {
     expect(scratchEnvironment(f.home, f.database, build, { PATH: join(TEST_ROOT, "other") }, f.launch).PATH).toBe(env.PATH)
     expect(bunArgv(f.launch)).toEqual([f.launch.bun, `--config=${join(import.meta.dir, "bunfig.toml")}`, "--no-env-file", "--no-install"])
     const spaced = { ...build, preload: join(TEST_ROOT, "with space", "preload.js") }
-    expect(nativeArgv(spaced, f.launch)).toEqual([...bunArgv(f.launch), "--conditions=browser", "--preload", spaced.preload, spaced.entry])
+    expect(nativeArgv(spaced, f.launch)).toEqual([...bunArgv(f.launch), "--preload", spaced.preload, spaced.entry])
     expect(scratchEnvironment(f.home, f.database, spaced, {}, f.launch).BUN_OPTIONS).toBeUndefined()
     expect(commandMatches(f.child, serviceCommand(f.lease))).toBe(true)
     expect(childMatches(f.lease, f.child)).toBe(true)
