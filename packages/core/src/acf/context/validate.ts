@@ -37,6 +37,8 @@ export interface ValidationInput {
   readonly rows: readonly StoredRow[]
   readonly entries: readonly RecordEntry[]
   readonly owner: string
+  /** Latest cross-owner takeover; limits retirement, not identity, ownership or validation of targets. */
+  readonly tenureStart?: number
   readonly newest: number
   /** Host integrity: Core binds the newest non-note row other than an assistant without time.completed. */
   readonly bound?: StoredRow
@@ -190,6 +192,19 @@ export const live = (entries: readonly RecordEntry[]) => {
 /** Host integrity (coverage): carrier plus every linked record, including retired members; IDs stay record IDs. */
 export const unit = (entry: RecordEntry) =>
   entry.unit ?? (entry.record.kind === "carrier" ? entry.record.id : undefined)
+
+/** Pre-tenure persisted records remain readable but cannot be roots or links of either retirement walk.
+ * Scope stored entries before adding newly submitted records (which have no durable creation seq yet). */
+export function retirementScope(entries: readonly RecordEntry[], ids: readonly string[], tenureStart?: number) {
+  if (tenureStart === undefined) return { entries, ids }
+  const history = new Set<string>()
+  const current = entries.filter((entry) => {
+    if (entry.createdSeq >= tenureStart) return true
+    history.add(entry.record.id)
+    return false
+  })
+  return { entries: current, ids: ids.filter((id) => !history.has(id)) }
+}
 
 /** Shared mechanism / host integrity: all reached consumers, including already-retired ones, excluding roots.
  * Core content-change retirement additionally expands every reached unit; owner retirement must not.
@@ -597,15 +612,15 @@ export function validate(input: CommitInput | ImportCommitInput, context: Valida
     map.add(label.messageID)
     ordinals.add(label.ordinal)
   }
-  const entries = [...context.entries, ...records]
-  const reached = closure(entries, retire)
-  const previous = new Set(entries.filter((entry) => entry.retired).map((entry) => entry.record.id))
+  const scope = retirementScope(context.entries, retire, context.tenureStart)
+  const reached = closure([...scope.entries, ...records], scope.ids)
+  const previous = new Set(scope.entries.filter((entry) => entry.retired).map((entry) => entry.record.id))
   return {
     rejected,
     normalized,
     records,
     /** Apply every reached stamp, including earlier-author re-attribution of an already-retired consumer. */
-    retire: [...new Set([...retire, ...reached])],
+    retire: [...new Set([...scope.ids, ...reached])],
     closure: reached.filter((id) => !previous.has(id)),
   }
 }

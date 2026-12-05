@@ -39,13 +39,14 @@ import {
   goals,
   keepOnly,
   live,
+  retirementScope,
   validate,
   type RecordEntry,
 } from "../../../src/acf/context/validate.js"
 import { select } from "./population.js"
 import { fork, type ForkInput } from "./fork.js"
 import type { WaitingEntry } from "./suite.js"
-import { materialize, handovers, type HandoverInput, type HandoverResult } from "./handover.js"
+import { materialize, handovers, marking, type HandoverInput, type HandoverResult } from "./handover.js"
 import { noticeInbox, type NoticeInboxSnapshot } from "./fake-inbox.js"
 
 export interface Snapshot {
@@ -54,6 +55,7 @@ export interface Snapshot {
   clock: number
   owner?: string
   enrolledSeq?: number
+  tenureStart?: number
   handoverID?: SessionMessage.ID
   template: LabelTemplate | null
   /** Only projected waiting synthetics and their writer records; there is no cancellation or delivery history. */
@@ -75,7 +77,7 @@ export interface FakeOptions {
   readonly parentID?: Session.ID
   readonly caller?: string
   readonly snapshot?: Snapshot
-  /** False simulates an older host that does not advertise cache-anchor. */
+  /** False simulates a host from before the optional features, starting with cache-anchor. */
   readonly cacheAnchor?: boolean
   /** Test instrumentation only; real budgets remain HOOK_BUDGETS. */
   readonly budgets?: Partial<{ readonly [Key in keyof typeof HOOK_BUDGETS]: number }>
@@ -262,6 +264,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
       return {
         revision: state.revision,
         ...(state.owner ? { owner: state.owner, enrolledSeq: state.enrolledSeq } : {}),
+        ...(state.tenureStart === undefined ? {} : { tenureStart: state.tenureStart }),
         ...(state.fork ? { fork: state.fork } : {}),
         ...(settings.boundary === undefined ? {} : { population: select(state.rows, settings.boundary) }),
         rows: rows.map((row) => {
@@ -331,6 +334,7 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
         rows: state.rows,
         entries: state.entries,
         owner: caller,
+        tenureStart: state.tenureStart,
         newest: state.rows.at(-1)?.seq ?? -1,
         bound,
         goals: goals(state.rows),
@@ -421,32 +425,74 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     deliverBetweenAttempts: inbox.betweenAttempts,
     stageRevert: inbox.stageRevert,
     clearRevert: inbox.clearRevert,
-    async enroll(facts: PreRenderFacts): Promise<boolean> {
+    async enroll(facts: PreRenderFacts, input: Pick<HandoverInput, "resuming"> = {}): Promise<boolean> {
       for (const registration of registry.values()) {
         const owner = registration.input
-        if (state.owner !== undefined && state.owner !== owner.owner) continue
+        const previous = state.owner
+        const handover = state.handoverID
+        const base = state.revision
         const enrollment = state.enrolledSeq
-        const late = state.owner === undefined || state.handoverID !== undefined
+        const takeover = previous !== undefined && previous !== owner.owner
+        const authorized = () => {
+          if (previous === undefined || handover === undefined) return false
+          const row = state.rows.find((row) => row.message.id === handover)?.message
+          if (row?.type !== "compaction" || row.status !== "completed" || row.native?.messages !== undefined)
+            return false
+          const mark = marking(row)
+          return mark?.copyOf === undefined && mark?.handover?.owner === previous
+        }
+        if (takeover) {
+          checkSession(facts.sessionID)
+          if (!features.includes("owner-takeover") || input.resuming || !authorized()) continue
+        }
+        const valid = () =>
+          registry.get(owner.owner) === registration &&
+          state.enrolledSeq === enrollment &&
+          (!takeover ||
+            (state.owner === previous && state.handoverID === handover && state.revision === base && authorized()))
+        const late = !takeover && (previous === undefined || handover !== undefined)
         const key = JSON.stringify([registration.generation, facts.sessionID, facts.agent, facts.model])
-        const owns = decisions.has(key)
-          ? decisions.get(key)
-          : await call(
-              "owns",
-              async () => {
-                const value = await owner.owns(facts.sessionID, facts.agent, facts.model, { parentID: parent })
-                if (typeof value !== "boolean") throw new Error("owns must return a boolean")
-                return value
-              },
-              () => registry.get(owner.owner) === registration && state.enrolledSeq === enrollment,
-              late,
-            )
-        if (registry.get(owner.owner) !== registration || state.enrolledSeq !== enrollment) return drive.enroll(facts)
+        const owns =
+          decisions.has(key) && (!takeover || decisions.get(key) === false)
+            ? decisions.get(key)
+            : await call(
+                "owns",
+                async () => {
+                  const value = await owner.owns(facts.sessionID, facts.agent, facts.model, { parentID: parent })
+                  if (typeof value !== "boolean") throw new Error("owns must return a boolean")
+                  return value
+                },
+                valid,
+                late,
+              )
+        if (!valid()) return takeover ? false : drive.enroll(facts, input)
         runtime.gate = state.owner === undefined && owns === undefined
         if (owns === undefined) return false
         decisions.set(key, owns)
         if (owns === false) {
           if (state.owner !== undefined && state.handoverID === undefined) await drive.handover({}, facts)
           return false
+        }
+        if (takeover) {
+          // Synchronous test-state transition, not a model of the real transactional event or activation.
+          const revision = next()
+          state.entries = state.entries.map((entry) =>
+            entry.retired?.reason === "released" || entry.retired?.reason === "content-changed"
+              ? entry
+              : { ...entry, retired: { reason: "released", rev: revision } },
+          )
+          state.owner = owner.owner
+          state.revision = revision
+          state.enrolledSeq = revision
+          state.tenureStart = revision
+          state.handoverID = undefined
+          state.template = owner.labels ?? null
+          state.state = undefined
+          failures.clear()
+          runtime.reconcile = false
+          runtime.projected = undefined
+          runtime.status = "active"
+          return true
         }
         if (state.handoverID !== undefined) return drive.returned()
         if (state.owner !== undefined) return false
@@ -667,9 +713,10 @@ export function createFake(rows: readonly StoredRow[], options: FakeOptions) {
     },
     /** Models a target-content mismatch detected by Core, not an owner retirement. */
     async retire(ids: readonly string[]) {
-      const reached = new Set([...ids, ...closure(state.entries, ids, { units: true })])
+      const scope = retirementScope(state.entries, ids, state.tenureStart)
+      const reached = new Set([...scope.ids, ...closure(scope.entries, scope.ids, { units: true })])
       const retired = new Set(
-        state.entries
+        scope.entries
           .filter(
             (entry) =>
               reached.has(entry.record.id) && !["released", "content-changed"].includes(entry.retired?.reason ?? ""),
