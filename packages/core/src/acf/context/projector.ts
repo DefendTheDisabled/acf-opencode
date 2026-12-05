@@ -9,6 +9,7 @@ import type { Database } from "../../database/database.js"
 import { ContextStore } from "./store.js"
 import { ContextLabelMap } from "./label-map.js"
 import { ContextHandoverProjector } from "./handover-projector.js"
+import { ContextTakeover } from "./takeover.js"
 import { ContextCommitTable, ContextLabelTable, ContextRecordTable, ContextSessionTable } from "./tables.js"
 
 export class ContextStaleBase extends Schema.TaggedError<ContextStaleBase>()("ContextStaleBase", {
@@ -81,6 +82,46 @@ export const register = Effect.fn("ContextProjector.register")(function* (
         .pipe(Effect.orDie)
     })
   yield* bus.project(AcfContextEvent.Enrolled, (event) => enroll(event.data.sessionID, event.data, event.durable.seq))
+
+  yield* bus.project(AcfContextEvent.TakenOver, (event) =>
+    Effect.gen(function* () {
+      const { sessionID, previousOwner, handoverID, base, enrollment } = event.data
+      const current = yield* ContextStore.session(db, sessionID)
+      if (
+        current?.owner !== previousOwner ||
+        current.handoverID !== handoverID ||
+        current.revision !== base ||
+        enrollment.owner === previousOwner ||
+        !(yield* ContextTakeover.matches(db, sessionID, handoverID, previousOwner))
+      )
+        return yield* Effect.die(new ContextTakeover.Stale())
+      const seq = event.durable.seq
+      yield* db
+        .update(ContextRecordTable)
+        .set({ retired_rev: seq, retired_reason: "released" })
+        .where(and(eq(ContextRecordTable.session_id, sessionID), reversible))
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .update(ContextSessionTable)
+        .set({
+          owner: enrollment.owner,
+          owner_source: enrollment.source ?? null,
+          schema_version: ContextStore.CONTEXT_SCHEMA_VERSION,
+          api_version: enrollment.api,
+          template: enrollment.template,
+          handover_id: null,
+          enrolled_seq: seq,
+          revision: seq,
+          tenure_seq: seq,
+          state: null,
+          state_version: null,
+        })
+        .where(eq(ContextSessionTable.session_id, sessionID))
+        .run()
+        .pipe(Effect.orDie)
+    }),
+  )
 
   yield* bus.project(AcfContextEvent.Committed, (event) =>
     Effect.gen(function* () {

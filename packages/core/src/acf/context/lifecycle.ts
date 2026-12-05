@@ -16,7 +16,7 @@ import { ContextContent } from "./content.js"
 import { ContextStore } from "./store.js"
 import { ContextSnapshot } from "./snapshot.js"
 import { ContextReadingTable, ContextRecordTable, ContextSessionTable } from "./tables.js"
-import { closure } from "./validate.js"
+import { closure, retirementScope } from "./validate.js"
 
 type DB = Database.Interface["db"]
 // Like Bus's private route snapshots: facts accompany the projected event, never its serialized payload.
@@ -173,8 +173,10 @@ export const update = Effect.fn("ContextLifecycle.update")(function* (
     .map((row) => row.id)
   if (roots.length === 0) return
   const entries = yield* ContextStore.entries(db, event.data.sessionID)
-  const reached = new Set([...roots, ...closure(entries, roots, { units: true })])
-  const ids = entries
+  const scope = retirementScope(entries, roots, state.tenureStart)
+  if (scope.ids.length === 0) return
+  const reached = new Set([...scope.ids, ...closure(scope.entries, scope.ids, { units: true })])
+  const ids = scope.entries
     .filter(
       (entry) =>
         reached.has(entry.record.id) &&

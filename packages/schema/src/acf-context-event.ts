@@ -18,16 +18,19 @@ const template = Schema.Struct({
   minDigits: Schema.Int,
   close: Schema.String,
 })
+const enrollment = {
+  owner: Schema.String,
+  api: Schema.Int,
+  template: Schema.NullOr(template),
+  source: optional(Schema.NullOr(Schema.String)),
+}
 
 export const Enrolled = Event.durable({
   type: "context.enrolled",
   ...options,
   schema: {
     ...base,
-    owner: Schema.String,
-    api: Schema.Int,
-    template: Schema.NullOr(template),
-    source: optional(Schema.NullOr(Schema.String)),
+    ...enrollment,
   },
 })
 
@@ -85,14 +88,7 @@ export const Committed = Event.durable({
     labels: optional(Schema.NullOr(template)),
     delta: optional(Schema.Unknown),
     // Import-only internal facts. C0's public import API and its validation remain unchanged.
-    enrollment: optional(
-      Schema.Struct({
-        owner: Schema.String,
-        api: Schema.Int,
-        template: Schema.NullOr(template),
-        source: optional(Schema.NullOr(Schema.String)),
-      }),
-    ),
+    enrollment: optional(Schema.Struct(enrollment)),
     labelMap: optional(Schema.Array(Schema.Struct({ messageID: SessionMessage.ID, ordinal: Schema.Int }))),
   },
 })
@@ -119,6 +115,19 @@ export const HandedOver = Event.durable({
   },
 })
 
+/** A different owner starts from an exact, already committed handover. Not an ordinary enrollment. */
+export const TakenOver = Event.durable({
+  type: "context.takenOver",
+  ...options,
+  schema: {
+    ...base,
+    previousOwner: Schema.String,
+    handoverID: SessionMessage.ID,
+    base: Schema.Int,
+    enrollment: Schema.Struct(enrollment),
+  },
+})
+
 // Decode-only v1 history for persist:true hosts. No current publishers, projectors or public API exports.
 const released = Event.durable({
   type: "context.released",
@@ -131,4 +140,12 @@ const reenrolled = Event.durable({
   schema: { ...base, owner: Schema.String },
 })
 // Deliberately absent from SessionEvent.Definitions and the public event manifest.
-export const DurableDefinitions = Event.inventory(Enrolled, Committed, Retired, HandedOver, released, reenrolled)
+export const DurableDefinitions = Event.inventory(
+  Enrolled,
+  Committed,
+  Retired,
+  HandedOver,
+  TakenOver,
+  released,
+  reenrolled,
+)

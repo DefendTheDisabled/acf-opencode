@@ -7,8 +7,9 @@ export type * from "./acf-context-types.js"
  * kind. Optional record fields carry only non-presentation information. */
 export const CONTEXT_API_VERSION = 1
 /** Shared mechanism: named optional additions. Owners must not list `cache-anchor` in `requires`;
- * they work without it and can check `api.features` before declaring an anchor. */
-export const CONTEXT_API_FEATURES: readonly string[] = Object.freeze(["cache-anchor"])
+ * they work without it and can check `api.features` before declaring an anchor.
+ * `owner-takeover` advertises support, not permission; owners need not require it. */
+export const CONTEXT_API_FEATURES: readonly string[] = Object.freeze(["cache-anchor", "owner-takeover"])
 /** Host integrity: asynchronous wait budgets in ms; they cannot pre-empt synchronous owner work. */
 export const HOOK_BUDGETS = {
   owns: 50,

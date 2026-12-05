@@ -145,6 +145,7 @@ export const view = Effect.fn("ContextView.view")(function* (
         return {
           revision: state?.revision ?? 0,
           ...(state?.owner ? { owner: state.owner, enrolledSeq: state.enrolledSeq } : {}),
+          ...(state?.tenureStart === undefined ? {} : { tenureStart: state.tenureStart }),
           ...(state?.fork ? { fork: state.fork } : {}),
           ...(population ? { population } : {}),
           rows,

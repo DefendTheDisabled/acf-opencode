@@ -118,6 +118,7 @@ describe("public event manifest", () => {
         "context.committed.1",
         "context.retired.1",
         "context.handedOver.1",
+        "context.takenOver.1",
         "context.released.1",
         "context.reenrolled.1",
         "session.created.1",
@@ -200,6 +201,7 @@ describe("public event manifest", () => {
       "context.committed.1",
       "context.retired.1",
       "context.handedOver.1",
+      "context.takenOver.1",
       "context.released.1",
       "context.reenrolled.1",
     ]) {

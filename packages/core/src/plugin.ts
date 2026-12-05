@@ -363,6 +363,12 @@ const layer = Layer.effect(
     return Service.of({
       activate,
       contextInventory: () => observation,
+      // ACF: removal evidence also requires complete discovery; takeover only needs this activation to be settled.
+      contextActivation: (owner) => {
+        if (closed || pending.size > 0) return
+        const activation = active.get(Plugin.ID.make(owner))?.activation
+        if (activation && !activation.failure) return observation
+      },
       close,
       awaitActivation: ready.await,
       hold,

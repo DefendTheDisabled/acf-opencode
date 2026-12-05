@@ -76,6 +76,8 @@ export interface ContextRowMetadata {
  * in setup/teardown, manual-compaction ownership/selection, or code holding or awaited by a lock holder (including
  * cross-session lock cycles). An initially missing session gives the normal not-found error. A returned error means
  * nothing changed; an interrupted/detached caller with no result cannot infer whether the withdrawal committed.
+ * In the Promise form a hook's budget bounds only Core's wait. A withdrawal the hook started can still settle,
+ * and the plugin can receive its result, after Core stops waiting for the hook.
  */
 
 /** Shared mechanism: presentation-only products are not stored SessionMessage rows (whose IDs start with msg_). */
@@ -296,7 +298,8 @@ export interface RecordView {
   readonly unit?: string
   readonly masked: boolean
   /** Shared mechanism / host integrity: owner and closure stamps track undo; content-changed is permanent.
-   * Legacy released stamps stay decodable and permanent, but there is no release mutator. */
+   * A takeover stamps the previous history released, including owner/closure retirements, without replacing
+   * existing permanent stamps. Released is permanent, including legacy stamps; there is no release mutator. */
   readonly retired?: { readonly reason: "owner" | "closure" | "released" | "content-changed"; readonly rev: Revision }
   readonly meta?: unknown
   /** Shared mechanism: with bodies:true, the exact submitted value, not its normalized working copy. */
@@ -328,12 +331,19 @@ export interface View {
   readonly owner?: string
   /** Shared mechanism: the durable seq of the current enrollment, present exactly when owner is. It shares the durable
    * sequence with rows, commits, revisions and Reading.seq, so a reading belongs to this enrollment exactly when
-   * reading.seq > enrolledSeq. First enrollment, enroll-and-import and return from a handover set it. Handover
-   * keeps it with the owner and owner state; a return advances it without clearing that state. A fork child or
-   * transfer import copies it.
-   * A reading for a row created before it (including a retried step whose row predates a mid-step enrollment) is
+   * reading.seq > enrolledSeq. First enrollment, enroll-and-import, same-owner return and takeover set it.
+   * Handover keeps it; same-owner return advances it without clearing owner state. A fork child or transfer
+   * import copies it.
+   * A reading for a row created at or before it (including a retried step whose row predates enrollment) is
    * excluded, which is conservative. In a fork child, the View.fork.through rule still applies. */
   readonly enrolledSeq?: number
+  /** Durable seq of the latest takeover by a different owner. Absent before the first takeover, unchanged on
+   * same-owner return, and retained by rewind, fork and ACF-aware transfer even if the handover rows are not
+   * retained. Records with createdSeq < tenureStart stay readable, but are neither roots nor links of either
+   * the owner retirement closure or the Core content-change cascade. Not a cutoff on conversation rows.
+   * Takeover clears the old owner state and takes the new owner's registered template, null if unset.
+   * Surviving earlier commits and their deltas are history; old label echoes are not separately scrubbed. */
+  readonly tenureStart?: number
   /** Shared mechanism / host integrity: durable child provenance, independent of the copied latest owner state; -1 means no row was copied.
    * It belongs to the session context field, which a sanitized session export omits in full. */
   readonly fork?: { readonly parent: Session.ID; readonly through: number }
@@ -617,12 +627,17 @@ export interface RegisterInput {
    * status. As before, the next successful owns or OwnerHooks call clears that owns failure. Separately, an
    * OwnerHooks success resets its own count; the separate under-trigger floor-count reset adds no floor-success or owns settlement.
    * The two-failure counting does not apply to owns.
-   * In the enrollment path (no context row, no owner, or handed over), a late answer is used and cached with a warning
-   * while its registration and enrollment are current. In an enrolled session, a late answer is no answer:
-   * warning only, unchanged status, uncached; the session stays under its owner and a late decline never hands it over.
+   * First enrollment (no context row or owner) and same-owner return still use and cache a definite late answer
+   * with a warning while its registration and enrollment are current. In a managed enrolled session, a late answer
+   * is no answer: warning only, unchanged status, uncached; a late decline never hands it over.
+   * Core may ask about a session another owner handed over. Only a fresh, in-budget, current true takes it over,
+   * never a cached true. A decline, throw, timeout or late answer leaves it native. An in-budget decline is cached;
+   * a late answer of either value is no answer. Core can ask again at the next eligible load if no answer was received.
+   * No takeover while resuming an existing assistant. Keep owns a bounded predicate: manual compaction can
+   * already hold the inbox lock, so do not wait on work that needs it.
    * On a throw or a still-pending async answer at the budget, a session with no context row or owner stays managed
-   * for the gate but is not enrolled for that load, and Core asks again next load. A handed-over session stays
-   * native until a current true. Other hooks keep their existing overrun policy.
+   * for the gate but is not enrolled for that load, and Core asks again next load. Other hooks keep their existing
+   * overrun policy.
    * Answers are scoped to this registration and these session/agent/model inputs, and discarded on replacement
    * or when an import enrolls the session. parentID is immutable, so it does not change the answer cache key. */
   readonly owns: (session: Session.ID, agent: Agent.ID, model: Model.Ref, facts: OwnsFacts) => Effect.Effect<boolean>

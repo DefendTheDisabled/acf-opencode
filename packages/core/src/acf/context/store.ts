@@ -57,7 +57,7 @@ export const ensure = (db: DB) =>
         Effect.gen(function* () {
           yield* Effect.forEach(
             [
-              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, owner_source TEXT, handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, fork_parent TEXT, fork_through INTEGER)",
+              "CREATE TABLE IF NOT EXISTS _acf_context_session (session_id TEXT NOT NULL PRIMARY KEY REFERENCES session_v2(id) ON DELETE CASCADE, owner TEXT, owner_source TEXT, handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL, schema_version INTEGER NOT NULL, api_version INTEGER NOT NULL, revision INTEGER NOT NULL, state_version INTEGER, state TEXT, template TEXT, released_seq INTEGER, enrolled_seq INTEGER NOT NULL, tenure_seq INTEGER, fork_parent TEXT, fork_through INTEGER)",
               "CREATE TABLE IF NOT EXISTS _acf_context_record (session_id TEXT NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, id TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, targets TEXT NOT NULL, body TEXT NOT NULL, omission TEXT, author_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, author_seq INTEGER NOT NULL, created_seq INTEGER NOT NULL, commit_rev INTEGER NOT NULL, ordinal INTEGER NOT NULL, anchor_seq INTEGER, anchor_time INTEGER, unit TEXT, supersedes TEXT NOT NULL, target_message_id TEXT REFERENCES session_message(id) ON DELETE CASCADE, retired_rev INTEGER, retired_reason TEXT, content_hash TEXT, meta TEXT, PRIMARY KEY(session_id, id))",
               "CREATE INDEX IF NOT EXISTS _acf_context_record_author_idx ON _acf_context_record(session_id, author_seq)",
               "CREATE INDEX IF NOT EXISTS _acf_context_record_target_idx ON _acf_context_record(session_id, target_message_id)",
@@ -80,6 +80,8 @@ export const ensure = (db: DB) =>
             yield* db.run(
               sql`ALTER TABLE _acf_context_session ADD COLUMN handover_id TEXT REFERENCES session_message(id) ON DELETE SET NULL`,
             )
+          if (!session.some((column) => column.name === "tenure_seq"))
+            yield* db.run(sql`ALTER TABLE _acf_context_session ADD COLUMN tenure_seq INTEGER`)
           // ff09's landed table has no seq. Derive only that new column, once, without changing the frozen map.
           const columns = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_label)`)
           if (!columns.some((column) => column.name === "seq")) {
@@ -109,6 +111,7 @@ export interface SessionState {
   readonly state?: OwnerState
   readonly template: LabelTemplate | null
   readonly enrolledSeq: number
+  readonly tenureStart?: number
   readonly fork?: { readonly parent: Session.ID; readonly through: number }
 }
 export interface StoredRecord extends RecordView {
@@ -197,6 +200,7 @@ export const session = Effect.fn("ContextStore.session")(function* (db: DB, sess
     ...(row.state_version === null ? {} : { state: { version: row.state_version, blob: row.state } }),
     template: row.template,
     enrolledSeq: row.enrolled_seq,
+    ...(row.tenure_seq === null ? {} : { tenureStart: row.tenure_seq }),
     ...(row.fork_parent === null || row.fork_through === null
       ? {}
       : { fork: { parent: row.fork_parent, through: row.fork_through } }),

@@ -68,7 +68,7 @@ const record = Schema.Union([
 
 /** Versioned ACF storage snapshot. Opaque owner blobs/deltas are carried, never interpreted by Core. */
 export const Snapshot = Schema.Struct({
-  version: Schema.Literal(1),
+  version: Schema.Literals([1, 2]),
   seqs: Schema.Array(Schema.Struct({ id, seq: NonNegativeInt })),
   session: Schema.Struct({
     owner: nullable(Schema.String),
@@ -82,6 +82,8 @@ export const Snapshot = Schema.Struct({
     released_seq: nullable(NonNegativeInt),
     handover_id: nullable(id).pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
     enrolled_seq: NonNegativeInt,
+    // Core checks the v2 owner and enrollment invariants on import. A v1 export never includes this field.
+    tenure_seq: optional(Schema.Int),
     fork_parent: nullable(SessionID),
     fork_through: nullable(Schema.Int),
   }),

@@ -15,6 +15,8 @@ export interface Interface {
   ) => Effect.Effect<void>
   /** Internal removal evidence, distinct from the user-facing list of plugin slots and failures. */
   readonly contextInventory?: () => ContextInventory.Snapshot
+  /** Identity witness for a settled, live activation; a replacement may already be pending before teardown. */
+  readonly contextActivation?: (owner: string) => object | undefined
   readonly list: () => Effect.Effect<Plugin.Info[]>
   /** An active plugin's prebuilt `./gui-experimental` bundle, or undefined when it exports none. */
   readonly gui: (id: Plugin.ID) => Effect.Effect<Plugin.GuiBundle | undefined>

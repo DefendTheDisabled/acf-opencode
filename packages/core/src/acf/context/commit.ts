@@ -44,6 +44,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
   owner: string,
   input: CommitInput | ImportCommitInput,
   boundSeq?: number,
+  tenureStart?: number,
 ): Effect.fn.Return<Prepared> {
   // Keep malformed top-level plugin data on C0's rejection path before collecting query inputs.
   if (input === null || typeof input !== "object" || !Array.isArray(input.records))
@@ -196,6 +197,7 @@ export const prepare = Effect.fn("ContextCommit.prepare")(function* (
     owner,
     newest: newest?.seq ?? -1,
     bound: rows.find((row) => row.message.id === bound?.id),
+    ...(tenureStart === undefined ? {} : { tenureStart }),
     goals: goals.map(
       (row): GoalRow => ({
         id: row.id,
@@ -281,6 +283,7 @@ export const make = Effect.fn("ContextCommit.make")(function* (
               input.author?.kind === "preparation" && (!windows.has(sessionID) || options?.floor)
                 ? boundSeq
                 : undefined,
+              state?.tenureStart,
             )
             const result = prepared.validation
             const changing =

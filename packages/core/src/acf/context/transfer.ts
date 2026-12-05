@@ -79,6 +79,12 @@ export const prepare = Effect.fn("ContextTransfer.prepare")(function* (
 ) {
   if (snapshot.session.schema_version !== CONTEXT_SCHEMA_VERSION)
     return yield* new InvalidContext({ message: "Unsupported context snapshot schema version" })
+  const tenure = snapshot.session.tenure_seq
+  if (
+    snapshot.version === 2 &&
+    (!snapshot.session.owner || tenure === undefined || tenure <= 0 || tenure > snapshot.session.enrolled_seq)
+  )
+    return yield* new InvalidContext({ message: "Invalid context snapshot owner tenure" })
   const seqs = new Map(snapshot.seqs.map((row) => [row.id, row.seq]))
   const positions = new Set(snapshot.seqs.map((row) => row.seq))
   if (

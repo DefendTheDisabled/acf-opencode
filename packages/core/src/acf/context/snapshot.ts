@@ -104,9 +104,12 @@ export const read = Effect.fn("ContextSnapshot.read")(function* (db: DB, session
     .all()
     .pipe(Effect.orDie)
   return {
-    version: 1,
+    version: state.tenure_seq === null ? 1 : 2,
     seqs,
-    session: Struct.omit(state, ["session_id"]),
+    session: {
+      ...Struct.omit(state, ["session_id", "tenure_seq"]),
+      ...(state.tenure_seq === null ? {} : { tenure_seq: state.tenure_seq }),
+    },
     records: records.map((row) => Struct.omit(row, ["session_id"])),
     commits: commits.map((row) => Struct.omit(row, ["session_id"])),
     readings: readings.map((row) => Struct.omit(row, ["session_id"])),
@@ -145,6 +148,7 @@ export const write = Effect.fn("ContextSnapshot.write")(function* (
       ...snapshot.session,
       session_id: sessionID,
       handover_id: snapshot.session.handover_id ? remap(snapshot.session.handover_id) : null,
+      tenure_seq: snapshot.version === 2 ? snapshot.session.tenure_seq : null,
       revision,
       ...(fork ? { fork_parent: fork.parent, fork_through: fork.through } : {}),
     })

@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-097 C1/C2 and F1: PreRenderFacts.reading is the newest reading on a stored row that is not refused and may still be absent from the request. Core skips refused responses when selecting that reading; readings() is unchanged. A floor timeout only warns and leaves the count and status unchanged; throws count. An explicit under-trigger project answer resets only the floor count without settling floor or owns. Census: 191 JSON cases, 944 steps, 84 stored rows, 17 rejection codes, 63 private control groups. C1/C2/F1 preserve API 1 and the then-current 21 export paths. The CP-ocp-124 pin adds the documented optional session-domain method, a fake inbox and runner-neutral withdrawal controls, with 23 export paths. Native C1/C2/F1 metadata is retained; CP-124 does not add a feature flag. CP-ocp-126 v0.2 §5.7 (82f3c202) and CP-ctx-099 R7 §§2.1,2.8 (c0841c8a), with the cap/one-move clarification; direct child of 8034b73dfe448e3dd3bbcd1617237a9e96c98dc9. Add the optional cacheAnchor project declaration to both forms and advertise cache-anchor without changing API major 1. Keep marker placement and provider behavior native-only; preserve the CP-124 inbox and JSON corpus except the expected advertised feature list.",
+  "contract": "CP-ocp-097 C1/C2 and F1: PreRenderFacts.reading is the newest reading on a stored row that is not refused and may still be absent from the request. Core skips refused responses when selecting that reading; readings() is unchanged. A floor timeout only warns and leaves the count and status unchanged; throws count. An explicit under-trigger project answer resets only the floor count without settling floor or owns. Census: 191 JSON cases, 944 steps, 84 stored rows, 17 rejection codes, 63 private control groups. C1/C2/F1 preserve API 1 and the then-current 21 export paths. The CP-ocp-124 pin adds the documented optional session-domain method, a fake inbox and runner-neutral withdrawal controls, with 23 export paths. Native C1/C2/F1 metadata is retained; CP-124 does not add a feature flag. CP-ocp-126 v0.2 §5.7 (82f3c202) and CP-ctx-099 R7 §§2.1,2.8 (c0841c8a), with the cap/one-move clarification; direct child of 8034b73dfe448e3dd3bbcd1617237a9e96c98dc9. Add the optional cacheAnchor project declaration to both forms and advertise cache-anchor without changing API major 1. Keep marker placement and provider behavior native-only; preserve the CP-124 inbox and JSON corpus except the expected advertised feature list. CP-ocp-097 §§17.53–17.54 v1.03 (1c2e54bc), owner takeover; direct child of a39968a9be6e83e04bccabae5a8bdfb528e812e3. Add owner-takeover and optional View.tenureStart without changing API major 1. Keep Q-AR for first enrollment and same-owner return; scope both retirement walks to the current owner tenure.",
   "api": 1,
   "effect": "4.0.6",
   "schema": {
@@ -126,6 +126,7 @@
     "packages/core/test/acf/context/suite.ts",
     "packages/core/test/acf/context/controls.ts",
     "packages/core/test/acf/context/notice-fixtures.ts",
+    "packages/core/test/acf/context/takeover-fixtures.ts",
     "packages/core/test/acf/context/fixtures.json",
     "packages/core/test/acf/context/audit-fixtures.json",
     "packages/core/test/acf/context/consumer-fixtures.json",
@@ -133,18 +134,39 @@
     "packages/core/test/acf/context/node.ts",
     "packages/core/test/acf/context/manifest.json"
   ],
+  "withdraw_notice": {
+    "docs": "Intended API only in the common declaration. Feature-detect ctx.session.withdrawNotice by function. Match the exact eligible waiting/stored receipt and key. The writer is a host-bound ID and source, not metadata. A returned error changes nothing; no result leaves the outcome unknown.",
+    "consumer": "In A3, bind the modeled caller using createFake(...).asPlugin({pluginID,source}) and use the resulting Promise synthetic/withdrawNotice methods as the session seam. asPlugin() admits with no writer record. synthetic returns the entire real Schema.Encoded Session.Inbox.Synthetic, with epoch-ms time.created, sessionID, delivery and the original nested payload. Waiting before stored, session/producer/key dedupe is independent of the caller's writer identity. Stored receipts take the stored row time, not a retained admission timestamp.",
+    "driver": "Drive deliverStepBoundary for a continuing turn's steers or deliverBetweenAttempts({assistantMessageID,requestOnly}) with the actual current serving policy. Each attempt checks whether its response ID is already stored; only reused/refuse skips. pendingSynthetics is readback. The projected waiting rows and writer records live in Snapshot.noticeInbox; fresh restart restores them, not old callbacks or cancellations. Stage/clear only expose the undo marker's effect on the inbox; revert(boundary, waiting?) still reports droppedSyntheticIDs for the exact suffix and accepts additional legacy fixture metadata. Fork does not inherit pending state.",
+    "tests": "runNoticeContracts takes a runner-neutral NoticeContractAdapter; both C0 adapters run it through runControls, plus fake-only fork and timestamp controls. The 84-row global pool is unchanged; promotion and programmatic notice rows are decoded with the real schema. Check named results, full receipts, raw and waiting IDs, untouched stored bytes, preservation of the first writer after retries, no-op clock stamps, restart, and the enrolled revert lifecycle. Native adapters must drive real delivery work, waits, event publication and state transitions rather than substituting the fake's observations.",
+    "limits": "One modeled session and already-resolved fixture writer pair. No npm/HTTP/built-in identity resolution, prompt attachments or control/queue scheduling, move/delete or physical races, lock/publish/rollback or lost acknowledgement, Location routing, native notification or ICM policy classification. The adapter supplies an actual boundary; no runner or wake simulation. Native qualification is a separate build stage."
+  },
+  "cache_anchor": {
+    "contract": "One common Projection.cacheAnchor?:{readonly row:SessionMessage.ID|ctx_${string}} exposed by both forms. The owner's unchanged prefix includes the first user message. Decline preserves the ordinary layout byte for byte; one emission moves one existing marker and adds none, promising no read or billing. Owners must not list cache-anchor in requires.",
+    "consumer": "Use createFake(rows,{sessionID,cacheAnchor:false}) or fakeAdapter({cacheAnchor:false}) for an older same-major host with no feature; the default advertises cache-anchor. Register against the fake's actual feature list. fakeAdapter({project:[...]}) scripts answers via the existing fake owner; real ICM callbacks may use createFake directly.",
+    "driver": "For each render call drive.project with its own request and sources; call drive.prepared only for the final render. Use the same assistantMessageID and attempt on a floor re-render, but project again. The returned fake-only PreparedAttempt adds projection and a present cacheAnchor to the usual prepared facts. The latest render supersedes its predecessor even with no answer. Readback consumes that render, matches session/assistant/attempt and registration/enrollment, and passes even malformed supplied values through without interpreting them. There is no snapshot state, new invalidation or extra field in PreparedInput or LLMRequest.",
+    "tests": "Five scripted control groups cover feature advertisement/by-reference answer carry, a witnessed accepted floor and different second answer, later answers with distinct anchors then none plus mismatched and no-answer renders, an enrolled owner on an older host with no requires, and malformed/unresolved declarations. The existing Part2 registration case checks the advertised list, including on native adapters; it now lists cache-anchor and owner-takeover.",
+    "limits": "Driver-controlled sequencing only. The fake does not run a re-render, reconstruct a request, resolve a row, validate a declaration, place a marker, model cache-hold replay or make a provider or billing claim. Everything at the wire boundary remains a separate native gate."
+  },
+  "owner_takeover": {
+    "contract": "One common optional readonly View.tenureStart is the latest cross-owner takeover's durable seq. First enrollment and same-owner return retain Q-AR's definite late-answer behavior. A foreign owner needs the previous owner's completed marked summary, no copy or provider-native window, and fresh in-budget current true. Decline caches per inputs; failures and lateness do not authorize a write. The capability is optional, not permission.",
+    "driver": "Use drive.handover(), dispose the old registration, register the other owner via asOwner, then drive.enroll(facts). The fake rechecks registration, enrollment, exact pointer, mark and revision at settlement and before writing. The optional resuming driver fact defers a foreign takeover only. It makes one synchronous in-memory change, retains rows/map/commits/readings and accepted consent, clears old state and reconcile, and takes exactly the registered template (null included). No new invalidation.",
+    "retirement": "Takeover seals live and reversibly retired records while preserving both permanent stamps. Scope stored entries and graph roots by createdSeq >= tenureStart before walking; new submitted records enter the owner walk separately. Full history still checks ID uniqueness and caller ownership, and shared retire/closure stamp rules inside a tenure are unchanged. Fork copies the latest tenure even for a pre-takeover transcript cut, and rewind does not roll back ownership.",
+    "tests": "Portable scripted takeover-fixtures.ts runs in both fake adapters without changing the JSON DSL. The existing registration fixture updates only its advertised list. Controls use real decoded source rows and wrong-mark, copy and native-checkpoint rows, genuine reversible stamps, old-cut fork and rewind, all three Q-AR paths, later takeover overwriting tenure, foreign record authorization, fresh asks after stale consent, and both pre-tenure permanent bridges and opposing same-tenure/legacy released bridges for each walk.",
+    "limits": "Fake Snapshot is unversioned in-memory test state, not the native transfer format. No v1/v2 codec, SQL/schema, transaction/private event/replay, pending activation, native lock or resolver/runner is simulated. Re-registration models completed replacement only; the fake has no interval where a positive has been cached for foreign takeover but publication is still pending. Marked summaries and copied rows use the fake handover. The Promise withdrawal wait clarification is documentation, not a cancellation primitive."
+  },
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "d75aa54051577652944dba84f4c7aafeef22547a33188c45ae23fcba4ea1e914"
+      "sha256": "f30091f117822f4a530fa41a483ea7de85e3df5d014075ef8a0b33dbf303476b"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
-      "sha256": "61fe94c1c52db6534d3129c8aae7a96fbad3d96a611dd93dd30506f679d05538"
+      "sha256": "318c7af9b3fdad334af66d55045a41351bd7fb2bff072e16110514ebe7a0ec66"
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "985857c90b015703cb676603029df494456b3c1d194720237a1501c91d4b6f48"
+      "sha256": "049a97998bbc736d45596c2b99d77501efb50cbe897de6041020d9002c3051cd"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -152,7 +174,7 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "8c2c23cf970d92f5510bee7726dcb2574bc0e931c10f89a0c6e4a4cf060eaf57"
+      "sha256": "c791ff50165232bf9f6b9b37c51ffddfa11ac138b4d0802ebb5e552f6f943125"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
@@ -164,7 +186,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "c5ee234f361941b6d8e5606ad63952817fd6acca47ef7047ca2f9e041f75847e"
+      "sha256": "1789c0a803669617705f65c34d217f56a4a019cba4dfdb51bf9b3ea0fb1aa840"
     },
     {
       "path": "packages/core/test/acf/context/fake-inbox.ts",
@@ -196,11 +218,15 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "20750f91813f1d5bfc2e49156362c3ada139af6c592a6b8568796e8e5d6e2928"
+      "sha256": "065c08c2dfcfe0ed708cf49822159d59d6e67f5fe99692b1dffb06672dad9ea3"
     },
     {
       "path": "packages/core/test/acf/context/notice-fixtures.ts",
       "sha256": "ad1192f58b7f2126013e88c9ca01798019b2be65770e33200f5b889ff4b08d81"
+    },
+    {
+      "path": "packages/core/test/acf/context/takeover-fixtures.ts",
+      "sha256": "3514726a31154975e7990d14ce8d01b9086021cb725ea37e16d2027bb00c5075"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -216,25 +242,11 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "1b0ca1f1b1c5536ba889f39ad2ef66613cb6b37bec23999b6294577b4949cd58"
+      "sha256": "eaa6f7f2c9701d457f3298195b6c861b1e0c34603d46f4f31901b42d30a6b86c"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",
       "sha256": "5389698ab413bd406450a964edeac8cd0a74c31c4ded677bc05a258734abaeb4"
     }
-  ],
-  "withdraw_notice": {
-    "docs": "Intended API only in the common declaration. Feature-detect ctx.session.withdrawNotice by function. Match the exact eligible waiting/stored receipt and key. The writer is a host-bound ID and source, not metadata. A returned error changes nothing; no result leaves the outcome unknown.",
-    "consumer": "In A3, bind the modeled caller using createFake(...).asPlugin({pluginID,source}) and use the resulting Promise synthetic/withdrawNotice methods as the session seam. asPlugin() admits with no writer record. synthetic returns the entire real Schema.Encoded Session.Inbox.Synthetic, with epoch-ms time.created, sessionID, delivery and the original nested payload. Waiting before stored, session/producer/key dedupe is independent of the caller's writer identity. Stored receipts take the stored row time, not a retained admission timestamp.",
-    "driver": "Drive deliverStepBoundary for a continuing turn's steers or deliverBetweenAttempts({assistantMessageID,requestOnly}) with the actual current serving policy. Each attempt checks whether its response ID is already stored; only reused/refuse skips. pendingSynthetics is readback. The projected waiting rows and writer records live in Snapshot.noticeInbox; fresh restart restores them, not old callbacks or cancellations. Stage/clear only expose the undo marker's effect on the inbox; revert(boundary, waiting?) still reports droppedSyntheticIDs for the exact suffix and accepts additional legacy fixture metadata. Fork does not inherit pending state.",
-    "tests": "runNoticeContracts takes a runner-neutral NoticeContractAdapter; both C0 adapters run it through runControls, plus fake-only fork and timestamp controls. The 84-row global pool is unchanged; promotion and programmatic notice rows are decoded with the real schema. Check named results, full receipts, raw and waiting IDs, untouched stored bytes, preservation of the first writer after retries, no-op clock stamps, restart, and the enrolled revert lifecycle. Native adapters must drive real delivery work, waits, event publication and state transitions rather than substituting the fake's observations.",
-    "limits": "One modeled session and already-resolved fixture writer pair. No npm/HTTP/built-in identity resolution, prompt attachments or control/queue scheduling, move/delete or physical races, lock/publish/rollback or lost acknowledgement, Location routing, native notification or ICM policy classification. The adapter supplies an actual boundary; no runner or wake simulation. Native qualification is a separate build stage."
-  },
-  "cache_anchor": {
-    "contract": "One common Projection.cacheAnchor?:{readonly row:SessionMessage.ID|ctx_${string}} exposed by both forms. The owner's unchanged prefix includes the first user message. Decline preserves the ordinary layout byte for byte; one emission moves one existing marker and adds none, promising no read or billing. Owners must not list cache-anchor in requires.",
-    "consumer": "Use createFake(rows,{sessionID,cacheAnchor:false}) or fakeAdapter({cacheAnchor:false}) for an older same-major host with no feature; the default advertises cache-anchor. Register against the fake's actual feature list. fakeAdapter({project:[...]}) scripts answers via the existing fake owner; real ICM callbacks may use createFake directly.",
-    "driver": "For each render call drive.project with its own request and sources; call drive.prepared only for the final render. Use the same assistantMessageID and attempt on a floor re-render, but project again. The returned fake-only PreparedAttempt adds projection and a present cacheAnchor to the usual prepared facts. The latest render supersedes its predecessor even with no answer. Readback consumes that render, matches session/assistant/attempt and registration/enrollment, and passes even malformed supplied values through without interpreting them. There is no snapshot state, new invalidation or extra field in PreparedInput or LLMRequest.",
-    "tests": "Five scripted control groups cover feature advertisement/by-reference answer carry, a witnessed accepted floor and different second answer, later answers with distinct anchors then none plus mismatched and no-answer renders, an enrolled owner on an older host with no requires, and malformed/unresolved declarations. The existing Part2 registration case now expects cache-anchor in api.features, including when run on a native adapter; no new driver, JSON case, stored row or decoder is required.",
-    "limits": "Driver-controlled sequencing only. The fake does not run a re-render, reconstruct a request, resolve a row, validate a declaration, place a marker, model cache-hold replay or make a provider or billing claim. Everything at the wire boundary remains a separate native gate."
-  }
+  ]
 }
