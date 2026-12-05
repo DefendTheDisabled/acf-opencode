@@ -38,7 +38,7 @@ it.effect("per-plugin binding uses actual caller authority and activation scope 
     const bind = ContextBinding.make({ owners: fixture.owners, commits, shared })
     const owner = bind("icm", scope)
     const foreign = bind("actual-plugin-b", other)
-    expect(owner.api).toEqual({ major: 1, features: ["cache-anchor"] })
+    expect(owner.api).toEqual({ major: 1, features: ["cache-anchor", "owner-takeover"] })
     // Closing this ambient child scope must NOT dispose the activation-owned registration.
     yield* owner.register(ContextFixture.registration()).pipe(Effect.scoped)
     expect(fixture.owners.owned("icm", "icm")).toBe(true)
