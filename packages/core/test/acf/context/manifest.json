@@ -1,5 +1,5 @@
 {
-  "contract": "CP-ocp-126 v0.2 §5.7 (82f3c202) and CP-ctx-099 R7 §§2.1,2.8 (c0841c8a), with the cap/one-move clarification; direct child of 8034b73dfe448e3dd3bbcd1617237a9e96c98dc9. Add the optional cacheAnchor project declaration to both forms and advertise cache-anchor without changing API major 1. Keep marker placement and provider behavior native-only; preserve the CP-124 inbox and JSON corpus except the expected advertised feature list.",
+  "contract": "CP-ocp-097 §§17.53–17.54 v1.03 (1c2e54bc), owner takeover; direct child of a39968a9be6e83e04bccabae5a8bdfb528e812e3. Add owner-takeover and optional View.tenureStart without changing API major 1. Keep Q-AR for first enrollment and same-owner return; scope both retirement walks to the current owner tenure.",
   "api": 1,
   "effect": "4.0.6",
   "schema": { "name": "@opencode/schema", "version": "2.2.5", "source": "9bbb8ce18c80f099e0e448775f59d965ead40a21" },
@@ -16,11 +16,18 @@
   "hash_format": "SHA-256 over LF bytes. git -c core.autocrlf=false archive. The manifest's self-hash and the containing C0 commit are pinned externally in results.json/report; embedding either would be circular.",
   "native_fixture_fidelity": "The fake has a small structural window predicate, not an AI implementation. The outer native-fidelity.ts instrument compares it against the real upstream AI codec on every fixture native window, including malformed controls. No upstream AI source is exported; real Core uses upstream replayable().",
   "notice_policy_fidelity": "ContextNoticePolicy is restated structurally. Core's notice-policy.types.ts outside this export pins it equal to the host's NoticePolicy with a negative control; no effect/session import is needed by the exported declaration.",
+  "owner_takeover": {
+    "contract": "One common optional readonly View.tenureStart is the latest cross-owner takeover's durable seq. First enrollment and same-owner return retain Q-AR's definite late-answer behavior. A foreign owner needs the previous owner's completed marked summary, no copy or provider-native window, and fresh in-budget current true. Decline caches per inputs; failures and lateness do not authorize a write. The capability is optional, not permission.",
+    "driver": "Use drive.handover(), dispose the old registration, register the other owner via asOwner, then drive.enroll(facts). The fake rechecks registration, enrollment, exact pointer, mark and revision at settlement and before writing. The optional resuming driver fact defers a foreign takeover only. It makes one synchronous in-memory change, retains rows/map/commits/readings and accepted consent, clears old state and reconcile, and takes exactly the registered template (null included). No new invalidation.",
+    "retirement": "Takeover seals live and reversibly retired records while preserving both permanent stamps. Scope stored entries and graph roots by createdSeq >= tenureStart before walking; new submitted records enter the owner walk separately. Full history still checks ID uniqueness and caller ownership, and shared retire/closure stamp rules inside a tenure are unchanged. Fork copies the latest tenure even for a pre-takeover transcript cut, and rewind does not roll back ownership.",
+    "tests": "Portable scripted takeover-fixtures.ts runs in both fake adapters without changing the JSON DSL. The existing registration fixture updates only its advertised list. Controls use real decoded source rows and wrong-mark, copy and native-checkpoint rows, genuine reversible stamps, old-cut fork and rewind, all three Q-AR paths, later takeover overwriting tenure, foreign record authorization, fresh asks after stale consent, and both pre-tenure permanent bridges and opposing same-tenure/legacy released bridges for each walk.",
+    "limits": "Fake Snapshot is unversioned in-memory test state, not the native transfer format. No v1/v2 codec, SQL/schema, transaction/private event/replay, pending activation, native lock or resolver/runner is simulated. Re-registration models completed replacement only; the fake has no interval where a positive has been cached for foreign takeover but publication is still pending. Marked summaries and copied rows use the fake handover. The Promise withdrawal wait clarification is documentation, not a cancellation primitive."
+  },
   "cache_anchor": {
     "contract": "One common Projection.cacheAnchor?:{readonly row:SessionMessage.ID|ctx_${string}} exposed by both forms. The owner's unchanged prefix includes the first user message. Decline preserves the ordinary layout byte for byte; one emission moves one existing marker and adds none, promising no read or billing. Owners must not list cache-anchor in requires.",
     "consumer": "Use createFake(rows,{sessionID,cacheAnchor:false}) or fakeAdapter({cacheAnchor:false}) for an older same-major host with no feature; the default advertises cache-anchor. Register against the fake's actual feature list. fakeAdapter({project:[...]}) scripts answers via the existing fake owner; real ICM callbacks may use createFake directly.",
     "driver": "For each render call drive.project with its own request and sources; call drive.prepared only for the final render. Use the same assistantMessageID and attempt on a floor re-render, but project again. The returned fake-only PreparedAttempt adds projection and a present cacheAnchor to the usual prepared facts. The latest render supersedes its predecessor even with no answer. Readback consumes that render, matches session/assistant/attempt and registration/enrollment, and passes even malformed supplied values through without interpreting them. There is no snapshot state, new invalidation or extra field in PreparedInput or LLMRequest.",
-    "tests": "Five scripted control groups cover feature advertisement/by-reference answer carry, a witnessed accepted floor and different second answer, later answers with distinct anchors then none plus mismatched and no-answer renders, an enrolled owner on an older host with no requires, and malformed/unresolved declarations. The existing Part2 registration case now expects cache-anchor in api.features, including when run on a native adapter; no new driver, JSON case, stored row or decoder is required.",
+    "tests": "Five scripted control groups cover feature advertisement/by-reference answer carry, a witnessed accepted floor and different second answer, later answers with distinct anchors then none plus mismatched and no-answer renders, an enrolled owner on an older host with no requires, and malformed/unresolved declarations. The existing Part2 registration case checks the advertised list, including on native adapters; it now lists cache-anchor and owner-takeover.",
     "limits": "Driver-controlled sequencing only. The fake does not run a re-render, reconstruct a request, resolve a row, validate a declaration, place a marker, model cache-hold replay or make a provider or billing claim. Everything at the wire boundary remains a separate native gate."
   },
   "withdraw_notice": {
@@ -115,6 +122,7 @@
     "packages/core/test/acf/context/suite.ts",
     "packages/core/test/acf/context/controls.ts",
     "packages/core/test/acf/context/notice-fixtures.ts",
+    "packages/core/test/acf/context/takeover-fixtures.ts",
     "packages/core/test/acf/context/fixtures.json",
     "packages/core/test/acf/context/audit-fixtures.json",
     "packages/core/test/acf/context/consumer-fixtures.json",
@@ -125,15 +133,15 @@
   "hashes": [
     {
       "path": "packages/plugin/src/effect/acf-context-types.d.ts",
-      "sha256": "0b3939d352c77722f2cb2994253eaee53883e0f737f50cba0d064800f0cfe249"
+      "sha256": "e85e2cd36904c06135342ec2c164208136a70514e18b57aba2aa94d1b2a55e03"
     },
     {
       "path": "packages/plugin/src/effect/acf-context.ts",
-      "sha256": "61fe94c1c52db6534d3129c8aae7a96fbad3d96a611dd93dd30506f679d05538"
+      "sha256": "318c7af9b3fdad334af66d55045a41351bd7fb2bff072e16110514ebe7a0ec66"
     },
     {
       "path": "packages/plugin/src/promise/acf-context.ts",
-      "sha256": "62ff214b298e98ec04cb509ee0be53abff12be8a4d0c780c422f38dda53efa15"
+      "sha256": "994043e7a94f3a8c1e5fe65c092892ec34571dcdbd77c2e886f753640b85f1fa"
     },
     {
       "path": "packages/core/src/acf/context/intervals.ts",
@@ -141,7 +149,7 @@
     },
     {
       "path": "packages/core/src/acf/context/validate.ts",
-      "sha256": "8c2c23cf970d92f5510bee7726dcb2574bc0e931c10f89a0c6e4a4cf060eaf57"
+      "sha256": "c791ff50165232bf9f6b9b37c51ffddfa11ac138b4d0802ebb5e552f6f943125"
     },
     {
       "path": "packages/core/src/acf/context/present.ts",
@@ -153,7 +161,7 @@
     },
     {
       "path": "packages/core/test/acf/context/fake.ts",
-      "sha256": "477c43213da53ffd262c0b7754e731d2aa67e460b411acc600082f3bf765f129"
+      "sha256": "ef5f3aaa2f46aeeee5611ca6fc78f66be9a1c43659dff0ec75ed955d3281f5e9"
     },
     {
       "path": "packages/core/test/acf/context/fake-inbox.ts",
@@ -185,11 +193,15 @@
     },
     {
       "path": "packages/core/test/acf/context/controls.ts",
-      "sha256": "0a0d30e26bf58eaf66ae8099585a0c95f2a5f6b8242414a36dd6aad279bb46b9"
+      "sha256": "2e6216b3a9de887e6c66723123781c64050807f5a558ffc861af5f9ed22d1edd"
     },
     {
       "path": "packages/core/test/acf/context/notice-fixtures.ts",
       "sha256": "1b36985f6a62305714b69c5e18688b47b649d4238cf00de1a2abd9975225980a"
+    },
+    {
+      "path": "packages/core/test/acf/context/takeover-fixtures.ts",
+      "sha256": "3514726a31154975e7990d14ce8d01b9086021cb725ea37e16d2027bb00c5075"
     },
     {
       "path": "packages/core/test/acf/context/fixtures.json",
@@ -205,7 +217,7 @@
     },
     {
       "path": "packages/core/test/acf/context/reaudit-fixtures.json",
-      "sha256": "1b0ca1f1b1c5536ba889f39ad2ef66613cb6b37bec23999b6294577b4949cd58"
+      "sha256": "eaa6f7f2c9701d457f3298195b6c861b1e0c34603d46f4f31901b42d30a6b86c"
     },
     {
       "path": "packages/core/test/acf/context/node.ts",

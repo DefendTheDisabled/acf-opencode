@@ -20,6 +20,7 @@ import { scripted } from "./fake-owner.js"
 import { window as native } from "./population.js"
 import { materialize, marking } from "./handover.js"
 import { runNoticeContracts } from "./notice-fixtures.js"
+import { runTakeoverFixtures } from "./takeover-fixtures.js"
 import { decodeRow, equal, facts, fixtureRows, match, runContracts, SESSION, template, tokens } from "./suite.js"
 
 const id = (value: string) => value as SessionMessage.ID
@@ -479,7 +480,11 @@ export async function runControls() {
     match(error, expected, name)
   }
   const identity = createFake(rows, { sessionID: SESSION })
-  equal(identity.domain.api, { major: 1, features: ["cache-anchor"] }, "runtime major and advertised features")
+  equal(
+    identity.domain.api,
+    { major: 1, features: ["cache-anchor", "owner-takeover"] },
+    "runtime major and advertised features",
+  )
   await refuse(
     () => identity.domain.register({ ...owner.registration, owner: "other" }),
     { _tag: "ContextOwnerMismatch", caller: "icm", owner: "other" },
@@ -1169,7 +1174,7 @@ export async function runControls() {
     await attached.domain.register(owner.registration)
     await attached.drive.enroll(facts())
     equal(promise.CONTEXT_API_FEATURES === shared.CONTEXT_API_FEATURES, true, "CP-126 same SDK feature list object")
-    equal(attached.domain.api, { major: 1, features: ["cache-anchor"] }, "CP-126 host advertises the optional feature")
+    equal(attached.domain.api.features.includes("cache-anchor"), true, "CP-126 host advertises the optional feature")
     const snapshot = attached.drive.snapshot()
     equal(await attached.drive.project(sent), first, "CP-126 project returns the owner's answer")
     equal(attached.drive.snapshot(), snapshot, "CP-126 an answer is not durable")
@@ -2887,6 +2892,7 @@ export async function runControls() {
     passed.push("Q-AT pure handover materialization excludes receipts while raw lifecycle storage retains them")
   }
   passed.push(...(await runNoticeContracts(fakeAdapter())))
+  passed.push(...(await runTakeoverFixtures()))
   {
     const selected = {
       seq: 1,

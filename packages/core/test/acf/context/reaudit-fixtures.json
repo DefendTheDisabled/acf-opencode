@@ -5142,7 +5142,7 @@
       "enroll": false,
       "rows": ["msg_user", "msg_text"],
       "steps": [
-        { "op": "api", "expect": { "major": 1, "features": ["cache-anchor"] } },
+        { "op": "api", "expect": { "major": 1, "features": ["cache-anchor", "owner-takeover"] } },
         { "op": "configure", "input": { "owner": "other" }, "expectError": { "_tag": "ContextOwnerMismatch" } },
         {
           "op": "configure",
