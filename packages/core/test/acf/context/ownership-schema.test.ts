@@ -58,10 +58,12 @@ for (const legacy of [false, true])
       const columns = yield* db.all<{ name: string }>(sql`PRAGMA table_info(_acf_context_session)`)
       expect(columns.filter((column) => column.name === "owner_source")).toHaveLength(1)
       expect(columns.filter((column) => column.name === "handover_id")).toHaveLength(1)
+      expect(columns.filter((column) => column.name === "tenure_seq")).toHaveLength(1)
       expect(yield* db.get(sql`SELECT * FROM _acf_context_session`)).toEqual({
         ...before,
         owner_source: null,
         handover_id: null,
+        tenure_seq: null,
       })
       const keys = yield* db.all<{ table: string; from: string; to: string; on_delete: string }>(
         sql`PRAGMA foreign_key_list(_acf_context_session)`,
