@@ -23,6 +23,7 @@ export interface Interface {
   readonly lifecycle: (event: LifecycleEvent) => Effect.Effect<void>
   /** Call before the next preRender. A failed reconcile stays pending; success clears only that pending fact. */
   readonly reconcile: (state: ContextStore.SessionState) => Effect.Effect<void>
+  readonly clearReconcile: (sessionID: Session.ID) => void
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/ContextHooks") {}
 
@@ -85,6 +86,7 @@ export const make = Effect.fn("ContextHooks.make")(function* (): Effect.fn.Retur
   return Service.of({
     call,
     lifecycle,
+    clearReconcile: (sessionID) => void pending.delete(sessionID),
     reconcile: (state) =>
       Effect.gen(function* () {
         if (state.handoverID !== undefined) {

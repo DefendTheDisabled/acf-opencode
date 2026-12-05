@@ -19027,7 +19027,7 @@
         "properties": {
           "version": {
             "type": "number",
-            "enum": [1]
+            "enum": [1, 2]
           },
           "seqs": {
             "type": "array",
@@ -19160,6 +19160,11 @@
               "enrolled_seq": {
                 "type": "integer",
                 "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "tenure_seq": {
+                "type": "integer",
+                "minimum": -9007199254740991,
                 "maximum": 9007199254740991
               },
               "fork_parent": {

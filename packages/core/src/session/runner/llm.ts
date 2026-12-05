@@ -57,6 +57,8 @@ import { ContextPrepare } from "../../acf/context/prepare.js"
 import { ContextHold } from "../../acf/context/hold.js"
 import { ContextOwnership } from "../../acf/context/ownership.js"
 import { ContextHandover } from "../../acf/context/handover.js"
+import { ContextHooks } from "../../acf/context/hooks.js"
+import { ContextTakeover } from "../../acf/context/takeover.js"
 import { ContextStore } from "../../acf/context/store.js"
 import { ContextCommit } from "../../acf/context/commit.js"
 import { ContextFigure } from "../../acf/context/figure.js"
@@ -98,6 +100,7 @@ const layer = Layer.effect(
     const managedContext = yield* ContextPrepare.Service
     const contextStore = yield* ContextStore.Service
     const figures = yield* ContextFigure.Service
+    const contextHooks = yield* ContextHooks.Service
     const gate = ContextCompactionGate.make(owners, contextStore)
     const incomplete = {
       complete: false,
@@ -110,6 +113,17 @@ const layer = Layer.effect(
       owners,
       store: contextStore,
       inventory: () => plugins.contextInventory?.() ?? incomplete,
+      takeover: ContextTakeover.make({
+        db,
+        bus,
+        owners,
+        store: contextStore,
+        activation: (owner) => plugins.contextActivation?.(owner),
+        reset: (sessionID) => {
+          contextHooks.clearReconcile(sessionID)
+          figures.delete(sessionID)
+        },
+      }),
       handover: (sessionID, input) =>
         ContextHandover.handover(sessionID, input).pipe(
           Effect.provideService(Database.Service, database),
@@ -945,5 +959,6 @@ export const node = makeLocationNode({
     ContextPrepare.node,
     ContextStore.node,
     ContextFigure.node,
+    ContextHooks.node,
   ],
 })

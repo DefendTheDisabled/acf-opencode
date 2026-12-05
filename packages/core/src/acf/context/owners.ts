@@ -77,7 +77,9 @@ export interface Interface {
     input: EnrollmentInput,
     expected?: string,
     enrolling?: boolean,
+    takeover?: () => boolean,
   ) => Effect.Effect<Decision | undefined>
+  readonly takenOver: (input: EnrollmentInput, owner: Owner, seq: number) => void
   readonly failed: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
   readonly succeeded: (sessionID: Session.ID, hook: keyof OwnerHooks) => void
   /** Clear a hook's consecutive count without settling the hook or the owns predicate. */
@@ -87,13 +89,19 @@ export interface Interface {
 }
 export class Service extends Context.Service<Service, Interface>()("@opencode/acf/ContextOwners") {}
 
+const answerKey = (input: EnrollmentInput) =>
+  JSON.stringify([input.agent, input.model.providerID, input.model.id, input.model.variant])
+// Only takeover permission needs a unique witness. Ordinary owns answers stay simple booleans.
+type CachedAnswer = boolean | { readonly value: true }
+const answerValue = (answer: CachedAnswer | undefined) => (typeof answer === "object" ? answer.value : answer)
+
 // Plugin activations (and their captured hooks) belong to a Location, not the global database graph.
 export const make = Effect.fn("ContextOwners.make")(function* () {
   const store = yield* ContextStore.Service
   const bus = yield* Bus.Service
   const slot: { owner?: Owner } = {}
   const incompatible = new Set<string>()
-  const answers = new Map<Session.ID, Map<string, boolean>>()
+  const answers = new Map<Session.ID, Map<string, CachedAnswer>>()
   const enrollments = new Map<Session.ID, number | undefined>()
   const last = new Map<Session.ID, boolean>()
   const gated = new Set<Session.ID>()
@@ -127,19 +135,28 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     session?.delete(hook)
     if (session?.size === 0) failures.delete(id)
   }
-  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (input, expected, enrolling = false) {
+  const decide: Interface["decide"] = Effect.fn("ContextOwners.decide")(function* (
+    input,
+    expected,
+    enrolling = false,
+    takeover,
+  ) {
     const owner = slot.owner
     if (!owner || (expected !== undefined && expected !== owner.input.owner)) return
     const enrollment = enrollments.get(input.sessionID)
-    const valid = () => slot.owner === owner && enrollments.get(input.sessionID) === enrollment
+    const valid = () =>
+      slot.owner === owner && enrollments.get(input.sessionID) === enrollment && (takeover === undefined || takeover())
     const current = Effect.gen(function* () {
       if (!valid()) return false
       // Publication may have committed an import but still be notifying observers before its eager refresh.
       if (enrolling && expected === undefined) refresh(yield* store.session(input.sessionID), input.sessionID)
       return valid()
     })
-    const key = JSON.stringify([input.agent, input.model.providerID, input.model.id, input.model.variant])
-    const cached = answers.get(input.sessionID)?.get(key)
+    const key = answerKey(input)
+    const previous = answers.get(input.sessionID)?.get(key)
+    // A previous decision may suppress another decline, but cannot authorize transfer. This call also uses
+    // enrolled-time deadline semantics: only normal enrollment and same-owner return accept a late boolean.
+    const cached = takeover && answerValue(previous) === true ? undefined : previous
     const answer =
       cached === undefined
         ? yield* ContextInvoke.call({
@@ -164,14 +181,19 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
                   ),
                 ),
           })
-        : Option.some(cached)
+        : Option.some(answerValue(cached)!)
     if (cached !== undefined && !(yield* current)) return
     if (!valid()) return
-    if (Option.isSome(answer)) {
-      const session = answers.get(input.sessionID) ?? new Map<string, boolean>()
-      session.set(key, answer.value)
+    const settled: CachedAnswer | undefined = Option.isSome(answer)
+      ? (cached ?? (takeover && answer.value ? { value: true } : answer.value))
+      : undefined
+    if (settled !== undefined) {
+      const session = answers.get(input.sessionID) ?? new Map<string, CachedAnswer>()
+      session.set(key, settled)
       answers.set(input.sessionID, session)
-      last.set(input.sessionID, answer.value)
+      last.set(input.sessionID, answerValue(settled)!)
+    } else if (takeover && answerValue(previous) === true && answers.get(input.sessionID)?.get(key) === previous) {
+      answers.get(input.sessionID)?.delete(key)
     }
     if (Option.isNone(answer)) last.delete(input.sessionID)
     // This is runtime-only. Even a cached answer must update the gate after a different input was resolved.
@@ -180,11 +202,14 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     return {
       owner,
       answer,
-      current: () =>
-        slot.owner === owner &&
-        enrollments.get(input.sessionID) === enrollment &&
-        Option.isSome(answer) &&
-        answers.get(input.sessionID)?.get(key) === answer.value,
+      current: () => {
+        const saved = answers.get(input.sessionID)?.get(key)
+        return (
+          valid() &&
+          settled !== undefined &&
+          (takeover ? saved === settled : answerValue(saved) === answerValue(settled))
+        )
+      },
     }
   })
   const service: Interface = {
@@ -267,6 +292,20 @@ export const make = Effect.fn("ContextOwners.make")(function* () {
     },
     refresh,
     decide,
+    takenOver: (input, owner, seq) => {
+      if (slot.owner !== owner) return
+      const id = input.sessionID
+      // Only this accepted answer belongs to the new tenure. Notifications may have refreshed the enrollment
+      // before publish returns, so rebind it even if that refresh already cleared the old cache.
+      enrollments.set(id, seq)
+      answers.set(id, new Map([[answerKey(input), true]]))
+      last.set(id, true)
+      gated.add(id)
+      predicates.delete(id)
+      failures.delete(id)
+      reasons.delete(id)
+      episodes.delete(id)
+    },
     failed: (id, hook) => {
       const session = failures.get(id) ?? new Map<keyof OwnerHooks, number>()
       session.set(hook, (session.get(hook) ?? 0) + 1)

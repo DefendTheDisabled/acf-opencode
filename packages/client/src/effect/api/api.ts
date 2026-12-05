@@ -573,7 +573,7 @@ export type ExperimentalSessionImportInput = {
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly acfContext?:
     | {
-        readonly version: 1
+        readonly version: 1 | 2
         readonly seqs: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly seq: number }>
         readonly session: {
           readonly owner: string | null
@@ -595,6 +595,7 @@ export type ExperimentalSessionImportInput = {
           readonly released_seq: number | null
           readonly handover_id: SessionMessage.ID | null
           readonly enrolled_seq: number
+          readonly tenure_seq?: number | undefined
           readonly fork_parent: Session.ID | null
           readonly fork_through: number | null
         }
@@ -749,7 +750,7 @@ export type ExperimentalSessionExportOutput = {
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly acfContext?:
     | {
-        readonly version: 1
+        readonly version: 1 | 2
         readonly seqs: ReadonlyArray<{ readonly id: SessionMessage.ID; readonly seq: number }>
         readonly session: {
           readonly owner: string | null
@@ -771,6 +772,7 @@ export type ExperimentalSessionExportOutput = {
           readonly released_seq: number | null
           readonly handover_id: SessionMessage.ID | null
           readonly enrolled_seq: number
+          readonly tenure_seq?: number | undefined
           readonly fork_parent: Session.ID | null
           readonly fork_through: number | null
         }

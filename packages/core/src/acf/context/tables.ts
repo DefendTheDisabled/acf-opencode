@@ -44,6 +44,7 @@ export const ContextSessionTable = sqliteTable("_acf_context_session", {
   template: text({ mode: "json" }).$type<LabelTemplate>(),
   released_seq: integer(),
   enrolled_seq: integer().notNull(),
+  tenure_seq: integer(),
   // A child's durable provenance survives removal of its parent; deliberately not a parent-session FK.
   fork_parent: text().$type<Session.ID>(),
   fork_through: integer(),

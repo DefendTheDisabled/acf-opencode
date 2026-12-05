@@ -593,7 +593,7 @@ export type SessionMessageSystem = {
 }
 
 export type AcfContextTransferSnapshot = {
-  version: 1
+  version: 1 | 2
   seqs: Array<{ id: SessionMessageID; seq: number }>
   session: {
     owner: string | null
@@ -615,6 +615,7 @@ export type AcfContextTransferSnapshot = {
     released_seq: number | null
     handover_id?: SessionMessageID | null
     enrolled_seq: number
+    tenure_seq?: number
     fork_parent: SessionID | null
     fork_through: number | null
   }
@@ -4700,7 +4701,7 @@ export type ExperimentalSessionImportInput = {
   readonly messages: ReadonlyArray<JsonValue>
   readonly acfContext?:
     | {
-        readonly version: 1
+        readonly version: 1 | 2
         readonly seqs: ReadonlyArray<{ readonly id: string; readonly seq: number }>
         readonly session: {
           readonly owner: string | null
@@ -4722,6 +4723,7 @@ export type ExperimentalSessionImportInput = {
           readonly released_seq: number | null
           readonly handover_id?: string | null
           readonly enrolled_seq: number
+          readonly tenure_seq?: number
           readonly fork_parent: string | null
           readonly fork_through: number | null
         }

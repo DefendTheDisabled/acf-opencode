@@ -8,6 +8,7 @@ import { SessionMessageTable } from "../../session/sql.js"
 import type { Snapshot } from "./inventory.js"
 import type { ContextOwners } from "./owners.js"
 import type { ContextStore } from "./store.js"
+import type { ContextTakeover } from "./takeover.js"
 
 export type Handover = (
   sessionID: Session.ID,
@@ -28,6 +29,12 @@ export interface Dependencies {
   readonly store: ContextStore.Interface
   readonly inventory: () => Snapshot
   readonly handover: Handover
+  readonly takeover?: ReturnType<typeof ContextTakeover.make>
+}
+
+const foreign = (deps: Dependencies, state: ContextStore.SessionState) => {
+  const candidate = deps.owners.current()
+  return candidate !== undefined && candidate.input.owner !== state.owner
 }
 
 /** Above the plugin and context-owner layers: neither layer needs to depend on the other. */
@@ -36,6 +43,10 @@ export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: De
   // Import enrollment invalidates that session's previous owns answer; it does not override a fresh decline.
   deps.owners.refresh(state, input.sessionID)
   if (!state?.owner || state.handoverID !== undefined) {
+    if (state?.owner && state.handoverID !== undefined && deps.takeover && foreign(deps, state)) {
+      const actual = input.resumed ? state : yield* deps.takeover(input, state)
+      return deps.owners.mode(actual, input.sessionID)
+    }
     const enrolled = yield* deps.owners.enroll(input)
     if (deps.owners.status(enrolled ?? state, input.sessionID) !== "failing") deps.owners.unavailable(input.sessionID)
     return deps.owners.mode(enrolled ?? state, input.sessionID)
@@ -103,6 +114,10 @@ export const resolve = Effect.fn("ContextOwnership.resolve")(function* (deps: De
       ? undefined
       : `${state.owner} not loaded`,
   )
+  if (result === "handed-over" && deps.takeover && foreign(deps, state)) {
+    const actual = yield* deps.store.session(input.sessionID)
+    return deps.owners.mode(actual ? yield* deps.takeover(input, actual) : actual, input.sessionID)
+  }
   return result === "handed-over" ? ("native" as const) : ("managed" as const)
 })
 

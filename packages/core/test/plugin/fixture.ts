@@ -38,6 +38,7 @@ import { Provider } from "@opencode/core/provider"
 import { Session } from "@opencode/core/session"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionTransfer } from "@opencode/core/session/transfer"
 import { SharedCache } from "@opencode/core/shared-cache"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { PersistentPty } from "@opencode/core/persistent-pty"
@@ -225,6 +226,7 @@ export const makePluginRunnerTestLayer = (changes: LayerNode.Replacements = []) 
       LocationLifecycle.node,
       SessionProjector.node,
       SessionCompaction.node,
+      SessionTransfer.node,
       SessionContext.node,
       SessionContentFilter.node,
       ContextOwners.node,

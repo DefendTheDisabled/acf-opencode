@@ -24,6 +24,7 @@ export const nativeContext = Layer.mergeAll(
     succeeded: unexpected,
     reset: unexpected,
     refresh: unexpected,
+    takenOver: unexpected,
   }),
   Layer.mock(ContextStore.Service, { session: () => Effect.undefined }),
 )
