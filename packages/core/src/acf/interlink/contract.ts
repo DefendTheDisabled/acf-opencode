@@ -203,7 +203,7 @@ export interface NetworkSurface {
    * N's `Provider.resolve(label, context?)` (N 16.2 revision 8.5, local, never on the wire; the lead's decision): the
    * services N's verified label view knows by that label, canonical and sorted, with no async wait and no guard.
    * The label's normalization is N's alone; K passes the label as written. K never guesses among several, and never
-   * resolves a label any other way.
+   * resolves a label any other way. A home label without its device part matches only this computer's own homes.
    */
   readonly resolve: (label: string, context?: ContextID) => ServiceMatches
   /**

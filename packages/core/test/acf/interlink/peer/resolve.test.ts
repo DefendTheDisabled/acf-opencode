@@ -107,3 +107,66 @@ routes.live("8.5 on N's real store: zero matches and two matches refuse, and K n
     expect(several).toContain("names 2 services")
   }),
 )
+
+routes.live(
+  "CP-114 on N's real store: a home label alone reaches the home its full label names; an unknown one still refuses",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* store
+      const { made, asked } = yield* homeA(f)
+      const reference = InterlinkNetworkFormat.formatReference({
+        kind: "service",
+        serviceID: f.b.serviceID,
+        contextID: f.context,
+      })
+      // Valid but different: the label alone and the full label reach the same home; the own home routes locally.
+      const bare = yield* made.tool.address({ service: "Fixture B" })
+      expect(bare).toMatchObject({ type: "remote", service: f.b.serviceID, reference })
+      const full = yield* made.tool.address({ service: "Fixture device:Fixture B" })
+      expect(full).toMatchObject({ type: "remote", service: f.b.serviceID, reference })
+      expect(yield* made.tool.address({ service: "Fixture A" })).toEqual({ type: "local" })
+      expect(asked).toEqual(["Fixture B", "Fixture device:Fixture B", "Fixture A"])
+      // Invalid: an unknown home label still refuses, naming it.
+      expect(yield* refusal(made.tool.address({ service: "missing" }))).toBe(
+        InterlinkText.peer.address.noService("missing"),
+      )
+    }),
+)
+
+routes.live(
+  "CP-114 on N's real store: a home label spelled like another home's service ID is reached by its full label; alone, that spelling is still the ID",
+  () =>
+    Effect.gen(function* () {
+      const f = yield* store
+      // Home B's label is exactly home A's ServiceID.
+      named(f, "Fixture A", f.a.serviceID)
+      const { made, asked } = yield* homeA(f)
+      const reference = InterlinkNetworkFormat.formatReference({
+        kind: "service",
+        serviceID: f.b.serviceID,
+        contextID: f.context,
+      })
+      // Valid: the full label names home B, whose label it is.
+      const full = yield* made.tool.address({ service: `Fixture device:${f.a.serviceID}` })
+      expect(full).toMatchObject({ type: "remote", service: f.b.serviceID, reference })
+      // Valid but different: the same spelling alone is home A's exact ID, which comes before any label. It names home
+      // A (the caller, so local) and never reaches N's label lookup.
+      const before = asked.length
+      expect(yield* made.tool.address({ service: f.a.serviceID })).toEqual({ type: "local" })
+      expect(asked).toHaveLength(before)
+    }),
+)
+
+routes.live("CP-114 on N's real store: a home label alone that names two homes still refuses and lists both", () =>
+  Effect.gen(function* () {
+    const f = yield* store
+    named(f, "home", "Home")
+    const { made } = yield* homeA(f)
+    const several = yield* refusal(made.tool.address({ service: "HOME" }))
+    for (const service of [f.a.serviceID, f.b.serviceID] as ServiceID[])
+      expect(several).toContain(
+        InterlinkNetworkFormat.formatReference({ kind: "service", serviceID: service, contextID: f.context }),
+      )
+    expect(several).toContain("names 2 services")
+  }),
+)

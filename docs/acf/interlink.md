@@ -236,11 +236,10 @@ you mean, as in [the launcher's guide](launcher.md). The examples below use the 
      --channel local
    ```
 
-   On Linux the vault is `~/.local/share/acf/interlink/vault`. A new account may not have `~/.local/share` yet, and
-   `enroll` creates only the `acf/interlink` folders above the vault, so create it first:
+   On Linux the vault is `~/.local/share/acf/interlink/vault`. A new account may not have `~/.local/share` yet; `enroll`
+   then creates it, owner-only, as it does `acf/interlink` (see **The vault** below):
 
    ```bash
-   mkdir -p ~/.local/share
    cd ~/acf-oc-home/slots/a/packages/cli
    bun --no-env-file --no-install script/interlink-peer.ts enroll \
      --home-root ~/acf-oc-home \
@@ -271,7 +270,9 @@ you mean, as in [the launcher's guide](launcher.md). The examples below use the 
 **The vault** is a private folder that holds the account's identity keys and the shared record of enrolled homes. It
 must be outside every home, so a home copied or restored elsewhere does not carry the keys: a copy starts with its links
 off instead of acting as the original. If its parent is missing, `enroll` creates only the `ACF\interlink` folders
-(Linux `acf/interlink`) above it, and refuses anything else, naming the folder. The vault and every folder above it must
+(Linux `acf/interlink`) above it, and on Linux also `.local/share` when that is missing directly in your home folder
+(`$HOME`, an absolute path, its `.local` not a link leading elsewhere). It refuses any other missing parent folder,
+naming it. The vault and every folder above it must
 be changeable only by your account and the system's own accounts; otherwise `enroll` refuses, for example:
 
 > The vault's folder chain is not safe at "…": other accounts can write to the ancestor. Move the vault beneath folders
@@ -323,8 +324,10 @@ On an enrolled home with Interlink on:
 - `interlink` has a `service` field naming the other home by its label, its ID or an Interlink reference. The label has
   two parts, the computer's and the home's: in phase 1a it is `Local device:` followed by the home's label, which by
   default comes from its folder name, for example `Local device:acf-oc-home-2`. Letter case does not matter; inside
-  either part a colon is written `%3A` and a percent sign `%25`. The home's part alone is not found. A label can be
-  shortened or shared, so when unsure use the ID: the `serviceID`, `srv_…`, that home's `enroll` and `inspect` print.
+  either part a colon is written `%3A` and a percent sign `%25`. The home's part alone, `acf-oc-home-2`, also works
+  when it names exactly one home on this computer; a service ID or a reference keeps its own meaning, so for a home
+  whose label is spelled like a service ID, give the full label. A label can be shortened or shared, so when unsure
+  use the ID: the `serviceID`, `srv_…`, that home's `enroll` and `inspect` print.
   A session there can also be named by the reference its delivered items show,
   `interlink://srv_…/session/ses_…?local=host_…`, given as `sessionID` with `service` left out.
 - To start a new session there, a task gives `target_project` and `agent` instead of `sessionID`, plus `model_profile`

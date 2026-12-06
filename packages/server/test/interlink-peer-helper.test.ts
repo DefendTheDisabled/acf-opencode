@@ -871,6 +871,129 @@ check(
 )
 
 check(
+  "N-T-HELPER: on Linux enrollment also makes a new account's missing ~/.local/share, this account's own only; any other missing folder is said",
+  async (root) => {
+    const a = await home(root, "Fixture-A"),
+      b = await home(root, "Fixture-B"),
+      c = await home(root, "Fixture-C")
+    const at = (target: Target, vault: string) => ({ ...target, vault })
+    const conventional = (base: string) => path.join(base, ".local", "share", "acf", "interlink", "vault")
+    const account = path.join(root, "Fixture-account")
+    await mkdir(account)
+    if (!windows) await chmod(account, 0o755)
+    const saved = process.env.HOME
+    // An ordinary umask, so 0700 is the helper's own choice rather than a restrictive mask's.
+    const mask = windows ? undefined : process.umask(0o022)
+    process.env.HOME = account
+    try {
+      // Windows keeps its convention (every profile has LOCALAPPDATA): a missing .local is said and nothing is made.
+      if (windows) {
+        expect(await refusal(run("enroll", at(a, conventional(account))))).toStartWith(
+          `The folder ${JSON.stringify(path.join(account, ".local"))} does not exist.`,
+        )
+        expect(await readdir(account)).toEqual([])
+        return
+      }
+      // Invalid: the same chain under a folder that is not this account's home. Named; nothing made.
+      const elsewhere = path.join(root, "Fixture-elsewhere")
+      await mkdir(elsewhere)
+      await chmod(elsewhere, 0o755)
+      expect(await refusal(run("enroll", at(a, conventional(elsewhere))))).toStartWith(
+        `The folder ${JSON.stringify(path.join(elsewhere, ".local"))} does not exist.`,
+      )
+      expect(await readdir(elsewhere)).toEqual([])
+      // Invalid: a typing slip in the home's own chain. Named; nothing made.
+      const slip = path.join(account, ".lcoal", "share", "acf", "interlink", "vault")
+      expect(await refusal(run("enroll", at(a, slip)))).toStartWith(
+        `The folder ${JSON.stringify(path.join(account, ".lcoal"))} does not exist.`,
+      )
+      expect(await readdir(account)).toEqual([])
+      // Invalid: share under another existing folder of the home, not its .local. Named; nothing made in it.
+      const beside = path.join(account, "Fixture-beside")
+      await mkdir(beside)
+      await chmod(beside, 0o755)
+      const besideRefusal = await refusal(run("enroll", at(a, path.join(beside, "share", "acf", "interlink", "vault"))))
+      expect(besideRefusal).toStartWith(`The folder ${JSON.stringify(path.join(beside, "share"))} does not exist.`)
+      expect(besideRefusal).not.toContain("leads to another folder")
+      expect(await readdir(beside)).toEqual([])
+      await rm(beside, { recursive: true })
+      // Invalid, confusable: a real .local (not a link) at another base just as safe, share missing. Named as an
+      // ordinary missing folder, not a redirect; nothing made in it.
+      const base = path.join(root, "Fixture-other-base")
+      await mkdir(path.join(base, ".local"), { recursive: true })
+      await chmod(base, 0o755)
+      await chmod(path.join(base, ".local"), 0o755)
+      const baseRefusal = await refusal(run("enroll", at(a, conventional(base))))
+      expect(baseRefusal).toStartWith(
+        `The folder ${JSON.stringify(path.join(base, ".local", "share"))} does not exist. Create the vault's parent folder`,
+      )
+      expect(await readdir(path.join(base, ".local"))).toEqual([])
+      // Invalid: a HOME that is not an absolute path names no home, even one that leads to this very account, so the
+      // chain is only an ordinary missing folder.
+      const relative = path.relative(process.cwd(), account)
+      expect([path.isAbsolute(relative), await realpath(relative)]).toEqual([false, await realpath(account)])
+      process.env.HOME = relative
+      expect(await refusal(run("enroll", at(a, conventional(account))))).toStartWith(
+        `The folder ${JSON.stringify(path.join(account, ".local"))} does not exist.`,
+      )
+      expect(await readdir(account)).toEqual([])
+      process.env.HOME = account
+      // Invalid: the home folder itself is not safe (group-writable). Refused before anything is made.
+      await chmod(account, 0o775)
+      expect(await refusal(run("enroll", at(a, conventional(account))))).toContain(
+        "if that group is yours alone, run chmod g-w",
+      )
+      expect(await readdir(account)).toEqual([])
+      await chmod(account, 0o755)
+      // Valid: a new account with no .local. Each missing level is made 0700, then the vault, and the grant enrolled.
+      const enrolled = (await run("enroll", at(a, conventional(account)))) as { reference: Reference }
+      expect(enrolled.reference.vault).toBe(await realpath(conventional(account)))
+      for (const level of [
+        [".local"],
+        [".local", "share"],
+        [".local", "share", "acf"],
+        [".local", "share", "acf", "interlink"],
+      ]) {
+        const folder = path.join(account, ...level)
+        expect([folder, (await stat(folder)).mode & 0o777]).toEqual([folder, 0o700])
+      }
+      // Invalid, confusable: an existing .local that is a link leading out of the home, to a folder just as safe and
+      // this account's own. Said as a redirect; nothing is made in its target and no reference is written.
+      const third = path.join(root, "Fixture-third-account"),
+        outside = path.join(root, "Fixture-outside")
+      for (const folder of [third, outside]) {
+        await mkdir(folder)
+        await chmod(folder, 0o755)
+      }
+      symlinkSync(outside, path.join(third, ".local"), "dir")
+      process.env.HOME = third
+      expect(await refusal(run("enroll", at(c, conventional(third))))).toStartWith(
+        `The folder ${JSON.stringify(path.join(third, ".local", "share"))} does not exist. ${JSON.stringify(path.join(third, ".local"))} leads to another folder, so enrollment makes no folder through it.`,
+      )
+      expect(await readdir(outside)).toEqual([])
+      expect(existsSync(c.lookup)).toBe(false)
+      // Valid but different: .local already exists (another program's, 0755), and HOME names the account through a
+      // link while the vault names it directly. Only share and below are made; .local is left as it was.
+      const other = path.join(root, "Fixture-other-account")
+      await mkdir(path.join(other, ".local", "bin"), { recursive: true })
+      await chmod(other, 0o755)
+      await chmod(path.join(other, ".local"), 0o755)
+      const link = path.join(root, "Fixture-account-link")
+      symlinkSync(other, link, "dir")
+      process.env.HOME = link
+      const second = (await run("enroll", at(b, conventional(other)))) as { reference: Reference }
+      expect(second.reference.vault).toBe(await realpath(conventional(other)))
+      expect((await stat(path.join(other, ".local"))).mode & 0o777).toBe(0o755)
+      expect((await stat(path.join(other, ".local", "share"))).mode & 0o777).toBe(0o700)
+    } finally {
+      if (saved === undefined) delete process.env.HOME
+      else process.env.HOME = saved
+      if (mask !== undefined) process.umask(mask)
+    }
+  },
+)
+
+check(
   "N-T-HELPER: a tail level another creator made first is used only once proved this account's own folder, never through a link; read-only refusals make nothing",
   async (root) => {
     const [acf, interlink] = windows ? ["ACF", "interlink"] : ["acf", "interlink"]

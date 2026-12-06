@@ -87,6 +87,16 @@ export function serviceLabelKey(value: string): string | null {
   }
 }
 
+/**
+ * ACF: CP-ocp-114. A home label given without its device part (no colon), compared by the same rule as the second
+ * component of `serviceLabelKey`; null for anything else. `Provider.resolve` matches it only among this computer's homes.
+ */
+export function homeLabelKey(value: string): string | null {
+  if (value.includes(":")) return null
+  const key = serviceLabelKey(`_:${value}`)
+  return key === null ? null : key.slice(key.indexOf(":") + 1)
+}
+
 export interface PeerFormatInput {
   hostID: HostID
   serviceID: ServiceID

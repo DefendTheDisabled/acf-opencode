@@ -263,7 +263,7 @@ async function commissionedVault(target: Target, repair = false, enrolling = fal
       const planned = await conventionalTail(target.vault)
       if ("absent" in planned)
         throw new startup.OperatorError(
-          `The folder ${Store.display(planned.absent)} does not exist. Create the vault's parent folder, or name a vault whose parent exists; enrollment itself creates only the conventional ${windows ? "ACF\\interlink" : "acf/interlink"} folders above a vault.`,
+          `The folder ${Store.display(planned.absent)} does not exist.${planned.redirected ? ` ${Store.display(planned.redirected)} leads to another folder, so enrollment makes no folder through it.` : ""} Create the vault's parent folder, or name a vault whose parent exists; enrollment itself creates only the conventional ${windows ? "ACF\\interlink" : "acf/interlink"} folders above a vault${windows ? "" : ", and .local/share when they are missing directly in this account's home folder ($HOME)"}.`,
         )
       // A parent that appeared meanwhile is the ordinary case: nothing to make.
       if (planned.levels.length) tail = planned
@@ -287,9 +287,10 @@ const windows = process.platform === "win32"
 
 /**
  * A fresh account's missing conventional folders above its vault: `ACF\interlink` on Windows (any letter case, as the
- * file system ignores it) or `acf/interlink` on Linux, and only those. Otherwise the nearest missing folder.
+ * file system ignores it) or `acf/interlink` on Linux, with the home folder's `.local/share` above them there
+ * (`accountData`), and only those. Otherwise the nearest missing folder.
  */
-async function conventionalTail(vault: string): Promise<Tail | { absent: string }> {
+async function conventionalTail(vault: string): Promise<Tail | { absent: string; redirected?: string }> {
   const parent = path.dirname(vault)
   const levels: string[] = []
   let existing = parent
@@ -332,13 +333,36 @@ async function conventionalTail(vault: string): Promise<Tail | { absent: string 
   // ASCII names only: a fold of another script must not pass for these two.
   const named = (actual: string, name: string) =>
     windows ? /^[A-Za-z]+$/.test(actual) && actual.toLowerCase() === name : actual === name
-  if (
-    levels.length > 2 ||
-    !named(path.basename(path.dirname(parent)), "acf") ||
-    !named(path.basename(parent), "interlink")
-  )
+  if (!named(path.basename(path.dirname(parent)), "acf") || !named(path.basename(parent), "interlink"))
     return { absent: path.join(existing, levels[0]) }
+  if (levels.length > 2) {
+    const data = await accountData(existing, real, levels)
+    if (data !== "account")
+      return { absent: path.join(existing, levels[0]), ...(data === "redirected" ? { redirected: existing } : {}) }
+  }
   return { existing: real, levels }
+}
+
+/**
+ * Linux: a new account may not have its default data folder, `$HOME/.local/share`, which applications make when they
+ * first need it (XDG Base Directory, 0700). Enrollment makes it too, but only when the missing levels above the
+ * convention are exactly that folder's (`.local/share`, or `share` under an existing `.local`) and the folder the plan
+ * makes them in, `real`, is this account's `$HOME`, or its `.local`, by real path: the very folder `createTail` uses.
+ * A `.local` that leads elsewhere is `redirected`; any other missing folder, a typing slip included, is `other`.
+ */
+async function accountData(existing: string, real: string, levels: string[]) {
+  const chain = [".local", "share", "acf", "interlink"]
+  const home = process.env.HOME
+  if (windows || !home || !path.isAbsolute(home) || levels.length > chain.length) return "other"
+  if (levels.join("/") !== chain.slice(chain.length - levels.length).join("/")) return "other"
+  const wanted = await realpath(home).catch(() => undefined)
+  if (wanted === undefined) return "other"
+  if (levels.length === chain.length) return real === wanted ? "account" : "other"
+  // The nearest existing folder is the home's own `.local`, by name and by where it leads.
+  if (path.basename(existing) !== chain[0]) return "other"
+  if (real === path.join(wanted, chain[0])) return "account"
+  const parent = await realpath(path.dirname(existing)).catch(() => undefined)
+  return parent === wanted ? "redirected" : "other"
 }
 
 /**
