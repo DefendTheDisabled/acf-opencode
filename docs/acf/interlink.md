@@ -236,11 +236,10 @@ you mean, as in [the launcher's guide](launcher.md). The examples below use the 
      --channel local
    ```
 
-   On Linux the vault is `~/.local/share/acf/interlink/vault`. A new account may not have `~/.local/share` yet, and
-   `enroll` creates only the `acf/interlink` folders above the vault, so create it first:
+   On Linux the vault is `~/.local/share/acf/interlink/vault`. A new account may not have `~/.local/share` yet; `enroll`
+   then creates it, owner-only, as it does `acf/interlink` (see **The vault** below):
 
    ```bash
-   mkdir -p ~/.local/share
    cd ~/acf-oc-home/slots/a/packages/cli
    bun --no-env-file --no-install script/interlink-peer.ts enroll \
      --home-root ~/acf-oc-home \
@@ -271,7 +270,9 @@ you mean, as in [the launcher's guide](launcher.md). The examples below use the 
 **The vault** is a private folder that holds the account's identity keys and the shared record of enrolled homes. It
 must be outside every home, so a home copied or restored elsewhere does not carry the keys: a copy starts with its links
 off instead of acting as the original. If its parent is missing, `enroll` creates only the `ACF\interlink` folders
-(Linux `acf/interlink`) above it, and refuses anything else, naming the folder. The vault and every folder above it must
+(Linux `acf/interlink`) above it, and on Linux also `.local/share` when that is missing directly in your home folder
+(`$HOME`, an absolute path, its `.local` not a link leading elsewhere). It refuses any other missing parent folder,
+naming it. The vault and every folder above it must
 be changeable only by your account and the system's own accounts; otherwise `enroll` refuses, for example:
 
 > The vault's folder chain is not safe at "…": other accounts can write to the ancestor. Move the vault beneath folders
