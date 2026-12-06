@@ -209,7 +209,8 @@ permitted tools, as local Interlink work can. Homes on other computers, invites 
 - **Its own service port.** The launcher's `install` saves a free port in the home's
   `config/opencode/service-local.json`. Install the second home while the first one runs, or give the second a different
   `port` there while it is stopped.
-- **The same Bun and ACF build the home runs**, for the helper below.
+- **The same Bun and ACF build the home runs**, for the helper below. In a launcher home, `acf-update status` names
+  both.
 
 ### Enrolling two homes
 
@@ -232,18 +233,34 @@ home's service is registered and its process is alive; it stops nothing itself.
      --channel local
    ```
 
-   On Linux the vault is `~/.local/share/acf/interlink/vault`, and the other paths follow the same pattern. Every path
-   must be absolute. `--data-root` and `--state-root` are the `opencode` folders inside the home's data and state
-   folders, as OpenCode resolves them; the data, state and configuration folders and the database must all be inside
-   the home. `--database` is the file the home uses (`data/acf.db` in a launcher home). `--channel` is the build's
-   channel: `local` for a home the launcher runs, whose settings and registration files are named `service-local.json`.
+   On Linux the vault is `~/.local/share/acf/interlink/vault`. A new account may not have `~/.local/share` yet, and
+   `enroll` creates only the `acf/interlink` folders above the vault, so create it first:
+
+   ```bash
+   mkdir -p ~/.local/share
+   cd ~/acf-oc-home/slots/a/packages/cli
+   bun --no-env-file --no-install script/interlink-peer.ts enroll \
+     --home-root ~/acf-oc-home \
+     --data-root ~/acf-oc-home/data/opencode \
+     --state-root ~/acf-oc-home/state/opencode \
+     --config-root ~/acf-oc-home/config/opencode \
+     --database ~/acf-oc-home/data/acf.db \
+     --vault ~/.local/share/acf/interlink/vault \
+     --channel local
+   ```
+
+   Every path must be absolute. `--data-root` and `--state-root` are the `opencode` folders inside the home's data and
+   state folders, as OpenCode resolves them; the data, state and configuration folders and the database must all be
+   inside the home. `--database` is the file the home uses (`data/acf.db` in a launcher home). `--channel` is the
+   build's channel: `local` for a home the launcher runs, whose settings and registration files are named
+   `service-local.json`.
 3. It prints one line of JSON: `"type":"enrolled"`, a `reference` with the home's `serviceID` and `homeGrantID`,
    `accountIdentity` (`created` for the first home enrolled into a vault, `reused` after), `bound` (the data and state
    folders the enrollment binds) and `lookup` (the enrollment file it wrote, `interlink-peer.json` in the state folder).
    Keep the `homeGrantID`: retiring the home needs it, and `inspect` shows it again. A refusal prints one line on
    standard error and exits with code 1; follow what it says, and run `inspect` before retrying when it says so.
-4. Enroll the second home the same way, naming the **same** `--vault`, then start both homes. Their services find each
-   other through the vault.
+4. Enroll the second home the same way, naming the **same** `--vault`, then start both homes (`acf service start`, or
+   open `acf`, in each launcher home). Their services find each other through the vault.
 
 **The vault** is a private folder that holds the account's identity keys and the shared record of enrolled homes. It
 must be outside every home, so a home copied or restored elsewhere does not carry the keys: a copy starts with its links
@@ -297,9 +314,15 @@ Earlier builds dropped those fields and ran the call on the agent's own service.
 
 On an enrolled home with Interlink on:
 
-- `interlink` has a `service` field: the other home's label (by default, its home folder's name) or ID. A session there
+- `interlink` has a `service` field naming the other home, by its label or its ID. The label has two parts, the
+  computer's and the home's: in phase 1a it is `Local device:` followed by the home folder's name, for example
+  `Local device:acf-oc-home-2`. Letter case does not matter; a colon inside either part is written `%3A`. The folder's
+  name alone is not found. The ID, `srv_…`, is the `serviceID` that home's `enroll` and `inspect` print. A session there
   can also be named by the reference its delivered items show, `interlink://srv_…/session/ses_…?local=host_…`, given as
-  `sessionID`. With `target_project` and `agent`, an agent can start a new session there.
+  `sessionID` without `service`.
+- To start a new session there, a task gives `target_project` (the project's ID, or its directory on that home) and
+  `agent` instead of `sessionID`, plus `model_profile` when that agent has model profiles, as the template's Principal
+  does. A start without it is refused with the profile the other home would pick.
 - An item to another home is kept and retried until that home decides it or its time runs out: 1 hour, or 24 hours for
   a return. The call's result says whether it was accepted, is still waiting, or may have arrived, and the agent is
   told the outcome later. A remote task is answered with a `return` citing it, as a local one is. A cancel withdraws a
@@ -307,7 +330,8 @@ On an enrolled home with Interlink on:
   is not interrupted.
 - `session_status` has a `service` field (mode `"active"` with `service` lists the other home's contactable sessions)
   and a mode `"peers"`: items to and from other homes that are not final, open relationships, whether this home's links
-  are on, and whether a retirement has finished here.
+  are on, and whether a retirement has finished here. It lists another home, by its ID, only once this home has worked
+  with it, so it is not the place to look up a name for the first call.
 
 ### The helper's other actions
 
@@ -322,7 +346,8 @@ Each takes the same operands as `enroll` unless noted; all but `inspect` need th
   another account, which the vault's owner must correct by hand.
 - `retire --grant <homeGrantID>`: ends the home's membership. Its next start with a current build closes its
   cross-home work; start it once and check that `session_status` mode `"peers"` shows the retirement finished before
-  running an older build there. Other homes notice at their next check, normally within about a minute.
+  running an older build there. Another home notices at its next contact with this one, or within about a minute while
+  it has an open task or a waiting input with it.
 - `disable-startup` and `enable-startup`, with only `--home-root`, `--state-root`, `--vault`, `--channel` and
   `--confirm-stopped`: for a crash in native code that stops an enrolled home on every start. `disable-startup` sets the
   enrollment file aside, so the home starts without links and says who disabled them and when; `enable-startup` puts it
