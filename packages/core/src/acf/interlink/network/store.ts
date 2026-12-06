@@ -1971,10 +1971,15 @@ export class Provider {
   /** Descriptive lookup of the same verified view, not a fresh authority check or a service/context selection. */
   readonly resolve = (label: string, context?: ContextID): ServiceMatches => {
     const key = InterlinkNetworkFormat.serviceLabelKey(label)
-    if (key === null) return Object.freeze([])
+    // A home label alone (no device part) names a home on this computer only: an entry of this host's own context.
+    const home = key === null ? InterlinkNetworkFormat.homeLabelKey(label) : null
+    if (key === null && home === null) return Object.freeze([])
     const matches = [...this.labels.values()].flatMap((entry) => {
       if (!entry.matchable || (context !== undefined && entry.contextID !== context)) return []
-      return verifiedLabelKey(entry.value) === key ? [entry.serviceID] : []
+      const verified = verifiedLabelKey(entry.value)
+      if (key !== null) return verified === key ? [entry.serviceID] : []
+      if (!entry.value.ownContext || !entry.contextID.startsWith("host:") || verified === null) return []
+      return verified.slice(verified.indexOf(":") + 1) === home ? [entry.serviceID] : []
     })
     return Object.freeze([...new Set(matches)].sort())
   }

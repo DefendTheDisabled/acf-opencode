@@ -17,7 +17,7 @@ import {
   storeFixture,
 } from "./store.fixtures.js"
 import type { StoreFixture } from "./store.fixtures.js"
-import type { ServiceID } from "../../../../src/acf/interlink/network/contract.js"
+import type { LabelSnapshot, ServiceID } from "../../../../src/acf/interlink/network/contract.js"
 
 async function withStore(
   body: (fixture: StoreFixture) => Promise<void> | void,
@@ -191,6 +191,39 @@ describe("verified service-label resolution", () => {
       namedAddresses(f, "home", "Home")
       const provider = attach(f)
       expect(provider.resolve("fixture device:HOME")).toEqual([f.a.serviceID, f.b.serviceID].sort())
+      // The home label alone folds the same way: several matches, never one chosen.
+      expect(provider.resolve("HOME")).toEqual([f.a.serviceID, f.b.serviceID].sort())
+    }))
+
+  test("a home label alone names this computer's home of that label, and never one outside this host's own context", () =>
+    withStore((f) => {
+      const provider = attach(f)
+      // Valid but different: the bare label reaches the service its full form names, by the same normalization.
+      expect(provider.resolve("Fixture B")).toEqual(provider.resolve("Fixture device:Fixture B"))
+      expect(provider.resolve("Fixture B")).toEqual([f.b.serviceID])
+      expect(provider.resolve("fixture%20b", f.context)).toEqual([f.b.serviceID])
+      // Invalid: unknown, empty, and asked in another context.
+      expect(provider.resolve("missing")).toEqual([])
+      expect(provider.resolve("")).toEqual([])
+      const foreign = `host:${InterlinkNetworkIdentity.hostID(f.b.home.nodePublic)}` as const
+      expect(provider.resolve("Fixture B", foreign)).toEqual([])
+      // Invalid, confusable: verified, matchable entries outside this host's own context (a network's, and another
+      // host's), placed test-only because 1a makes none. Each is reached by its full label, never by its label alone.
+      type Entry = { hostID: string; serviceID: ServiceID; contextID: string; value: LabelSnapshot; matchable: boolean }
+      const labels = (provider as unknown as { labels: Map<string, Entry> }).labels
+      const own = [...labels.values()].find((entry) => entry.serviceID === f.b.serviceID)!
+      const placed = (key: string, contextID: string, ownContext: boolean, server: string) =>
+        labels.set(key, {
+          ...own,
+          contextID,
+          value: { ...structuredClone(own.value), ownContext, server: { ...own.value.server, value: server } },
+        })
+      placed("Fixture-network", "net:Fixture", true, "Fixture C")
+      placed("Fixture-other-host", foreign, false, "Fixture D")
+      expect(provider.resolve("Fixture device:Fixture C")).toEqual([f.b.serviceID])
+      expect(provider.resolve("Fixture device:Fixture D")).toEqual([f.b.serviceID])
+      expect(provider.resolve("Fixture C")).toEqual([])
+      expect(provider.resolve("Fixture D")).toEqual([])
     }))
 
   test("Unicode full uppercase expansion makes straße and STRASSE ambiguous", () =>

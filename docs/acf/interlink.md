@@ -324,8 +324,10 @@ On an enrolled home with Interlink on:
 - `interlink` has a `service` field naming the other home by its label, its ID or an Interlink reference. The label has
   two parts, the computer's and the home's: in phase 1a it is `Local device:` followed by the home's label, which by
   default comes from its folder name, for example `Local device:acf-oc-home-2`. Letter case does not matter; inside
-  either part a colon is written `%3A` and a percent sign `%25`. The home's part alone is not found. A label can be
-  shortened or shared, so when unsure use the ID: the `serviceID`, `srv_…`, that home's `enroll` and `inspect` print.
+  either part a colon is written `%3A` and a percent sign `%25`. The home's part alone, `acf-oc-home-2`, also works
+  when it names exactly one home on this computer; a service ID or a reference keeps its own meaning, so for a home
+  whose label is spelled like a service ID, give the full label. A label can be shortened or shared, so when unsure
+  use the ID: the `serviceID`, `srv_…`, that home's `enroll` and `inspect` print.
   A session there can also be named by the reference its delivered items show,
   `interlink://srv_…/session/ses_…?local=host_…`, given as `sessionID` with `service` left out.
 - To start a new session there, a task gives `target_project` and `agent` instead of `sessionID`, plus `model_profile`
