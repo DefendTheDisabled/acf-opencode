@@ -3,10 +3,11 @@
 The README's [Platform status](../../README.md#platform-status) gives the test counts for this release; this page
 explains how the runs were made and each known failure.
 
-**How the runs were made:** every run used commit `e67c1cf110`, whose code this release carries unchanged. Each platform
-had a fresh clone of the repository at that commit, installed with `bun install --frozen-lockfile` from an empty Bun
-cache; the Windows clone had the full history, and the Linux clone only that commit. The test command in the
-`package.json` of each of 14 packages (`ai`, `cli`, `client`, `core`, `gui-plugins`, `plugin`, `protocol`, `schema`,
+**How the runs were made:** every run used an unpublished copy of this release's code that differed from it only in one
+code comment; this release's code is commit `2a3a593749`, and the commits after it change only documentation. Each
+platform had a fresh clone of the repository at the copy's commit, installed with `bun install --frozen-lockfile` from
+an empty Bun cache; the Windows clone had the full history, and the Linux clone only that commit. The test command in
+the `package.json` of each of 14 packages (`ai`, `cli`, `client`, `core`, `gui-plugins`, `plugin`, `protocol`, `schema`,
 `script`, `sdk`, `server`, `session-ui`, `tui` and `util`) ran once in its package directory, one package at a time,
 with JUnit reporting. The runs had their own home, temporary, configuration and data folders and their own database, and
 no model-provider credentials. The README's counts are the totals Bun printed for each package, added up. The two
@@ -76,7 +77,7 @@ depends on that order. On Linux the suites ran as root.
 the tested commit, so these 2 are among its skips.
 
 **Type checks:** on both platforms `typecheck:tsc` passed in all 34 packages it checks, `typecheck` in all 37, and
-`typecheck:acf` passed. At this commit `packages/app/src/custom-elements.d.ts` is an ordinary file, so the previous
+`typecheck:acf` passed. In this release `packages/app/src/custom-elements.d.ts` is an ordinary file, so the previous
 release's Windows failures of the type checks in `packages/app` and `packages/desktop`, where Git had checked out a
 symbolic link as text, no longer occur.
 

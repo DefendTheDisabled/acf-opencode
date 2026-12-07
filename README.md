@@ -585,10 +585,10 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. Everything ran at commit `e67c1cf110`, in a fresh clone on each
-platform installed with `bun install --frozen-lockfile`. This release carries that commit's code unchanged; the commits
-after it change only documentation. The test counts are the pass, fail and skip totals Bun prints for each package,
-added up.
+`bun run typecheck` and `bun run typecheck:acf`. The runs used an unpublished copy of this release's code that differed
+from it only in one code comment, in a fresh clone on each platform installed with `bun install --frozen-lockfile`. This
+release's code is commit `2a3a593749`; the commits after it change only documentation. The test counts are the pass,
+fail and skip totals Bun prints for each package, added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
@@ -617,10 +617,10 @@ Workarounds for those two files:
   for Windows' `usr\bin` folder has a different `whoami`: put `C:\Windows\System32` ahead of that folder on `PATH`.
 
 [Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure. The bundled
-Interlink client's nine test files (`bun run test:acf`), which are not in these counts, ran at the same commit: on
-Windows 502 tests passed and 33 were skipped, and on Linux 418 passed and 117 were skipped, with none failed on either;
-its Linux test homes refuse root, so that run used an ordinary user. The launcher's own tests passed on Linux; on
-Windows, 16 of them failed in the full run and all 16 passed when run again together.
+Interlink client's nine test files (`bun run test:acf`), which are not in these counts, ran on the same copy: on Windows
+502 tests passed and 33 were skipped, and on Linux 418 passed and 117 were skipped, with none failed on either; its
+Linux test homes refuse root, so that run used an ordinary user. The launcher's own tests passed on Linux; on Windows,
+16 of them failed in the full run and all 16 passed when run again together.
 
 macOS has not been tested.
 
