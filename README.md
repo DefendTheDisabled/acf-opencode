@@ -585,54 +585,41 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `97dae3ee05`, except in eight packages:
-`client` at `a6df360530`, `script` at `38abfe444f`, `schema` at `f60cbfe9e5`, and `core`, `cli`, `server`, `sdk` and
-`tui` at `f60cbfe9e5` on Windows and at `20515cb9ce` on Linux, whose packages are the same. Each package's folder is the
-same at the commit its suite ran at as in this release, except that, when the history was rewritten for publication,
-the commit IDs named in 15 files of the tests of `core`, `server` and `tui` were changed to the new IDs: in comments,
-one test's name, two test constants and one test fixture. The 14 test files among them ran on the tree before that
-change and at `ee3120f8ef`, and all 180 of their tests passed at both, on Windows and on Linux. Apart from that, after
-`f60cbfe9e5` this release changes no package's folder:
-it changes the launcher (`acf/launcher`), which now also refuses `acf update`, and the bundled Interlink client
-(`acf/skills/sub-instance-interlink`), which by default now puts new test homes under the work folder, and adds
-documentation. For
-the packages that ran before it, this release also adds four changes in `packages/core` that their runs did not
-include: one function in `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history; how Interlink
-contacts an agent whose selected model is in none of that agent's model profiles (`src/acf/interlink`); the text of the
-warning shown when OpenCode undoes a plugin's change to a request (`src/session/refusal.ts`); and how reads under the
-system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
-`@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
-but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
-exercises Core's changed check of reads under the temporary folder. The three type checks ran at `ee3120f8ef`, whose
-code this release carries; `bun run typecheck:acf` checks the launcher and the bundled skills. The test counts are the
-pass, fail and skip totals Bun prints for each package, added up.
+`bun run typecheck` and `bun run typecheck:acf`. Everything ran at commit `e67c1cf110`, in a fresh clone on each
+platform installed with `bun install --frozen-lockfile`. This release carries that commit's code unchanged; the commits
+after it change only documentation. The test counts are the pass, fail and skip totals Bun prints for each package,
+added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 16,439 |   13 | 1,182 |
-| Linux    | 17,224 |    3 |   406 |
+| Windows  | 22,450 |   27 | 1,297 |
+| Linux    | 23,236 |   35 |   499 |
 
-Type-check results at `ee3120f8ef`:
+Every type check passed on both platforms: `typecheck:tsc` in 34 of 34 packages, `typecheck` in 37 of 37, and
+`typecheck:acf`.
 
-| Type check              | Windows                | Linux                  |
-| ----------------------- | ---------------------- | ---------------------- |
-| `bun run typecheck:tsc` | 32 of 34 packages pass | 34 of 34 packages pass |
-| `bun run typecheck`     | 33 of 35 packages pass | 35 of 35 packages pass |
-| `bun run typecheck:acf` | passes                 | passes                 |
+On Windows, 13 of the 27 failures are upstream tests that need permission to create symbolic links. Ten are ACF tests in
+two files that fail because of defects in the tests themselves, to be fixed in the next release; each file has a
+workaround, below. The other 4 failed in the full run and passed when their files ran alone, one of them in 2 of 3 runs.
+On Linux, where the suites ran as root, 3 upstream tests fail only as root, and 20 upstream tests in
+`packages/gui-plugins` could not start Electron, which needs a system library this Ubuntu installation lacks. Nine are
+ACF self-tests of a test harness that sets up two homes (`packages/core/test/acf/interlink/homes/`): they were written
+for Windows and do not allow for Linux behaviour (folders' link counts that change, ext4 reusing a freed inode at once,
+the umask), and none of them exercises shipped code; they are to be fixed in the next release. The other 3 are the
+`interlink-peer-boot` tests below, as on Windows.
 
-On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
-way on upstream OpenCode v2.2.5. The other two are `packages/tui` tests that failed in the run counted here and passed
-in 3 reruns of their two files: an upstream test, in a file whose shared fixture ACF has changed, that has failed the
-same way once before, and an ACF test that took about six times as long in the counted run as in the reruns. The
-Windows type checks fail in `packages/app` and `packages/desktop` because Git checked out a symbolic link there as
-plain text. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
+Workarounds for those two files:
 
-[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
-tests that fail intermittently in full Windows runs, and the launcher's own tests. The bundled Interlink client's nine
-test files, which are not in these counts, ran again at `ee3120f8ef`, whose client this release carries: on Windows 501
-tests passed and 33 were skipped, and on Linux 417 passed and 117 were skipped, with none failed on either. See [The
-bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) for earlier suite results and its separate
-checks of test homes and viewers.
+- `packages/server/test/interlink-peer-boot.test.ts` (3 tests, both platforms) must run in its own process: run that
+  file alone, or with `bun test --isolate`, as the file itself says.
+- `packages/core/test/acf/interlink/network/store-repair.test.ts` (7 tests, Windows only) runs `whoami` by name, and Git
+  for Windows' `usr\bin` folder has a different `whoami`: put `C:\Windows\System32` ahead of that folder on `PATH`.
+
+[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure. The bundled
+Interlink client's nine test files (`bun run test:acf`), which are not in these counts, ran at the same commit: on
+Windows 502 tests passed and 33 were skipped, and on Linux 418 passed and 117 were skipped, with none failed on either;
+its Linux test homes refuse root, so that run used an ordinary user. The launcher's own tests passed on Linux; on
+Windows, 16 of them failed in the full run and all 16 passed when run again together.
 
 macOS has not been tested.
 

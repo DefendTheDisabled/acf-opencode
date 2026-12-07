@@ -1,123 +1,111 @@
 # Platform status: details
 
 The README's [Platform status](../../README.md#platform-status) gives the test counts for this release; this page
-explains how the runs were made and each known failure. The README also gives this release's Interlink client suite
-results; [The bundled Interlink client](interlink-client.md#how-it-was-tested) describes earlier runs.
+explains how the runs were made and each known failure.
 
-**How the runs were made:** the test command in the `package.json` of each of 14 packages (`ai`, `cli`, `client`,
-`core`, `gui-plugins`, `plugin`, `protocol`, `schema`, `script`, `sdk`, `server`, `session-ui`, `tui` and `util`) ran in
-its package directory, with JUnit reporting, in a fresh clone installed with `bun install --frozen-lockfile`. Each run
-had its own home, temporary, configuration and data folders and its own database, and no model-provider credentials. The
-README counts one run of each of those packages (the counted run below), at the commit the README names for it, and its
-counts are the totals Bun prints for that package. After the last changes in `packages/core/src` (the text of one
-warning and how reads under the system temporary folder are checked), `core` and the four other counted packages with a
-declared dependency on it, directly or through another package (`cli`, `server`, `sdk` and `tui`), ran again, at
-`f60cbfe9e5` on Windows and at `20515cb9ce` on Linux (the packages are the same at both); `schema`, whose tests changed,
-ran again at `f60cbfe9e5`. When the history was rewritten for publication, the commit IDs named in 15 files of the
-tests of `core`, `server` and `tui` changed to the new IDs (see the README); the 14 test files among them ran on the
-tree before that change and at `ee3120f8ef`, and all 180 of their tests passed at both, on Windows and on Linux. The
-other counted suites keep their earlier runs. Some of those suites' tests still use Core:
-`client` starts a real server, without native Interlink, for its event-stream tests, and its Interlink contact tests use
-stub responses; a `gui-plugins` test imports a Core test helper. None of them imports OpenCode 1.x history (the server's
-start-up check finds no 1.x sessions in a test's new database), exercises the changed contact rules, shows the changed
-warning or exercises Core's changed check of reads under the system temporary folder. The two package checks,
-`typecheck:tsc` and `typecheck`, ran at `ee3120f8ef` through Turbo, with `--continue` so that one failing package did
-not stop the others, and without Turbo's cache. `typecheck:acf` runs the launcher's and the bundled skills' checks
-directly with Bun; at `ee3120f8ef`, whose launcher and Interlink client this release carries, both passed on Windows
-and Linux. Failures were compared by test name across runs, and the tests that failed in every run were also run on
-upstream OpenCode v2.2.5.
+**How the runs were made:** every run used commit `e67c1cf110`, whose code this release carries unchanged. Each platform
+had a fresh clone of the repository at that commit, installed with `bun install --frozen-lockfile` from an empty Bun
+cache; the Windows clone had the full history, and the Linux clone only that commit. The test command in the
+`package.json` of each of 14 packages (`ai`, `cli`, `client`, `core`, `gui-plugins`, `plugin`, `protocol`, `schema`,
+`script`, `sdk`, `server`, `session-ui`, `tui` and `util`) ran once in its package directory, one package at a time,
+with JUnit reporting. The runs had their own home, temporary, configuration and data folders and their own database, and
+no model-provider credentials. The README's counts are the totals Bun printed for each package, added up. The two
+package checks, `typecheck:tsc` and `typecheck`, ran through Turbo with `--continue`, so that one failing package would
+not stop the others, and without Turbo's cache; `typecheck:acf` runs the launcher's and the bundled skills' checks
+directly with Bun. Failures were examined by test name and cause, most by running their files again alone, and compared
+with the runs made when upstream OpenCode v2.4.3 was merged into ACF, where those runs covered them.
 
-**Windows:**
+**Systems:** Windows 10 Pro 22H2 (build 19045) with Git for Windows 2.51, and Ubuntu 24.04 LTS under WSL 2, on ext4,
+with the Linux build of Bun 1.4.4. Both had Node.js 24.12 and ripgrep 15.1. On Windows, `PATH` listed Bun, Git's `cmd`,
+`usr\bin` and `bin` folders, PowerShell 7, Node.js and ripgrep, and then `C:\Windows\System32`; one failure below
+depends on that order. On Linux the suites ran as root.
 
-- 11 upstream tests that create symbolic links fail with a permission error (EPERM): 3 in `packages/core`, 8 in
+**Windows** (22,450 passed, 27 failed, 1,297 skipped):
+
+- 13 upstream tests that create symbolic links fail with a permission error (EPERM): 4 in `packages/core` and 9 in
   `packages/tui`. By default Windows lets a program create symbolic links only with Developer Mode on or with
-  administrator rights; these runs had neither. The same 11 tests fail the same way on upstream OpenCode v2.2.5.
-- The type checks fail only in `packages/app` and `packages/desktop`, on `packages/app/src/custom-elements.d.ts`, which
-  upstream stores as a symbolic link; `packages/desktop` includes that file. This checkout had `core.symlinks` off, so
-  Git wrote the link as a small text file holding the target's path, which TypeScript could not parse. Checking out a
-  real link needs both Git's `core.symlinks` setting and Windows permission to create links (Developer Mode or
-  administrator rights). At `97dae3ee05`, both checks passed when the file held the target's contents instead.
-  `typecheck:acf` does not check these two packages, and passes.
-- `stdin EOF exits cleanly`, an upstream test in `packages/cli/test/acp/lifecycle.subprocess.test.ts`, failed once, in a
-  run of the `packages/cli` suite at `97dae3ee05`, when Windows reported its temporary folder busy (EBUSY) as the test
-  removed it. It passed in 3 runs alone and in every later Windows run of the `packages/cli` suite, from `fb9be0497a`
-  to the counted run at `f60cbfe9e5`.
-- `finds and opens an exact session ID outside the recent list`, an upstream test in
-  `packages/tui/test/cli/tui/dialog-open.test.tsx`, a file whose shared fixture ACF has changed, failed in 2 of 11
-  Windows runs of the `packages/tui` suite with Bun 1.4.4, at `be9c566f7f` and in the counted run at `f60cbfe9e5`: each
-  time it timed out waiting for the expected screen while the dialog showed `No recent sessions or projects`. It passed
-  in the other nine, including the counted run at `0eb8bed510` and a second run at `f60cbfe9e5`, in 3 runs of its file
-  alone, and in 3 runs of its file together with `user-tasks.test.tsx` at `f60cbfe9e5`. The cause is not established.
-- `22: with the follow held, a reply typed at once is sent only after it settles; with paging held, at once`, an ACF
-  test in `packages/tui/test/cli/tui/user-tasks.test.tsx`, failed in the counted Windows run at `f60cbfe9e5`, where it
-  took 7.0 seconds; in reruns it takes about 1.2 seconds. Another program's background work at idle priority shared the
-  machine during that run. The test passed in 3 runs of its file together with `dialog-open.test.tsx` at that commit,
-  in a second run of the suite there and in the runs at `20515cb9ce` and `0eb8bed510`.
-- `the first client and the managed reconnect client both send x-acf-client: tui`, an ACF test in
-  `packages/tui/test/acf-client-header.test.tsx`, fails intermittently when the whole `packages/tui` suite runs on
-  Windows, with `NativeSession graceful close timed out; output cancelled without restoration`. With Bun 1.4.4 it failed
-  in 7 of the 11 recorded runs of that suite: in 4 of the 7 from `97dae3ee05` on (at `97dae3ee05`, `a6df360530`,
-  `0eb8bed510` and `20515cb9ce`; it passed at `be9c566f7f` and in both runs at `f60cbfe9e5`, the counted one included)
-  and in 3 of the 4 at earlier commits. It passed in single-file Windows reruns, including 3 at `0eb8bed510`, and on
-  Linux, but one single-file Windows run also failed. The cause is not established.
-- Two other Windows runs of the five rerun packages, at `20515cb9ce` and `f60cbfe9e5`, failed tests that passed in the
-  counted run and in reruns of their files. In both, 6 upstream tests in
-  `packages/core/test/persistent-pty-daemon.test.ts` could not listen on their Unix-domain socket: the run's folder made
-  the socket's path 108 characters long, and Bun 1.4.4 on Windows listens on such a path of up to 107 characters (in the
-  counted run it was 107). In the run at `20515cb9ce`, made while other heavy test runs shared the machine, three ACF
-  tests in `packages/tui` failed, in `subagent-card`, `subagent-tree-mode` and `user-tasks` (test 28), and the upstream
-  test `bundles the Promise and Effect clients with the in-memory host` in `packages/sdk/test/import-boundaries.test.ts`
-  reached its 5-second limit. That test also reached it in a run of its file alone while the machine was still busy,
-  and passed in 1.0 seconds alone afterwards. In the second run at `f60cbfe9e5`, an ACF test in
-  `packages/tui/test/session-tab-retention.test.tsx` timed out after 25 seconds; in 3 runs of its file alone it took
-  about 8.
-- `package operational Git launch sites use constructed environments`, an ACF test in
-  `packages/script/test/git-environment.test.ts`, reads the non-test JavaScript and TypeScript source under `packages/`
-  and parses the files that mention Git. It reached Bun's 5-second limit in all three recorded Windows runs of the 14
-  packages' suites with Bun 1.4.4. Some Windows reruns of the test alone or of `packages/script` also timed out; others
-  passed with the same limit, usually in about 1.3 to 1.5 seconds. That difference is consistent with file caching, but
-  the runs did not measure the cache. One rerun with a 60-second limit took 15.6 seconds. Commit `38abfe444f` gives the
-  test 30 seconds. The counted Windows run passed in 1.29 seconds, which is not a measured cold-start time. The test
-  passed in the recorded Linux runs.
+  administrator rights; these runs had neither. The same 13 tests failed in the Windows runs made when upstream v2.4.3
+  was merged.
+- 7 ACF tests in `packages/core/test/acf/interlink/network/store-repair.test.ts` fail because of a test fixture: to read
+  the current user's Windows security identifier, it runs `whoami /user /fo csv /nh` by name, and with Git's `usr\bin`
+  ahead of `System32` on `PATH`, Git's own `whoami` answers instead and rejects those options. With
+  `C:\Windows\System32` first on `PATH`, the file passed (30 tests passed and 8 were skipped). The fixture is to be
+  fixed in the next release.
+- 3 ACF tests in `packages/server/test/interlink-peer-boot.test.ts` fail, on both platforms, with the file's own message
+  that it must run in its own process: in the package's suite, another test file in the same process has already
+  imported the server routes that this file needs to set up first. Run alone, the file passed (3 of 3 tests). Its
+  comment also names Bun's `--isolate` option, which runs each test file in a fresh global object; these runs did not
+  try that option. This is to be fixed in the next release.
+- 2 upstream tests in `packages/core/test/pty/pty-windows.test.ts`,
+  `detached PTY hosts interrupt commands without closing the shell` and
+  `detached PTY hosts preserve Ctrl+C input for raw-mode programs`, timed out after 5 seconds waiting for a PowerShell
+  prompt. ACF has not changed that file or Core's terminal code (`packages/core/src/pty`) from upstream v2.4.3. Both
+  tests passed in 3 runs of the file alone.
+- 1 ACF test in `packages/tui/test/cli/tui/subagent-tree-mode.test.tsx`, the one-press interrupt test whose subagent
+  tree ignores Ctrl+D, failed in the full run and passed in 3 runs of its file alone. It has failed before in full
+  Windows runs while other heavy test runs shared the computer.
+- 1 ACF test in `packages/tui/test/acf-client-header.test.tsx`,
+  `the first client and the managed reconnect client both send x-acf-client: tui`, failed with
+  `NativeSession graceful close ran late; queued output was dropped`, and failed again in 1 of 3 runs of its file alone.
+  It has failed intermittently in full Windows runs before, and passes on Linux. The cause is not established.
 
-**Linux:**
+**Linux** (23,236 passed, 35 failed, 499 skipped):
 
-- 3 upstream tests in `packages/core` fail only when the suites run as root, and pass as an ordinary user: one in
-  `packages/core/test/shell-parse.test.ts` and the unwritable-lock-root tests in `packages/core/test/util/flock.test.ts`
-  and `packages/core/test/util/effect-flock.test.ts`. Upstream v2.2.5 fails them as root too.
-- Two earlier timing failures in `packages/core` did not recur in the counted run. When
-  `packages/core/test/config/reload.test.ts` was run alone, a test failed in 4 of 20 runs on upstream v2.2.5 and in 3 of
-  20 runs at ACF commit `9f31dd949d`; its reload checks wait about one second. The timed lock test in
-  `packages/core/test/util/flock.test.ts` failed in an earlier full run, then passed in five runs alone at that ACF
-  commit and in five on upstream.
-- The type checks pass in every package.
+- 3 upstream tests in `packages/core` fail because the suites ran as root, which they do not expect:
+  `extracts static directory targets across escapes, end-of-options, literal dollars, and precommands` in
+  `packages/core/test/shell-parse.test.ts`, and the unwritable-lock-root tests in
+  `packages/core/test/util/flock.test.ts` and `packages/core/test/util/effect-flock.test.ts`. With root's capabilities
+  dropped, the `flock.test.ts` test passed. Earlier releases recorded that these tests pass as an ordinary user and that
+  upstream fails them as root too.
+- 20 upstream tests under `packages/gui-plugins/src/browser` fail because Electron cannot start: the pinned Electron
+  44.9.1 exits with status 127, unable to load the system library `libnspr4.so`, which this Ubuntu installation lacks.
+  ACF's changes to `packages/gui-plugins` are all in `src/context`.
+- 9 ACF tests in `packages/core/test/acf/interlink/homes/` fail: 1 in `n-operands`, 2 in `registration-fixture`, 1 in
+  `n-binding` and 5 in `account-vault`. They test a harness that sets up two test homes, and were written for how
+  Windows behaves. The harness tells a file from one deleted and created again by its device and inode numbers, and ext4
+  reuses a freed inode at once. A test changes a file's mode to the one that umask 022 had already given it, so nothing
+  changes. The account-vault fixture's clean-up compares link counts on folders, which on Linux fall as subfolders are
+  removed and which Bun on Windows reports as 1; that clean-up is Windows-only by design, since the harness accepts an
+  account-folder vault only on Windows. None of these tests exercises shipped code: the shipped vault and registration
+  code compares against a file it holds open. These tests had not run on Linux before; they are to be fixed in the next
+  release.
+- 3 ACF tests in `packages/server/test/interlink-peer-boot.test.ts`, as on Windows.
 
-**Bun 1.4.2:** earlier runs of the suites on both platforms used Bun 1.4.2, at older commits. Four `packages/script`
-tests stopped at the Bun version check on 1.4.2 (three of them were run separately). These were not comparisons of the
-two Bun versions at the same commit; the figures in the README use Bun 1.4.4 only. See the README's
-[Requirements](../../README.md#requirements) for which commands check the Bun version. Bun 1.4.2 also lacks `bun check`,
-which `bun run typecheck` uses.
+2 tests that compare a file with an earlier ACF commit are skipped when that commit is missing. The Linux clone had only
+the tested commit, so these 2 are among its skips.
 
-2 tests that compare a file with an earlier ACF commit are skipped when that commit is missing. The counted Linux runs
-used a shallow clone that lacked it, so these 2 are among its skips.
+**Type checks:** on both platforms `typecheck:tsc` passed in all 34 packages it checks, `typecheck` in all 37, and
+`typecheck:acf` passed. At this commit `packages/app/src/custom-elements.d.ts` is an ordinary file, so the previous
+release's Windows failures of the type checks in `packages/app` and `packages/desktop`, where Git had checked out a
+symbolic link as text, no longer occur.
 
-**Launcher:** the launcher (`acf/launcher`) has its own tests, which run against fixture builds rather than this
-repository's packages. On the launcher this release carries, run at `ee3120f8ef` (`acf/launcher` tree `209e7f76fe`),
-they pass on Windows 10 (108 passed, 3 skipped, tests for Linux only) and on Ubuntu 24.04 under WSL 2 (110 passed, 1
-skipped, a test for Windows only). Each of the 93 of 99 deliberately altered copies of the launcher that apply on
-Windows, and each of the 98 that apply on Linux, made a test fail there. An earlier Windows run at `f60cbfe9e5`, made
-while the launcher's tests also ran in WSL on the same computer, recorded 31 failures, mostly of fixture services that
-exited before they were ready; the rerun with WSL idle passed. On WSL, the run at `20515cb9ce` passed every test it ran
-and then timed out in the file's final clean-up hook; at `f60cbfe9e5`, that hook gets 120 seconds. A separate
-qualification on a real build at `f60cbfe9e5` repeated every check of the one first made at `97dae3ee05`; the launcher's later code changes
-only change how `acf` reads its own arguments before it starts anything, and the text of that refusal, and the
-qualification was not repeated for them. On each platform it
-installed the launcher; adopted a home made by the first-run guide's manual steps, keeping its sessions and a saved
-fake API key; prepared, applied and rolled back builds without a migration; after a test migration, put back a saved
-copy of the data folder and returned by preparing and applying the earlier build, not with `acf-rollback`; refused to
-install into a guide home, without changing it, if its service was running, the chosen release would migrate its
-database, or a newer build had already migrated it; stopped ACF and let `acf` start it again; loaded the build's
-bundled skills beside the user's and the project's; and ran `acf` in the caller's folder. Windows passed 200 checks and
-WSL 212, with none failed. Not covered by the real-build runs: a window held back during a switch (the fixture tests
-cover it), `acf-rollback.cmd` started from Explorer, a fresh Windows user profile, a real model request, macOS and Linux
-outside WSL.
+**The bundled Interlink client:** its nine test files run with `bun run test:acf` from the repository root and need a
+private test folder outside the user's profile, as [its test
+instructions](../../acf/skills/sub-instance-interlink/references/instance-lifecycle-v2.md) describe. On Windows 502
+tests passed, 33 were skipped and none failed. On Linux its test homes need an unprivileged user, not root, so that run
+used an ordinary user with its own clone and installation: 418 passed, 117 were skipped and none failed. [The bundled
+Interlink client](interlink-client.md#how-it-was-tested) describes earlier runs and its separate checks of test homes
+and viewers.
+
+**Launcher:** the launcher (`acf/launcher`) has its own tests, `bun test` in `acf/launcher`, which run against fixture
+builds rather than this repository's packages. On Linux, as root, 111 passed and 1 was skipped (a test for Windows
+only). On Windows, in the full run, 93 passed, 16 failed and 3 were skipped (tests for Linux only). The 16 were
+T-INSTALL-2, -4, -11 and -14, T-GIT-2, T-MIG-1 and -3, T-READY-2, -3 and -5, T-STOP-4, T-ID-1 and -2, T-FALLBACK-2,
+T-UNKNOWN-1 and T-SMOKE-3; in one, a fixture service's start command exited with an error after 151 milliseconds, and in
+another a command exited with status 3 where the test expected 137. Run again together, all 16 passed. The cause is not
+established; the previous release recorded similar failures of fixture services in a Windows run made while the
+launcher's tests also ran in WSL on the same computer, and a rerun passed.
+
+A separate qualification on a real build was made for v2.2.5-acf.1, at `f60cbfe9e5`, and was not repeated for this
+release; since then the launcher's code has changed only in how `acf` reads its own arguments before it starts anything,
+its refusal of `acf update`, and the wording of some messages. On each platform it installed the launcher; adopted a
+home made by the first-run guide's manual steps, keeping its sessions and a saved fake API key; prepared, applied and
+rolled back builds without a migration; after a test migration, put back a saved copy of the data folder and returned by
+preparing and applying the earlier build, not with `acf-rollback`; refused to install into a guide home, without
+changing it, if its service was running, the chosen release would migrate its database, or a newer build had already
+migrated it; stopped ACF and let `acf` start it again; loaded the build's bundled skills beside the user's and the
+project's; and ran `acf` in the caller's folder. Windows passed 200 checks and WSL 212, with none failed. On that
+release's launcher, each of the 93 of 99 deliberately altered copies of the launcher that apply on Windows, and each of
+the 98 that apply on Linux, made a test fail there. Not covered by the real-build runs: a window held back during a
+switch (the fixture tests cover it), `acf-rollback.cmd` started from Explorer, a fresh Windows user profile, a real
+model request, macOS and Linux outside WSL.

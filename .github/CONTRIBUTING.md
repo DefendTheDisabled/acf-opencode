@@ -157,9 +157,8 @@ threat model. In short:
   repository root, `bun run check` runs the lint and type-checks every package and ACF's launcher and bundled skill.
   For changes to `acf/launcher` or `acf/skills`, also run their tests (the README's [Tests](../README.md#tests); for
   the bundled skill, `bun run test:acf` at the root).
-- **On Windows:** the README's [Tests](../README.md#tests) say when to set `TEMP` before running the suites, and
-  [Platform status details](../docs/acf/platform-status.md) explain why the type check of `packages/app` and
-  `packages/desktop` needs Git's `core.symlinks`.
+- **On Windows:** the README's [Tests](../README.md#tests) say when to set `TEMP` before running the suites, and its
+  [Platform status](../README.md#platform-status) how to run two ACF test files that otherwise fail there.
 - **Also run the packages that depend on a contract you changed.** Dependencies run from Schema to Core and
   Protocol, then to Server; Client uses Schema and Protocol; `sdk` combines them.
 - **Generated output:** after changing Protocol or the Server HTTP API, run `bun run generate` in `packages/client`.
