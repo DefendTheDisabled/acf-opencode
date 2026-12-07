@@ -146,15 +146,16 @@ it started asynchronously still owe it results, that turn end is not its answer:
 subagent writes once those results are in is what reaches its caller. A background shell command the subagent starts
 counts the same way if the subagent marks it as one to wait for (`attach: true`). Upstream fixed the lost answer in
 v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and a report sent before its
-work is done is labelled as still running. In the full TUI and in `opencode mini`, interrupting can take two steps. When
-the client can see that a running session has subagents working in the background, the first interrupt stops the
-session, and any subagent it is waiting on, but not those background subagents: they keep working, and a result sent
-back to the session can start it again. If the session is then idle and the client still sees subagents running under
-it, interrupting again stops them; the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a
-result has already started the session again, the next interrupt follows these rules afresh. Otherwise, and always in
-the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops the
-session and any subagent it is waiting on, but leaves background subagents running.
-[ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
+work is done is labelled as still running. In the same release, upstream also made every subagent run in the background
+([#63382](https://github.com/anomalyco/opencode/pull/63382)); on v2.4.3 this fork keeps its own protocol instead. In the
+full TUI and in `opencode mini`, interrupting can take two steps. When the client can see that a running session has
+subagents working in the background, the first interrupt stops the session, and any subagent it is waiting on, but not
+those background subagents: they keep working, and a result sent back to the session can start it again. If the session
+is then idle and the client still sees subagents running under it, interrupting again stops them; the hint can say
+`interrupt subagents` (or `stop subagents` in `opencode mini`). If a result has already started the session again, the
+next interrupt follows these rules afresh. Otherwise, and always in the desktop app, an interrupt stops the session and
+its running subagents in one step. Upstream's interrupt stops the session and any subagent it is waiting on, but leaves
+background subagents running. [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
 
 #### Model profiles
 
@@ -184,13 +185,13 @@ This lets OpenCode move from parent→child messaging to messaging between many 
 session tasks, and each task's answer goes back to the session that sent it.
 
 To send another session a new task or message, Interlink must be on in both sessions' projects, and both sessions must
-run on the same OpenCode background service, the one process that holds your sessions and that your windows connect to;
-`interlink` permission rules decide which agents may reach which. Limits on how much two agents can send each other stop
-an exchange from running unchecked. When Interlink and its origin labels are on for a session, OpenCode labels the
-prompts it admits over HTTP by their route, so agents can tell your messages apart from each other's: the message box of
-the full TUI or `opencode mini`, OpenCode's command line (`opencode run` or automatically sent start-up text, sender not
-identified), an Interlink script, or an unidentified program. A label does not verify the sender;
-`interlink.marker: false` turns these labels off.
+run on the same OpenCode background service, the one process that holds your sessions and that your windows connect to,
+or in two homes enrolled on one computer under the same user account (below); `interlink` permission rules decide which
+agents may reach which. Limits on how much two agents can send each other stop an exchange from running unchecked. When
+Interlink and its origin labels are on for a session, OpenCode labels the prompts it admits over HTTP by their route, so
+agents can tell your messages apart from each other's: the message box of the full TUI or `opencode mini`, OpenCode's
+command line (`opencode run` or automatically sent start-up text, sender not identified), an Interlink script, or an
+unidentified program. A label does not verify the sender; `interlink.marker: false` turns these labels off.
 
 ![Interlink messages in the full TUI, collapsed and expanded](docs/images/interlink-message-collapsed-expanded.png)
 
@@ -224,23 +225,23 @@ computer, over loopback with mutual TLS. A home is a set of configuration, data 
 and database. A home takes part only after it is enrolled, with the home stopped; until then it starts as before.
 [Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how to enroll two homes and
 what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink between homes on one
-computer*), and its design and tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115. Later phases, linking a user's homes on their other machines and then
-team networks, are direction only.
+computer*). Later phases, linking a user's homes on their other machines and then team networks, are direction only.
 
 #### Sessions window
 
 _On by default in the full TUI, with no switch; it replaces upstream's bottom panel._ When many agents work at once, you
-need to see what each is doing and which one is waiting for you. Upstream's bottom panel lists either the running or the
-inactive subagents of a session, up to five rows high. The Sessions window shows the session tree, from the top session
-through its agents' tasks and subagents, ordered by recent activity, and marks sessions with a permission request or
-question waiting for you. Its other views list what you typed across all sessions (*User Activity*, see _Interlink_),
-the background shell commands of the session and its subagents, and the current session's terminals. From the window
-you can interrupt a shell command, a running subagent, or the subagents still running under an idle one; session rows
-follow the same interrupt rules as the prompt ([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With
-`session.pending_asks` on in `cli.json`, the notice banner above the prompt can show pending permission requests and
-session questions. In a top session's view, the banner leaves out requests and questions from that session and its
-known subagents, since that view's own prompt area shows them; in a subagent's view, the banner can include those from
-its own family too. Choose a permission request to answer it here, or a question to open its family's top session view.
+need to see what each is doing and which one is waiting for you. Upstream's bottom panel lists either the active
+subagents of a session (running, or with jobs still running) or the inactive ones, up to five rows high. The Sessions
+window shows the session tree, from the top session through its agents' tasks and subagents, ordered by recent activity,
+and marks sessions with a permission request or question waiting for you. Its other views list what you typed across all
+sessions (*User Activity*, see _Interlink_), the background shell commands of the session and its subagents, and the
+current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
+still running under an idle one; session rows follow the same interrupt rules as the prompt
+([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With `session.pending_asks` on in `cli.json`, the notice
+banner above the prompt can show pending permission requests and session questions. In a top session's view, the banner
+leaves out requests and questions from that session and its known subagents, since that view's own prompt area shows
+them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
+it here, or a question to open its family's top session view.
 
 ![The Sessions window in the full TUI](docs/images/TUI-session-tree-view.png)
 
@@ -265,11 +266,12 @@ usually for malformed paths. [ACF-CHANGES.md](ACF-CHANGES.md#permissions) has th
 _On by default; `retry.persistent: false` restores upstream's policy._ When an agent's model request fails with an error
 OpenCode classifies as retryable, such as a provider outage, a rate limit or a dropped connection, OpenCode retries it.
 If all ten of upstream's retries fail and the provider gives no wait time, their waits total about 84 seconds before the
-turn ends. That suits a chat someone is watching, but in unattended work it leaves any lead agent waiting on that turn
-without a result. This fork allows up to eight retries in one outage, with waits that double from about 2 seconds to
-about 4 minutes, varied a little at random, about eight and a half minutes in all if all eight run; a provider that asks
-for a longer wait gets it, up to 15 minutes per wait. Separately, retrying stops at the next failure after 3 hours of
-failures (15 minutes in ACF's template; `retry.give_up_after`). Usage-limit waits, described next, are the exception:
+turn ends. Upstream also retries a provider whose host cannot be reached for up to an hour; this fork treats that like
+any other outage. That suits a chat someone is watching, but in unattended work it leaves any lead agent waiting on that
+turn without a result. This fork allows up to eight retries in one outage, with waits that double from about 2 seconds
+to about 4 minutes, varied a little at random, about eight and a half minutes in all if all eight run; a provider that
+asks for a longer wait gets it, up to 15 minutes per wait. Separately, retrying stops at the next failure after 3 hours
+of failures (15 minutes in ACF's template; `retry.give_up_after`). Usage-limit waits, described next, are the exception:
 they don't count toward that limit and can continue after it. A provider plugin can also tell OpenCode you have hit a
 usage limit and when it resets; OpenCode then normally waits that long, up to seven days per wait.
 [ACF-CHANGES.md](ACF-CHANGES.md#safety-and-recovery) has the full rules, and its [Known
@@ -341,8 +343,8 @@ that change to the tool list can invalidate the session's cached prompt and the 
 [preserved thinking][preserved-thinking], and from GPT-6.2 on, the reasoning items OpenAI's API [drops after a prefix
 change][openai-prefix]. In this fork, a session with recorded token usage can wait up to 15 seconds, counted from the
 project's first connection attempts, then goes ahead with the tools that are ready; a new chat waits at most two
-seconds, as later upstream releases do. Setting `mcp_boot_wait_ms` to a whole number from 0 to 2000 turns the longer
-wait off ([details](docs/acf/configuration.md#mcp-boot-wait)).
+seconds, as upstream does. Setting `mcp_boot_wait_ms` to a whole number from 0 to 2000 turns the longer wait off
+([details](docs/acf/configuration.md#mcp-boot-wait)).
 
 #### Context-management API
 
@@ -458,9 +460,9 @@ premise. ACF's plugins have their own repositories:
   setup and how to leave the console out: <https://github.com/DefendTheDisabled/intersession-coordination>
 
 ISC and Interlink do different jobs. The Interlink tool, part of this fork, sends messages or tasks to another top-level
-session on the same OpenCode service and tracks task returns. ISC gives the sessions in a job (a group of sessions
-coordinating related work) a shared plan and message log they can consult, and a queue for work that needs to reserve
-machine time.
+session on the same OpenCode service, or in an enrolled home on the same computer, and tracks task returns. ISC gives
+the sessions in a job (a group of sessions coordinating related work) a shared plan and message log they can consult,
+and a queue for work that needs to reserve machine time.
 
 When you install one of ACF's plugins, use the acf-opencode release its README names as tested; see _Releases_.
 
@@ -468,7 +470,8 @@ When you install one of ACF's plugins, use the acf-opencode release its README n
 
 - **Upstream base:** OpenCode v2. Each release names the upstream release it builds on (see
   [Releases](https://github.com/DefendTheDisabled/acf-opencode/releases)); ACF-CHANGES.md states the current base and
-  lists the [upstream fixes applied ahead of it](ACF-CHANGES.md#upstream-fixes-applied-ahead-of-the-base).
+  lists the [upstream changes it keeps differently or
+  declines](ACF-CHANGES.md#upstream-changes-acf-keeps-differently-or-declines).
 - **Windows:** ACF's daily platform.
 - **Linux:** tested on Ubuntu 24.04 (WSL); see _Platform status_.
 - **macOS:** untested.
@@ -545,8 +548,8 @@ moved out of `experimental.*`, where OpenCode looks for configuration, and the s
 cache keep-alive.
 
 OpenCode's own documentation applies to everything ACF does not change:
-[configuration](https://opencode.ai/v2/docs/config), [providers](https://opencode.ai/v2/docs/providers) and the [command
-line](https://opencode.ai/v2/docs/cli).
+[configuration](https://opencode.ai/docs/config), [providers](https://opencode.ai/docs/providers) and the [command
+line](https://opencode.ai/docs/cli).
 
 ## Troubleshooting
 
@@ -633,9 +636,9 @@ Use a tagged release of this repository ([Releases](https://github.com/DefendThe
 the tip of a branch. ACF's plugins each name the acf-opencode release they were tested against, and that release is the
 one to run them with. Release notes list what changed and how it was tested.
 
-Releases are named after the upstream OpenCode release they build on, for example `v2.2.5-acf.1` for a first
-release on OpenCode v2.2.5. When ACF moves to a newer upstream release, each change is checked again on the new
-base: some are carried forward and retested, and some are retired because upstream now does the same thing.
+Releases are named after the upstream OpenCode release they build on, for example `v2.4.3-acf.1` for a first release on
+OpenCode v2.4.3. When ACF moves to a newer upstream release, each change is checked again on the new base: some are
+carried forward and retested, and some are retired because upstream now does the same thing.
 
 ACF's commits are published on top of OpenCode's history as they were made, except that before the first public push
 one commit message and one test comment were reworded to remove private usage details, which changed the IDs of that
@@ -650,12 +653,13 @@ upstream is separate from these releases.
 
 ## Your data
 
-ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it. Do
-not point ACF at a database that another OpenCode is using, and do not assume upstream OpenCode can open a database
-after ACF has used it. To move existing data into ACF, work on a copy and keep the original unchanged. Make the copy
-while nothing is using the database (no OpenCode window, command or service running on it), and copy with it the file
-beside it whose name is the database file's name followed by `-wal`, if there is one: it can hold changes not yet
-written into the database file.
+ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it. A
+release on a newer upstream base also applies that base's database changes, and an older release may not work on the
+database afterwards; back up the database before each upgrade, as described below. Do not point ACF at a database that
+another OpenCode is using, and do not assume upstream OpenCode can open a database after ACF has used it. To move
+existing data into ACF, work on a copy and keep the original unchanged. Make the copy while nothing is using the
+database (no OpenCode window, command or service running on it), and copy with it the file beside it whose name is the
+database file's name followed by `-wal`, if there is one: it can hold changes not yet written into the database file.
 
 ## License
 

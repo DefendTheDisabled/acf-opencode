@@ -99,9 +99,9 @@ old schedule table." The first start of v2.4.3-acf on an older database converts
 ## The terminal's look
 
 The full TUI uses upstream's new layout and colours by default. For the previous look, set both of these in `cli.json`:
-`"experimental": { "new-designs": false }` for the layout and `"theme": "opencode-classic"` for the colours; each works
-without the other. These switches choose the layout and the colours; both layouts include ACF's Sessions window, Stop,
-replies and User Task routing.
+`"experimental": { "new-designs": false }` for the layout and `"theme": { "name": "opencode-classic" }` for the colours;
+each works without the other. These switches choose the layout and the colours; both layouts include ACF's Sessions
+window, Stop, replies and User Task routing.
 
 ## Where OpenCode looks for configuration
 

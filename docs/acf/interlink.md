@@ -394,5 +394,4 @@ Each takes the same operands as `enroll` unless noted; all but `inspect` need th
 - There is no way to leave the network while running: retirement is done on a stopped home.
 - If a home and its records disappear for good, a task it accepted can stay open at its sender.
 
-Its design and tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115; [ACF-CHANGES](../../ACF-CHANGES.md#multi-agent-work)
-lists it as *Interlink between homes on one computer*.
+[ACF-CHANGES](../../ACF-CHANGES.md#multi-agent-work) lists it as *Interlink between homes on one computer*.
