@@ -33,9 +33,10 @@ depends on that order. On Linux the suites ran as root.
   fixed in the next release.
 - 3 ACF tests in `packages/server/test/interlink-peer-boot.test.ts` fail, on both platforms, with the file's own message
   that it must run in its own process: in the package's suite, another test file in the same process has already
-  imported the server routes that this file needs to set up first. Run alone, the file passed (3 of 3 tests). Its
-  comment also names Bun's `--isolate` option, which runs each test file in a fresh global object; these runs did not
-  try that option. This is to be fixed in the next release.
+  imported the server routes that this file needs to set up first. Run alone with the package's test command,
+  `bun run --cwd packages/server test test/interlink-peer-boot.test.ts` from the repository root, the file passed (3 of
+  3 tests). Its comment also names Bun's `--isolate` option, which runs each test file in a fresh global object; these
+  runs did not try that option. This is to be fixed in the next release.
 - 2 upstream tests in `packages/core/test/pty/pty-windows.test.ts`,
   `detached PTY hosts interrupt commands without closing the shell` and
   `detached PTY hosts preserve Ctrl+C input for raw-mode programs`, timed out after 5 seconds waiting for a PowerShell

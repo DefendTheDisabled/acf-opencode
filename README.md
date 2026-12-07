@@ -610,8 +610,9 @@ the umask), and none of them exercises shipped code; they are to be fixed in the
 
 Workarounds for those two files:
 
-- `packages/server/test/interlink-peer-boot.test.ts` (3 tests, both platforms) must run in its own process: run that
-  file alone, or with `bun test --isolate`, as the file itself says.
+- `packages/server/test/interlink-peer-boot.test.ts` (3 tests, both platforms) fails when it shares a process with the
+  rest of the `packages/server` suite. Run it alone, from the repository root:
+  `bun run --cwd packages/server test test/interlink-peer-boot.test.ts`.
 - `packages/core/test/acf/interlink/network/store-repair.test.ts` (7 tests, Windows only) runs `whoami` by name, and Git
   for Windows' `usr\bin` folder has a different `whoami`: put `C:\Windows\System32` ahead of that folder on `PATH`.
 
