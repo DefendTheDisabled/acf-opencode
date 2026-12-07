@@ -146,13 +146,15 @@ it started asynchronously still owe it results, that turn end is not its answer:
 subagent writes once those results are in is what reaches its caller. A background shell command the subagent starts
 counts the same way if the subagent marks it as one to wait for (`attach: true`). Upstream fixed the lost answer in
 v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and a report sent before its
-work is done is labelled as still running. In the full TUI and in `opencode mini`, interrupting can take two steps. When
-the client can see that a running session has subagents working in the background, the first interrupt stops the
-session, and any subagent it is waiting on, but not those background subagents: they keep working, and a result sent
-back to the session can start it again. If the session is then idle and the client still sees subagents running under
-it, interrupting again stops them; the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a
-result has already started the session again, the next interrupt follows these rules afresh. Otherwise, and always in
-the desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops the
+work is done is labelled as still running. In the same release, upstream also made every subagent run in the background
+([#63382](https://github.com/anomalyco/opencode/pull/63382)); on v2.4.3 this fork keeps its own protocol instead. In the
+full TUI and at the main prompt of `opencode mini`, interrupting can take two steps. When the client can see that a
+running session has subagents working in the background, the first interrupt stops the session, and any subagent it is
+waiting on, but not those background subagents: they keep working, and a result sent back to the session can start it
+again. If the session is then idle and the client still sees subagents running under it, interrupting again stops them;
+the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a result has already started the
+session again, the next interrupt follows these rules afresh. Otherwise, and always in Mini's subagent inspector and the
+desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops the
 session and any subagent it is waiting on, but leaves background subagents running.
 [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
 
@@ -184,13 +186,13 @@ This lets OpenCode move from parent→child messaging to messaging between many 
 session tasks, and each task's answer goes back to the session that sent it.
 
 To send another session a new task or message, Interlink must be on in both sessions' projects, and both sessions must
-run on the same OpenCode background service, the one process that holds your sessions and that your windows connect to;
-`interlink` permission rules decide which agents may reach which. Limits on how much two agents can send each other stop
-an exchange from running unchecked. When Interlink and its origin labels are on for a session, OpenCode labels the
-prompts it admits over HTTP by their route, so agents can tell your messages apart from each other's: the message box of
-the full TUI or `opencode mini`, OpenCode's command line (`opencode run` or automatically sent start-up text, sender not
-identified), an Interlink script, or an unidentified program. A label does not verify the sender;
-`interlink.marker: false` turns these labels off.
+run on the same OpenCode background service, the one process that holds your sessions and that your windows connect to,
+or in two homes enrolled on one computer under the same user account (below); `interlink` permission rules decide which
+agents may reach which. Limits on how much two agents can send each other stop an exchange from running unchecked. When
+Interlink and its origin labels are on for a session, OpenCode labels the prompts it admits over HTTP by their route, so
+agents can tell your messages apart from each other's: the message box of the full TUI or `opencode mini`, OpenCode's
+command line (`opencode run` or automatically sent start-up text, sender not identified), an Interlink script, or an
+unidentified program. A label does not verify the sender; `interlink.marker: false` turns these labels off.
 
 ![Interlink messages in the full TUI, collapsed and expanded](docs/images/interlink-message-collapsed-expanded.png)
 
@@ -220,27 +222,28 @@ Tasks, and the Sessions window's *User Activity* view lists what you typed, and 
 all sessions, newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _Interlink networking, phase 1a: off until a home is enrolled._ Interlink can link separate OpenCode homes on one
-computer, over loopback with mutual TLS. A home is a set of configuration, data and state folders with its own service
-and database. A home takes part only after it is enrolled, with the home stopped; until then it starts as before.
-[Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how to enroll two homes and
-what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink between homes on one
-computer*), and its design and tests are CP-ocp-113, CP-ocp-114 and CP-ocp-115. Later phases, linking a user's homes on their other machines and then
-team networks, are direction only.
+computer, under the same user account, over loopback with mutual TLS. A home is a set of configuration, data and state
+folders with its own service and database. A home takes part only after it is enrolled, with the home stopped; until
+then it starts as before. [Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how
+to enroll two homes and what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink
+between homes on one computer*). Later phases, linking a user's homes on their other machines and then team networks,
+are direction only.
 
 #### Sessions window
 
 _On by default in the full TUI, with no switch; it replaces upstream's bottom panel._ When many agents work at once, you
-need to see what each is doing and which one is waiting for you. Upstream's bottom panel lists either the running or the
-inactive subagents of a session, up to five rows high. The Sessions window shows the session tree, from the top session
-through its agents' tasks and subagents, ordered by recent activity, and marks sessions with a permission request or
-question waiting for you. Its other views list what you typed across all sessions (*User Activity*, see _Interlink_),
-the background shell commands of the session and its subagents, and the current session's terminals. From the window
-you can interrupt a shell command, a running subagent, or the subagents still running under an idle one; session rows
-follow the same interrupt rules as the prompt ([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With
-`session.pending_asks` on in `cli.json`, the notice banner above the prompt can show pending permission requests and
-session questions. In a top session's view, the banner leaves out requests and questions from that session and its
-known subagents, since that view's own prompt area shows them; in a subagent's view, the banner can include those from
-its own family too. Choose a permission request to answer it here, or a question to open its family's top session view.
+need to see what each is doing and which one is waiting for you. Upstream's bottom panel lists either the active
+subagents of a session (running, or with jobs still running) or the inactive ones, up to five rows high. The Sessions
+window shows the session tree, from the top session through its agents' tasks and subagents, ordered by recent activity,
+and marks sessions with a permission request or question waiting for you. Its other views list what you typed across all
+sessions (*User Activity*, see _Interlink_), the background shell commands of the session and its subagents, and the
+current session's terminals. From the window you can interrupt a shell command, a running subagent, or the subagents
+still running under an idle one; session rows follow the same interrupt rules as the prompt
+([details](ACF-CHANGES.md#sessions-window-and-terminal-ui)). With `session.pending_asks` on in `cli.json`, the notice
+banner above the prompt can show pending permission requests and session questions. In a top session's view, the banner
+leaves out requests and questions from that session and its known subagents, since that view's own prompt area shows
+them; in a subagent's view, the banner can include those from its own family too. Choose a permission request to answer
+it here, or a question to open its family's top session view.
 
 ![The Sessions window in the full TUI](docs/images/TUI-session-tree-view.png)
 
@@ -266,7 +269,8 @@ _On by default; `retry.persistent: false` restores upstream's policy._ When an a
 OpenCode classifies as retryable, such as a provider outage, a rate limit or a dropped connection, OpenCode retries it.
 If all ten of upstream's retries fail and the provider gives no wait time, their waits total about 84 seconds before the
 turn ends. That suits a chat someone is watching, but in unattended work it leaves any lead agent waiting on that turn
-without a result. This fork allows up to eight retries in one outage, with waits that double from about 2 seconds to
+without a result. Upstream retries a provider whose host cannot be reached for up to an hour; this fork treats that like
+any other outage. This fork allows up to eight retries in one outage, with waits that double from about 2 seconds to
 about 4 minutes, varied a little at random, about eight and a half minutes in all if all eight run; a provider that asks
 for a longer wait gets it, up to 15 minutes per wait. Separately, retrying stops at the next failure after 3 hours of
 failures (15 minutes in ACF's template; `retry.give_up_after`). Usage-limit waits, described next, are the exception:
@@ -341,8 +345,8 @@ that change to the tool list can invalidate the session's cached prompt and the 
 [preserved thinking][preserved-thinking], and from GPT-6.2 on, the reasoning items OpenAI's API [drops after a prefix
 change][openai-prefix]. In this fork, a session with recorded token usage can wait up to 15 seconds, counted from the
 project's first connection attempts, then goes ahead with the tools that are ready; a new chat waits at most two
-seconds, as later upstream releases do. Setting `mcp_boot_wait_ms` to a whole number from 0 to 2000 turns the longer
-wait off ([details](docs/acf/configuration.md#mcp-boot-wait)).
+seconds, as upstream does. Setting `mcp_boot_wait_ms` to a whole number from 0 to 2000 turns the longer wait off
+([details](docs/acf/configuration.md#mcp-boot-wait)).
 
 #### Context-management API
 
@@ -433,6 +437,10 @@ changes.
   [The bundled Interlink client](docs/acf/interlink-client.md) covers what it needs and how it was tested; the launcher
   registers the skill for you; [Configuring ACF](docs/acf/configuration.md#skills-bundled-with-the-fork) covers
   registering it by hand.
+- **Upstream's experimental feature flags and automations:** upstream turns most experimental feature flags on when it
+  runs from source; in ACF they start off ([settings](docs/acf/configuration.md#experimental-features-in-source-runs)).
+  Automations stay on but run scheduled prompts only; other kinds are refused
+  ([settings](docs/acf/configuration.md#scheduled-prompts)).
 - **For plugin authors:** the _Plugin API_ section of ACF-CHANGES.md lists what ACF adds. TUI plugins should read
   `ctx.client` each time they make a call: after a managed reconnect to a service that moved, it uses the new address
   and credentials, while a client kept in a variable, or a call already in flight, stays with the old service.
@@ -458,9 +466,9 @@ premise. ACF's plugins have their own repositories:
   setup and how to leave the console out: <https://github.com/DefendTheDisabled/intersession-coordination>
 
 ISC and Interlink do different jobs. The Interlink tool, part of this fork, sends messages or tasks to another top-level
-session on the same OpenCode service and tracks task returns. ISC gives the sessions in a job (a group of sessions
-coordinating related work) a shared plan and message log they can consult, and a queue for work that needs to reserve
-machine time.
+session on the same OpenCode service, or in an enrolled home on the same computer, and tracks task returns. ISC gives
+the sessions in a job (a group of sessions coordinating related work) a shared plan and message log they can consult,
+and a queue for work that needs to reserve machine time.
 
 When you install one of ACF's plugins, use the acf-opencode release its README names as tested; see _Releases_.
 
@@ -468,7 +476,8 @@ When you install one of ACF's plugins, use the acf-opencode release its README n
 
 - **Upstream base:** OpenCode v2. Each release names the upstream release it builds on (see
   [Releases](https://github.com/DefendTheDisabled/acf-opencode/releases)); ACF-CHANGES.md states the current base and
-  lists the [upstream fixes applied ahead of it](ACF-CHANGES.md#upstream-fixes-applied-ahead-of-the-base).
+  lists the [upstream changes it keeps differently or
+  declines](ACF-CHANGES.md#upstream-changes-acf-keeps-differently-or-declines).
 - **Windows:** ACF's daily platform.
 - **Linux:** tested on Ubuntu 24.04 (WSL); see _Platform status_.
 - **macOS:** untested.
@@ -545,8 +554,8 @@ moved out of `experimental.*`, where OpenCode looks for configuration, and the s
 cache keep-alive.
 
 OpenCode's own documentation applies to everything ACF does not change:
-[configuration](https://opencode.ai/v2/docs/config), [providers](https://opencode.ai/v2/docs/providers) and the [command
-line](https://opencode.ai/v2/docs/cli).
+[configuration](https://opencode.ai/docs/config), [providers](https://opencode.ai/docs/providers) and the [command
+line](https://opencode.ai/docs/cli).
 
 ## Troubleshooting
 
@@ -576,54 +585,42 @@ and fail.
 This release was tested on Windows 10 and on Ubuntu 24.04 under WSL 2 (ext4 file system), with Bun 1.4.4, the version
 the repository declares, and Node.js 24.12. The runs covered the test suites of 14 packages, listed in [Platform status
 details](docs/acf/platform-status.md), and the repository's three type checks: `bun run typecheck:tsc`,
-`bun run typecheck` and `bun run typecheck:acf`. The suites ran at commit `97dae3ee05`, except in eight packages:
-`client` at `a6df360530`, `script` at `38abfe444f`, `schema` at `f60cbfe9e5`, and `core`, `cli`, `server`, `sdk` and
-`tui` at `f60cbfe9e5` on Windows and at `20515cb9ce` on Linux, whose packages are the same. Each package's folder is the
-same at the commit its suite ran at as in this release, except that, when the history was rewritten for publication,
-the commit IDs named in 15 files of the tests of `core`, `server` and `tui` were changed to the new IDs: in comments,
-one test's name, two test constants and one test fixture. The 14 test files among them ran on the tree before that
-change and at `ee3120f8ef`, and all 180 of their tests passed at both, on Windows and on Linux. Apart from that, after
-`f60cbfe9e5` this release changes no package's folder:
-it changes the launcher (`acf/launcher`), which now also refuses `acf update`, and the bundled Interlink client
-(`acf/skills/sub-instance-interlink`), which by default now puts new test homes under the work folder, and adds
-documentation. For
-the packages that ran before it, this release also adds four changes in `packages/core` that their runs did not
-include: one function in `src/database/v1-attachment.ts`, used when importing OpenCode 1.x history; how Interlink
-contacts an agent whose selected model is in none of that agent's model profiles (`src/acf/interlink`); the text of the
-warning shown when OpenCode undoes a plugin's change to a request (`src/session/refusal.ts`); and how reads under the
-system temporary folder are checked (`src/file-access.ts`). None of those eight packages declares a dependency on
-`@opencode/core`, directly or through another package. The tests of two of them, `client` and `gui-plugins`, use Core,
-but none of those tests imports OpenCode 1.x history, exercises the changed Interlink rules, shows that warning or
-exercises Core's changed check of reads under the temporary folder. The three type checks ran at `ee3120f8ef`, whose
-code this release carries; `bun run typecheck:acf` checks the launcher and the bundled skills. The test counts are the
-pass, fail and skip totals Bun prints for each package, added up.
+`bun run typecheck` and `bun run typecheck:acf`. Everything ran at commit `e67c1cf110`, in a fresh clone on each
+platform installed with `bun install --frozen-lockfile`. This release carries that commit's code unchanged; the commits
+after it change only documentation. The test counts are the pass, fail and skip totals Bun prints for each package,
+added up.
 
 | Platform |   Pass | Fail |  Skip |
 | -------- | -----: | ---: | ----: |
-| Windows  | 16,439 |   13 | 1,182 |
-| Linux    | 17,224 |    3 |   406 |
+| Windows  | 22,450 |   27 | 1,297 |
+| Linux    | 23,236 |   35 |   499 |
 
-Type-check results at `ee3120f8ef`:
+Every type check passed on both platforms: `typecheck:tsc` in 34 of 34 packages, `typecheck` in 37 of 37, and
+`typecheck:acf`.
 
-| Type check              | Windows                | Linux                  |
-| ----------------------- | ---------------------- | ---------------------- |
-| `bun run typecheck:tsc` | 32 of 34 packages pass | 34 of 34 packages pass |
-| `bun run typecheck`     | 33 of 35 packages pass | 35 of 35 packages pass |
-| `bun run typecheck:acf` | passes                 | passes                 |
+On Windows, 13 of the 27 failures are upstream tests that need permission to create symbolic links. Ten are ACF tests in
+two files that fail because of defects in the tests themselves, to be fixed in the next release; each file has a
+workaround, below. The other 4 failed in the full run and passed when their files ran alone, one of them in 2 of 3 runs.
+On Linux, where the suites ran as root, 3 upstream tests fail only as root, and 20 upstream tests in
+`packages/gui-plugins` could not start Electron, which needs a system library this Ubuntu installation lacks. Nine are
+ACF self-tests of a test harness that sets up two homes (`packages/core/test/acf/interlink/homes/`): they were written
+for Windows and do not allow for Linux behaviour (folders' link counts that change, ext4 reusing a freed inode at once,
+the umask), and none of them exercises shipped code; they are to be fixed in the next release. The other 3 are the
+`interlink-peer-boot` tests below, as on Windows.
 
-On Windows, 11 of the 13 failures are upstream tests that need permission to create symbolic links; they fail the same
-way on upstream OpenCode v2.2.5. The other two are `packages/tui` tests that failed in the run counted here and passed
-in 3 reruns of their two files: an upstream test, in a file whose shared fixture ACF has changed, that has failed the
-same way once before, and an ACF test that took about six times as long in the counted run as in the reruns. The
-Windows type checks fail in `packages/app` and `packages/desktop` because Git checked out a symbolic link there as
-plain text. On Linux, the 3 failures are upstream tests that fail only when run as root, as they do on upstream v2.2.5.
+Workarounds for those two files:
 
-[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure, including
-tests that fail intermittently in full Windows runs, and the launcher's own tests. The bundled Interlink client's nine
-test files, which are not in these counts, ran again at `ee3120f8ef`, whose client this release carries: on Windows 501
-tests passed and 33 were skipped, and on Linux 417 passed and 117 were skipped, with none failed on either. See [The
-bundled Interlink client](docs/acf/interlink-client.md#how-it-was-tested) for earlier suite results and its separate
-checks of test homes and viewers.
+- `packages/server/test/interlink-peer-boot.test.ts` (3 tests, both platforms) fails when it shares a process with the
+  rest of the `packages/server` suite. Run it alone, from the repository root:
+  `bun run --cwd packages/server test test/interlink-peer-boot.test.ts`.
+- `packages/core/test/acf/interlink/network/store-repair.test.ts` (7 tests, Windows only) runs `whoami` by name, and Git
+  for Windows' `usr\bin` folder has a different `whoami`: put `C:\Windows\System32` ahead of that folder on `PATH`.
+
+[Platform status details](docs/acf/platform-status.md) explains how the runs were made and each failure. The bundled
+Interlink client's nine test files (`bun run test:acf`), which are not in these counts, ran at the same commit: on
+Windows 502 tests passed and 33 were skipped, and on Linux 418 passed and 117 were skipped, with none failed on either;
+its Linux test homes refuse root, so that run used an ordinary user. The launcher's own tests passed on Linux; on
+Windows, 16 of them failed in the full run and all 16 passed when run again together.
 
 macOS has not been tested.
 
@@ -633,9 +630,9 @@ Use a tagged release of this repository ([Releases](https://github.com/DefendThe
 the tip of a branch. ACF's plugins each name the acf-opencode release they were tested against, and that release is the
 one to run them with. Release notes list what changed and how it was tested.
 
-Releases are named after the upstream OpenCode release they build on, for example `v2.2.5-acf.1` for a first
-release on OpenCode v2.2.5. When ACF moves to a newer upstream release, each change is checked again on the new
-base: some are carried forward and retested, and some are retired because upstream now does the same thing.
+Releases are named after the upstream OpenCode release they build on, for example `v2.4.3-acf.1` for a first release on
+OpenCode v2.4.3. When ACF moves to a newer upstream release, each change is checked again on the new base: some are
+carried forward and retested, and some are retired because upstream now does the same thing.
 
 ACF's commits are published on top of OpenCode's history as they were made, except that before the first public push
 one commit message and one test comment were reworded to remove private usage details, which changed the IDs of that
@@ -650,12 +647,15 @@ upstream is separate from these releases.
 
 ## Your data
 
-ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it. Do
-not point ACF at a database that another OpenCode is using, and do not assume upstream OpenCode can open a database
-after ACF has used it. To move existing data into ACF, work on a copy and keep the original unchanged. Make the copy
-while nothing is using the database (no OpenCode window, command or service running on it), and copy with it the file
-beside it whose name is the database file's name followed by `-wal`, if there is one: it can hold changes not yet
-written into the database file.
+ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it. A
+release on a newer upstream base also applies that base's database changes; do not start an older release on the
+database afterwards. Back up before each upgrade: with the launcher, as [its guide](docs/acf/launcher.md#the-database)
+describes, and otherwise by copying the database as described below.
+[ACF-CHANGES](ACF-CHANGES.md#upgrading-from-v225-acf) says how to go back. Do not point ACF at a database that another
+OpenCode is using, and do not assume upstream OpenCode can open a database after ACF has used it. To move existing data
+into ACF, work on a copy and keep the original unchanged. Make the copy while nothing is using the database (no OpenCode
+window, command or service running on it), and copy with it the file beside it whose name is the database file's name
+followed by `-wal`, if there is one: it can hold changes not yet written into the database file.
 
 ## License
 
