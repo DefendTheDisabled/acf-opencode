@@ -437,6 +437,10 @@ changes.
   [The bundled Interlink client](docs/acf/interlink-client.md) covers what it needs and how it was tested; the launcher
   registers the skill for you; [Configuring ACF](docs/acf/configuration.md#skills-bundled-with-the-fork) covers
   registering it by hand.
+- **Upstream's experimental feature flags and automations:** upstream turns most experimental feature flags on when it
+  runs from source; in ACF they start off ([settings](docs/acf/configuration.md#experimental-features-in-source-runs)).
+  Automations stay on but run scheduled prompts only; other kinds are refused
+  ([settings](docs/acf/configuration.md#scheduled-prompts)).
 - **For plugin authors:** the _Plugin API_ section of ACF-CHANGES.md lists what ACF adds. TUI plugins should read
   `ctx.client` each time they make a call: after a managed reconnect to a service that moved, it uses the new address
   and credentials, while a client kept in a variable, or a call already in flight, stays with the old service.
