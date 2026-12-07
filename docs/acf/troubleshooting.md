@@ -5,12 +5,12 @@ keeps its saved tabs and OpenCode its logs. The commands use `acf`, as the launc
 guide](first-run.md) defines it.
 
 - **`warn: patches/… no longer applies` from `bun install`**: `bun install` warns that four patches don't apply. This is
-  inherited from upstream OpenCode v2.2.5 (`9bbb8ce18c`), whose `bun.lock` and `patches` folder ACF has not changed:
-  three of the patched packages, `@standard-community/standard-openapi`, `@ai-sdk/mistral` and `@ai-sdk/google`, aren't
-  installed (`… is no longer installed`), and `gcp-metadata` resolves to 8.1.4, newer than its 8.1.2 patch
-  (`gcp-metadata is now 8.1.4`). Nothing ACF relies on is affected. The `gcp-metadata` patch only kept a warning quiet:
-  outside Google Cloud, the Google Vertex AI provider's credential lookup, through `google-auth-library`, may log one
-  extra `MetadataLookupWarning`.
+  inherited from upstream OpenCode v2.4.3, whose `package.json` lists the same patches and whose `bun.lock` resolves
+  these packages the same way: three of the patched packages, `@standard-community/standard-openapi`, `@ai-sdk/mistral`
+  and `@ai-sdk/google`, aren't installed (`… is no longer installed`), and `gcp-metadata` resolves to 8.1.4, newer than
+  its 8.1.2 patch (`gcp-metadata is now 8.1.4`). Nothing ACF relies on is affected. The `gcp-metadata` patch only kept a
+  warning quiet: outside Google Cloud, the Google Vertex AI provider's credential lookup, through `google-auth-library`,
+  may log one extra `MetadataLookupWarning`.
 - **"The background service (PID n) has not answered for 180 s and was left running"**: the service did not answer its
   health checks. It may be busy or stuck; the message does not say which. The service runs its JavaScript on one thread,
   its event loop, and while one piece of work holds that thread it answers no one, health checks included. Wait and try
