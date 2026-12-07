@@ -148,14 +148,15 @@ counts the same way if the subagent marks it as one to wait for (`attach: true`)
 v2.3.0 with a different design: a subagent reports to its caller each time it goes idle, and a report sent before its
 work is done is labelled as still running. In the same release, upstream also made every subagent run in the background
 ([#63382](https://github.com/anomalyco/opencode/pull/63382)); on v2.4.3 this fork keeps its own protocol instead. In the
-full TUI and in `opencode mini`, interrupting can take two steps. When the client can see that a running session has
-subagents working in the background, the first interrupt stops the session, and any subagent it is waiting on, but not
-those background subagents: they keep working, and a result sent back to the session can start it again. If the session
-is then idle and the client still sees subagents running under it, interrupting again stops them; the hint can say
-`interrupt subagents` (or `stop subagents` in `opencode mini`). If a result has already started the session again, the
-next interrupt follows these rules afresh. Otherwise, and always in the desktop app, an interrupt stops the session and
-its running subagents in one step. Upstream's interrupt stops the session and any subagent it is waiting on, but leaves
-background subagents running. [ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
+full TUI and at the main prompt of `opencode mini`, interrupting can take two steps. When the client can see that a
+running session has subagents working in the background, the first interrupt stops the session, and any subagent it is
+waiting on, but not those background subagents: they keep working, and a result sent back to the session can start it
+again. If the session is then idle and the client still sees subagents running under it, interrupting again stops them;
+the hint can say `interrupt subagents` (or `stop subagents` in `opencode mini`). If a result has already started the
+session again, the next interrupt follows these rules afresh. Otherwise, and always in Mini's subagent inspector and the
+desktop app, an interrupt stops the session and its running subagents in one step. Upstream's interrupt stops the
+session and any subagent it is waiting on, but leaves background subagents running.
+[ACF-CHANGES.md](ACF-CHANGES.md#multi-agent-work) has the full rules.
 
 #### Model profiles
 
@@ -221,11 +222,12 @@ Tasks, and the Sessions window's *User Activity* view lists what you typed, and 
 all sessions, newest first. [User Tasks in detail](docs/acf/interlink.md#user-tasks) covers the rest.
 
 _Interlink networking, phase 1a: off until a home is enrolled._ Interlink can link separate OpenCode homes on one
-computer, over loopback with mutual TLS. A home is a set of configuration, data and state folders with its own service
-and database. A home takes part only after it is enrolled, with the home stopped; until then it starts as before.
-[Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how to enroll two homes and
-what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink between homes on one
-computer*). Later phases, linking a user's homes on their other machines and then team networks, are direction only.
+computer, under the same user account, over loopback with mutual TLS. A home is a set of configuration, data and state
+folders with its own service and database. A home takes part only after it is enrolled, with the home stopped; until
+then it starts as before. [Between homes on one computer](docs/acf/interlink.md#between-homes-on-one-computer) shows how
+to enroll two homes and what agents then see; [ACF-CHANGES](ACF-CHANGES.md#multi-agent-work) lists it (*Interlink
+between homes on one computer*). Later phases, linking a user's homes on their other machines and then team networks,
+are direction only.
 
 #### Sessions window
 
@@ -266,12 +268,12 @@ usually for malformed paths. [ACF-CHANGES.md](ACF-CHANGES.md#permissions) has th
 _On by default; `retry.persistent: false` restores upstream's policy._ When an agent's model request fails with an error
 OpenCode classifies as retryable, such as a provider outage, a rate limit or a dropped connection, OpenCode retries it.
 If all ten of upstream's retries fail and the provider gives no wait time, their waits total about 84 seconds before the
-turn ends. Upstream also retries a provider whose host cannot be reached for up to an hour; this fork treats that like
-any other outage. That suits a chat someone is watching, but in unattended work it leaves any lead agent waiting on that
-turn without a result. This fork allows up to eight retries in one outage, with waits that double from about 2 seconds
-to about 4 minutes, varied a little at random, about eight and a half minutes in all if all eight run; a provider that
-asks for a longer wait gets it, up to 15 minutes per wait. Separately, retrying stops at the next failure after 3 hours
-of failures (15 minutes in ACF's template; `retry.give_up_after`). Usage-limit waits, described next, are the exception:
+turn ends. That suits a chat someone is watching, but in unattended work it leaves any lead agent waiting on that turn
+without a result. Upstream retries a provider whose host cannot be reached for up to an hour; this fork treats that like
+any other outage. This fork allows up to eight retries in one outage, with waits that double from about 2 seconds to
+about 4 minutes, varied a little at random, about eight and a half minutes in all if all eight run; a provider that asks
+for a longer wait gets it, up to 15 minutes per wait. Separately, retrying stops at the next failure after 3 hours of
+failures (15 minutes in ACF's template; `retry.give_up_after`). Usage-limit waits, described next, are the exception:
 they don't count toward that limit and can continue after it. A provider plugin can also tell OpenCode you have hit a
 usage limit and when it resets; OpenCode then normally waits that long, up to seven days per wait.
 [ACF-CHANGES.md](ACF-CHANGES.md#safety-and-recovery) has the full rules, and its [Known
@@ -654,12 +656,14 @@ upstream is separate from these releases.
 ## Your data
 
 ACF adds its own tables and records to the database it opens, and opening a database applies ACF's migrations to it. A
-release on a newer upstream base also applies that base's database changes, and an older release may not work on the
-database afterwards; back up the database before each upgrade, as described below. Do not point ACF at a database that
-another OpenCode is using, and do not assume upstream OpenCode can open a database after ACF has used it. To move
-existing data into ACF, work on a copy and keep the original unchanged. Make the copy while nothing is using the
-database (no OpenCode window, command or service running on it), and copy with it the file beside it whose name is the
-database file's name followed by `-wal`, if there is one: it can hold changes not yet written into the database file.
+release on a newer upstream base also applies that base's database changes; do not start an older release on the
+database afterwards. Back up before each upgrade: with the launcher, as [its guide](docs/acf/launcher.md#the-database)
+describes, and otherwise by copying the database as described below.
+[ACF-CHANGES](ACF-CHANGES.md#upgrading-from-v225-acf) says how to go back. Do not point ACF at a database that another
+OpenCode is using, and do not assume upstream OpenCode can open a database after ACF has used it. To move existing data
+into ACF, work on a copy and keep the original unchanged. Make the copy while nothing is using the database (no OpenCode
+window, command or service running on it), and copy with it the file beside it whose name is the database file's name
+followed by `-wal`, if there is one: it can hold changes not yet written into the database file.
 
 ## License
 
